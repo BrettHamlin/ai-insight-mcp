@@ -932,6 +932,10 @@ function trimTreeToBudget(res: ThreadTreeResult, budget = OUTPUT_BUDGET - 400): 
   };
   shrinkTitles(res.roots, 80);
   if (size() <= budget) return finish(res);
+  // Shorter labels before dropping any node: every matched thread should stay if it can.
+  capNodeIds(res.roots, 1);
+  shrinkTitles(res.roots, 24);
+  if (size() <= budget) return finish(res);
 
   const findLargestChildren = (nodes: ThreadTreeNode[]): ThreadTreeNode[] | null => {
     let best: ThreadTreeNode[] | null = null;

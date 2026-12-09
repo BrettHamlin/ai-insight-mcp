@@ -832,9 +832,9 @@ export async function assertThreadTree(): Promise<void> {
   expect(parsed.found).toBe(true);
   expect(parsed.truncated).toBe(true);
   expect(parsed.roots[0].thread_id).toBe("w-root");
-  // The 50-node cap keeps the root plus 49 children (lexicographic id order); measured in UTF-8 bytes
-  // (each "…" truncation marker is 3 bytes), one 0.7 trim then leaves the first 34 of them.
-  const wantChildIds = Array.from({ length: 49 }, (_, i) => `w-child-${i}`).sort().slice(0, 34);
+  // The 50-node cap keeps the root plus 49 children (lexicographic id order). Labels are shortened
+  // before any node is dropped, so all 49 fit in 24,000 UTF-8 bytes.
+  const wantChildIds = Array.from({ length: 49 }, (_, i) => `w-child-${i}`).sort();
   expect(parsed.roots[0].children.map((c: { thread_id: string }) => c.thread_id)).toEqual(wantChildIds);
 
   // Multi-byte text: 46 children with CJK titles/projects stay within 24,000 UTF-8 bytes.
@@ -860,6 +860,20 @@ export async function assertThreadTree(): Promise<void> {
   };
   walk(sibOut.roots);
   expect([sibOut.found, seeds]).toEqual([true, ["s-child-48"]]);
+
+  // A session id matching 39 wide siblings: labels shrink before nodes are dropped, so all 39 stay.
+  const multiRows: Row[] = [mkRow({ thread_id: "m2-root", title: "根" })];
+  for (let i = 0; i < 39; i++) {
+    multiRows.push(mkRow({ thread_id: `m2-child-${String(i).padStart(2, "0")}`, parent_thread_id: "m2-root", title: "子线程".repeat(150), project_title: "项目".repeat(100), provider_session_id: "sess-shared" }));
+  }
+  const multiOut = fit(await threadTreeTool.run(fakeClickHouse(multiRows, []).ch, { session_id: "sess-shared" }));
+  expect(Buffer.byteLength(multiOut, "utf8")).toBeLessThanOrEqual(24_000); // the budget is UTF-8 bytes
+  const multiSeeds: string[] = [];
+  const walkM = (ns: { thread_id: string; matched_seed?: boolean; children: unknown[] }[]) => {
+    for (const n of ns) { if (n.matched_seed) multiSeeds.push(n.thread_id); walkM(n.children as typeof ns); }
+  };
+  walkM(JSON.parse(multiOut).roots);
+  expect(multiSeeds.sort()).toEqual(Array.from({ length: 39 }, (_, i) => `m2-child-${String(i).padStart(2, "0")}`));
 
   // A single root with 650 historical session ids is trimmed, not turned into an error preview.
   const manyIds = Array.from({ length: 650 }, (_, i) => `sess-hist-${String(i).padStart(4, "0")}-${"z".repeat(30)}`);

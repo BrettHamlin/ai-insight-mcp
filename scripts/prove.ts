@@ -84,9 +84,11 @@ const tq = await call("query", { sql: `SELECT p.machine AS machine, p.thread_id 
     arraySort(groupArray(concat(c.machine, '/', c.thread_id))) AS kids, count() AS n
   FROM (SELECT machine, environment_id, thread_id, provider_session_id FROM t3_threads FINAL WHERE provider_session_id != '') AS p
   INNER JOIN (SELECT machine, thread_id, parent_thread_id, delegated_from_env_id, delegated_from_thread_id, handoff_source_env_id, handoff_source_thread_id FROM t3_threads FINAL) AS c
+    -- Each child counts under exactly one parent link, in thread_tree's precedence:
+    -- local parent, else delegated_from, else handoff source.
     ON (c.parent_thread_id = p.thread_id AND c.machine = p.machine)
-    OR (c.delegated_from_thread_id = p.thread_id AND c.delegated_from_env_id = p.environment_id)
-    OR (c.handoff_source_thread_id = p.thread_id AND c.handoff_source_env_id = p.environment_id)
+    OR (c.parent_thread_id = '' AND c.delegated_from_thread_id = p.thread_id AND c.delegated_from_env_id = p.environment_id)
+    OR (c.parent_thread_id = '' AND c.delegated_from_thread_id = '' AND c.handoff_source_thread_id = p.thread_id AND c.handoff_source_env_id = p.environment_id)
   GROUP BY machine, parent, psid HAVING n BETWEEN 2 AND 15 ORDER BY n DESC, parent LIMIT 1` });
 const parent = String(tq.rows?.[0]?.parent ?? "");
 const pMachine = String(tq.rows?.[0]?.machine ?? "");
