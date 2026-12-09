@@ -29,10 +29,19 @@ test("server logic: read-only SQL validation, small output, body parsing, ClickH
   expect(cut(once, 1000)).toBe(`${"x".repeat(1000)}…[truncated 2000 chars]`);
   const big = { rows: Array.from({ length: 500 }, (_, i) => ({ i, s: "x".repeat(5000) })) };
   const out = fit(big, 24_000);
-  expect(out.length).toBeLessThanOrEqual(24_000); // the budget itself is the requirement
-  expect(JSON.parse(out)._truncated).toBeDefined();
+  expect(out.length).toBeLessThanOrEqual(24_000); // the 24 KB budget is the requirement
+  const parsed = JSON.parse(out);
+  expect(parsed.rows.length).toBe(170);
+  expect(parsed.rows[169]).toEqual({ i: 169, s: `${"x".repeat(64)}…[truncated 4936 chars]` });
+  expect(parsed._truncated).toEqual(["$.rows: kept 350 of 500", "$.rows: kept 244 of 350", "$.rows: kept 170 of 244"]);
   const nasty = Object.fromEntries(Array.from({ length: 250 }, (_, i) => [`c${i}`, "\\".repeat(3000)]));
-  expect(fit({ rows: [nasty] }, 24_000).length).toBeLessThanOrEqual(24_000); // the budget itself is the requirement
+  const fallback = fit({ rows: [nasty] }, 24_000);
+  expect(fallback.length).toBeLessThanOrEqual(24_000); // the 24 KB budget is the requirement
+  const fb = JSON.parse(fallback);
+  expect(Object.keys(fb)).toEqual(["error", "preview"]);
+  expect(fb.error).toBe("result too large even after truncation; narrow the request");
+  expect(fb.preview.length).toBe(12185);
+  expect(fb.preview.startsWith('{"rows":[{"c0":"\\\\')).toBe(true);
 
   // body parsing: latest real user prompt, ordered turns, final answer text
   const body = JSON.stringify({ messages: [
