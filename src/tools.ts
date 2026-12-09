@@ -304,8 +304,8 @@ function turnStarts(extra = ""): string {
 /** One scan: per model, distinct user turns, corrections, and the newest distinct correction rows. */
 async function correctionStats(ch: ClickHouse, rg: { from: string; to: string }) {
   return ch.query(`SELECT model, count() user_turns, countIf(is_corr) corrections,
-      groupArraySortedIf(300)((-toUnixTimestamp64Milli(last_ts), toString(last_ts), last_trace, client, sid, substringUTF8(u, 1, 400), toString(h)), is_corr) hits
-    FROM (SELECT model, sid, cityHash64(u) AS h, any(u) AS u, max(ts) AS last_ts, argMax(trace_id, ts) AS last_trace, any(client) AS client,
+      groupArraySortedIf(300)((-toUnixTimestamp64Milli(last_ts), toString(last_ts), last_trace, client, sid, substringUTF8(ut, 1, 400), toString(h)), is_corr) hits
+    FROM (SELECT model, sid, cityHash64(u) AS h, any(u) AS ut, max(ts) AS last_ts, argMax(trace_id, ts) AS last_trace, any(client) AS client,
             max(match(u, ${lit(CORRECTION_RE)})) AS is_corr
           FROM (${turnStarts()}) GROUP BY model, sid, h)
     GROUP BY model ORDER BY user_turns DESC LIMIT 500`, rg);
