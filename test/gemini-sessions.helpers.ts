@@ -77,11 +77,19 @@ export function assertGeminiSessions(): void {
   });
   expect(geminiSessionId(multiPart)).toBe(expectedSimple);
 
-  // 6. Image-only first turn (no text parts) falls back to normalized raw JSON prefix, distinct per image.
+  // 6. Image-only first turn (no text parts) hashes the full raw item, distinct per image.
   const imgA = JSON.stringify({ contents: [{ role: "user", parts: [{ inlineData: { mimeType: "image/png", data: "AAAA" } }] }] });
   const imgB = JSON.stringify({ contents: [{ role: "user", parts: [{ inlineData: { mimeType: "image/png", data: "BBBB" } }] }] });
   expect(GEMINI_SESSION_RE.test(geminiSessionId(imgA))).toBe(true);
   expect(geminiSessionId(imgA)).not.toBe(geminiSessionId(imgB));
+  // Images sharing a prefix longer than any cut still differ (whole item is hashed).
+  const shared = "A".repeat(6000);
+  const imgC = JSON.stringify({ contents: [{ role: "user", parts: [{ inlineData: { mimeType: "image/png", data: `${shared}C` } }] }] });
+  const imgD = JSON.stringify({ contents: [{ role: "user", parts: [{ inlineData: { mimeType: "image/png", data: `${shared}D` } }] }] });
+  expect(geminiSessionId(imgC)).not.toBe(geminiSessionId(imgD));
+  // A text first turn that is literally "{}" or "null" is still a conversation.
+  const braces = JSON.stringify({ contents: [{ role: "user", parts: [{ text: "{}" }] }] });
+  expect(geminiSessionId(braces)).toBe(`gemini:${sha(`${sha("{}")}:${sha("")}`).slice(0, 16)}`);
 
   // 7. Missing/empty/malformed contents return "" so callers fall back to gap:* rather than colliding.
   expect(geminiSessionId("{}")).toBe("");

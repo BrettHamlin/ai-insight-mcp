@@ -38,7 +38,7 @@ function sessionized(cols: string, where = "1"): string {
   return `SELECT *, if(sid0 != '', sid0, 'gap:' || client || ':' || toString(toUnixTimestamp64Milli(min(ts) OVER (PARTITION BY client, sid0, grp)))) AS session_id
 FROM (SELECT *, sum(brk) OVER (PARTITION BY client, sid0 ORDER BY ts ROWS UNBOUNDED PRECEDING) AS grp
   FROM (SELECT *,
-      if(dateDiff('second', lagInFrame(ts, 1, toDateTime64(0, 3, 'UTC')) OVER (PARTITION BY client, sid0 ORDER BY ts ROWS BETWEEN 1 PRECEDING AND CURRENT ROW), ts) > ${GAP_SECONDS}, 1, 0) AS brk
+      if(dateDiff('millisecond', lagInFrame(ts, 1, toDateTime64(0, 3, 'UTC')) OVER (PARTITION BY client, sid0 ORDER BY ts ROWS BETWEEN 1 PRECEDING AND CURRENT ROW), ts) > ${GAP_SECONDS * 1000}, 1, 0) AS brk
     FROM (SELECT ts, client, ${cols}, ${SESSION_EXPR} AS sid0 FROM proxy_requests WHERE ${RANGE_WHERE} AND ${where})))`;
 }
 
@@ -236,12 +236,12 @@ const getConversation: ToolDef = {
         // Rows of that client with no session id, from the start until the first 30-min gap.
         const start = new Date(Number(gap[2]));
         const ts = await ch.query<{ ts: string }>(`SELECT ts FROM proxy_requests WHERE client = {c:String} AND ts >= toDateTime64({s:String}, 3, 'UTC')
-            AND ts < toDateTime64({s:String}, 3, 'UTC') + INTERVAL 2 DAY AND ${SESSION_EXPR} = '' ORDER BY ts LIMIT 10000`,
+            AND ts < toDateTime64({s:String}, 3, 'UTC') + INTERVAL 2 DAY AND ${SESSION_EXPR} = '' AND ${GEMINI_SID_COL} = '' ORDER BY ts LIMIT 10000`,
           { c: gap[1]!, s: start.toISOString().replace("T", " ").replace("Z", "") });
         let end = start.getTime();
         for (const r of ts) { const t = Date.parse(r.ts.replace(" ", "T") + "Z"); if (t - end > GAP_SECONDS * 1000) break; end = t; }
         Object.assign(params, { c: gap[1]!, s: start.toISOString().replace("T", " ").replace("Z", ""), e: new Date(end + 1).toISOString().replace("T", " ").replace("Z", "") });
-        where = `client = {c:String} AND ts >= toDateTime64({s:String}, 3, 'UTC') AND ts < toDateTime64({e:String}, 3, 'UTC') AND ${SESSION_EXPR} = ''`;
+        where = `client = {c:String} AND ts >= toDateTime64({s:String}, 3, 'UTC') AND ts < toDateTime64({e:String}, 3, 'UTC') AND ${SESSION_EXPR} = '' AND ${GEMINI_SID_COL} = ''`;
       } else {
         where = `position(headers, {sid:String}) > 0 AND ${SESSION_EXPR} = {sid:String}`;
       }

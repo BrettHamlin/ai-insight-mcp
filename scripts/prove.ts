@@ -44,16 +44,22 @@ for (const s of cw.largest_sessions ?? []) {
     failures.push(`context_waste: unsplit Gemini gap session ${s.session_id} (${s.requests} requests)`);
   }
 }
-const gq = await call("query", { sql: "SELECT trace_id FROM proxy_requests WHERE ts >= now() - INTERVAL 30 DAY AND client = 'google-genai-sdk' AND position(request_body, '\"contents\"') > 0 ORDER BY ts DESC LIMIT 1" });
-const gTrace = gq.rows?.[0]?.trace_id;
-if (gTrace) {
+// Gemini lookup is required: the stored gemini_sid must round-trip through every lookup path.
+const gq = await call("query", { sql: "SELECT trace_id, gemini_sid FROM proxy_requests WHERE ts >= now() - INTERVAL 30 DAY AND client = 'google-genai-sdk' AND gemini_sid != '' ORDER BY ts DESC LIMIT 1" });
+const gTrace = String(gq.rows?.[0]?.trace_id ?? "");
+const gSid = String(gq.rows?.[0]?.gemini_sid ?? "");
+if (!gTrace || !/^gemini:[0-9a-f]{16}$/.test(gSid)) failures.push("gemini: no fingerprinted google-genai-sdk trace in the last 30 days");
+else {
+  const cnt = await call("query", { sql: `SELECT count() n FROM proxy_requests WHERE client = 'google-genai-sdk' AND gemini_sid = '${gSid}'` });
+  const want = Number(cnt.rows?.[0]?.n);
   const gr = await call("get_request", { trace_id: gTrace });
-  if (!/^gemini:[0-9a-f]{16}$/.test(String(gr.session_id ?? ""))) failures.push(`get_request(gemini): want gemini:<16-hex>, got ${gr.session_id}`);
-  else {
-    const gcById = await call("get_conversation", { session_id: gr.session_id, page_size: 5 });
-    const gcByTrace = await call("get_conversation", { trace_id: gTrace, page_size: 5 });
-    if (gcById.session_id !== gr.session_id || Number(gcById.requests) < 1) failures.push(`get_conversation(gemini id): bad result`);
-    if (gcByTrace.session_id !== gr.session_id) failures.push(`get_conversation(gemini trace): session mismatch ${gcByTrace.session_id} vs ${gr.session_id}`);
+  if (gr.session_id !== gSid) failures.push(`get_request(gemini): session_id ${gr.session_id}, want ${gSid}`);
+  const gcById = await call("get_conversation", { session_id: gSid, page_size: 5 });
+  const gcByTrace = await call("get_conversation", { trace_id: gTrace, page_size: 5 });
+  for (const [label, gc] of [["by id", gcById], ["by trace", gcByTrace]] as const) {
+    if (gc.session_id !== gSid) failures.push(`get_conversation(gemini ${label}): session_id ${gc.session_id}, want ${gSid}`);
+    if (typeof gc.requests !== "number" || gc.requests !== want) failures.push(`get_conversation(gemini ${label}): requests ${gc.requests}, want ${want}`);
+    if (!/^\d{14}-/.test(String(gc.rebuilt_from_trace ?? ""))) failures.push(`get_conversation(gemini ${label}): no rebuilt_from_trace`);
   }
 }
 await call("skill_outcomes", { limit: 15 });

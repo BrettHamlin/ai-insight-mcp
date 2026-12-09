@@ -48,13 +48,15 @@ export function geminiSysRawExpr(bodyCol = "request_body"): string {
  */
 export function geminiSessionFromPartsExpr(firstRawExpr: string, sysRawExpr: string): string {
   const firstText = `trimBoth(arrayStringConcat(arrayMap(p -> JSONExtractString(p, 'text'), JSONExtractArrayRaw(${firstRawExpr}, 'parts')), '\\n'), ' \\t\\n\\r')`;
-  const firstKey = `if(${firstText} != '', ${firstText}, substring(replaceRegexpAll(substring(${firstRawExpr}, 1, 8192), '[ \\t\\n\\r]+', ''), 1, 4096))`;
+  // Text first turns hash their text; other first turns (images, function responses) hash the
+  // full raw JSON item with ASCII whitespace removed. No truncation: computed once per row at insert.
+  const firstKey = `if(${firstText} != '', ${firstText}, 'raw:' || replaceRegexpAll(${firstRawExpr}, '[ \\t\\n\\r]+', ''))`;
   const sysText = `trimBoth(multiIf(
     ${sysRawExpr} = '', '',
     startsWith(${sysRawExpr}, '"'), JSONExtractString('{"v":' || ${sysRawExpr} || '}', 'v'),
     arrayStringConcat(arrayMap(p -> JSONExtractString(p, 'text'), JSONExtractArrayRaw(${sysRawExpr}, 'parts')), '\\n')
   ), ' \\t\\n\\r')`;
-  return `if(${firstRawExpr} = '' OR ${firstKey} = '' OR ${firstKey} = '{}' OR ${firstKey} = 'null', '', '${GEMINI_SESSION_PREFIX}' || substring(lower(hex(SHA256(concat(lower(hex(SHA256(${firstKey}))), ':', lower(hex(SHA256(${sysText}))))))), 1, 16))`;
+  return `if(replaceRegexpAll(${firstRawExpr}, '[ \\t\\n\\r]+', '') IN ('', '{}', 'null'), '', '${GEMINI_SESSION_PREFIX}' || substring(lower(hex(SHA256(concat(lower(hex(SHA256(${firstKey}))), ':', lower(hex(SHA256(${sysText}))))))), 1, 16))`;
 }
 
 /**
@@ -85,7 +87,7 @@ export function geminiSessionized(cols: string, rangeWhere: string, gapSeconds: 
   return `SELECT *, if(sid0 != '', sid0, 'gap:' || client || ':' || toString(toUnixTimestamp64Milli(min(ts) OVER (PARTITION BY client, sid0, grp)))) AS session_id
 FROM (SELECT *, sum(brk) OVER (PARTITION BY client, sid0 ORDER BY ts ROWS UNBOUNDED PRECEDING) AS grp
   FROM (SELECT *,
-      if(dateDiff('second', lagInFrame(ts, 1, toDateTime64(0, 3, 'UTC')) OVER (PARTITION BY client, sid0 ORDER BY ts ROWS BETWEEN 1 PRECEDING AND CURRENT ROW), ts) > ${gapSeconds}, 1, 0) AS brk
+      if(dateDiff('millisecond', lagInFrame(ts, 1, toDateTime64(0, 3, 'UTC')) OVER (PARTITION BY client, sid0 ORDER BY ts ROWS BETWEEN 1 PRECEDING AND CURRENT ROW), ts) > ${gapSeconds * 1000}, 1, 0) AS brk
     FROM (SELECT ts, client, ${cols}, if(${SESSION_EXPR} != '', ${SESSION_EXPR}, ${GEMINI_SID_COL}) AS sid0
       FROM proxy_requests WHERE ${rangeWhere} AND client = '${GEMINI_CLIENT}' AND ${where})))`;
 }
@@ -141,13 +143,12 @@ export function geminiSessionId(requestBody: string): string {
   try { j = JSON.parse(requestBody); } catch { return ""; }
   if (!j || typeof j !== "object" || !Array.isArray(j.contents) || j.contents.length === 0) return "";
   const first = j.contents[0];
+  if (first === null || (typeof first === "object" && !Array.isArray(first) && Object.keys(first).length === 0)) return "";
   let firstKey = trimAscii(partsText(first));
-  if (!firstKey) {
-    const raw = JSON.stringify(first) ?? "";
-    const prefix = Buffer.from(raw, "utf8").subarray(0, 8192).toString("utf8");
-    firstKey = Buffer.from(prefix.replace(/[ \t\n\r]+/g, ""), "utf8").subarray(0, 4096).toString("utf8");
-  }
-  if (!firstKey || firstKey === "{}" || firstKey === "null") return "";
+  // Non-text first turns: SQL hashes the source JSON with whitespace removed. JSON.stringify
+  // matches it when the source used minimal escaping (true for SDK-built requests); production
+  // reads the stored gemini_sid column, so this mirror only needs to be exact for text turns.
+  if (!firstKey) firstKey = `raw:${(JSON.stringify(first) ?? "").replace(/[ \t\n\r]+/g, "")}`;
 
   const sys = j.systemInstruction !== undefined ? j.systemInstruction : j.system_instruction;
   let sysText = "";
