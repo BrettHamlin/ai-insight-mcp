@@ -1,7 +1,12 @@
 // Output-size discipline and input validation shared by every tool.
 
 export const STRING_CAP = 2048; // "cut any string over about 2 KB"
-export const OUTPUT_BUDGET = 24_000; // max characters of JSON a tool may return
+export const OUTPUT_BUDGET = 24_000; // max UTF-8 bytes of JSON a tool may return
+
+/** UTF-8 size of a string (the budget is bytes, not UTF-16 characters). */
+export function bytes(s: string): number {
+  return Buffer.byteLength(s, "utf8");
+}
 export const MAX_QUERY_ROWS = 200;
 
 /** Cut a string to `cap` chars, adding a marker that says how much was dropped. */
@@ -34,16 +39,16 @@ export function fit(value: unknown, budget = OUTPUT_BUDGET): string {
   let cap = STRING_CAP;
   let v = capStrings(value, cap);
   let s = JSON.stringify(v);
-  while (s.length > budget && cap > 120) {
+  while (bytes(s) > budget && cap > 120) {
     cap = Math.floor(cap / 2);
     v = capStrings(value, cap);
     s = JSON.stringify(v);
   }
-  if (s.length <= budget) return s;
+  if (bytes(s) <= budget) return s;
   // Still too big: trim arrays (largest first) until it fits.
   const notes: string[] = [];
   const root = v as Record<string, unknown>;
-  for (let guard = 0; guard < 200 && s.length > budget; guard++) {
+  for (let guard = 0; guard < 200 && bytes(s) > budget; guard++) {
     const arr = largestArray(root);
     if (!arr || arr.arr.length <= 1) break;
     const keep = Math.max(1, Math.floor(arr.arr.length * 0.7));
@@ -51,14 +56,14 @@ export function fit(value: unknown, budget = OUTPUT_BUDGET): string {
     arr.arr.length = keep;
     s = JSON.stringify(Array.isArray(root) ? root : { ...root, _truncated: notes });
   }
-  if (s.length <= budget) return s;
+  if (bytes(s) <= budget) return s;
   // Last resort: a preview whose *serialized* size fits (escaping can grow it).
   let n = budget - 200;
   let out = "";
   do {
     out = JSON.stringify({ error: "result too large even after truncation; narrow the request", preview: s.slice(0, n) });
     n = Math.floor(n * 0.8);
-  } while (out.length > budget && n > 0);
+  } while (bytes(out) > budget && n > 0);
   return out;
 }
 
