@@ -184,8 +184,8 @@ const getConversation: ToolDef = {
     } else {
       where = `position(headers, {sid:String}) > 0 AND ${SESSION_EXPR} = {sid:String}`;
     }
-    const stats = await ch.query(`SELECT count() requests, min(ts) first, max(ts) last, groupUniqArray(model) models, any(client) client,
-        sum(input_tokens) input_tokens, sum(output_tokens) output_tokens, sum(cached_tokens) cached_tokens,
+    const stats = await ch.query(`SELECT count() requests, min(ts) first, max(ts) last, groupUniqArray(model) models, any(client) AS session_client,
+        sum(input_tokens) AS input_sum, sum(output_tokens) AS output_sum, sum(cached_tokens) AS cached_sum,
         argMax(trace_id, (JSONLength(request_body, ${MSG_KEY}), ts)) AS richest
       FROM proxy_requests WHERE ${where}`, params);
     const st = stats[0];
