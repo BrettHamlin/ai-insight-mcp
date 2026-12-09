@@ -1,0 +1,25 @@
+<!--
+  Minimal ClickHouse users config for a local loopback-only install.
+  Grants the local `default` user access_management=1 (loopback only) so CREATE USER,
+  CREATE SETTINGS PROFILE, and GRANT work during bootstrap.
+-->
+<clickhouse>
+    <profiles>
+        <default />
+    </profiles>
+    <quotas>
+        <default />
+    </quotas>
+    <users>
+        <default>
+            <password></password>
+            <networks>
+                <ip>127.0.0.1</ip>
+                <ip>::1</ip>
+            </networks>
+            <profile>default</profile>
+            <quota>default</quota>
+            <access_management>1</access_management>
+        </default>
+    </users>
+</clickhouse>

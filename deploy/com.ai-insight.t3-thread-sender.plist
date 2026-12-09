@@ -1,0 +1,39 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  LaunchAgent for the resident T3 thread sender (scripts/t3-thread-sender.ts).
+  Template: replace every placeholder with an ABSOLUTE path before installing
+  (launchd does not expand ~ or $HOME, and its PATH is minimal, so a bare `bun` won't be found):
+    __BUN__   output of `command -v bun`, e.g. /Users/you/.bun/bin/bun
+    __REPO__  checkout of ai-insight-mcp, e.g. /Users/you/Code/ai-insight-mcp
+    __HOME__  your home directory, e.g. /Users/you
+  Install (see README "Continuous T3 thread ingest"):
+    cp deploy/com.ai-insight.t3-thread-sender.plist ~/Library/LaunchAgents/ && edit the placeholders
+    launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.ai-insight.t3-thread-sender.plist
+    launchctl enable gui/$(id -u)/com.ai-insight.t3-thread-sender
+-->
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.ai-insight.t3-thread-sender</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>__BUN__</string>
+    <string>__REPO__/scripts/t3-thread-sender.ts</string>
+    <string>--config</string>
+    <string>__HOME__/.config/ai-insight-mcp/t3-sender.env</string>
+  </array>
+  <key>WorkingDirectory</key>
+  <string>__REPO__</string>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+  <key>ThrottleInterval</key>
+  <integer>30</integer>
+  <key>StandardOutPath</key>
+  <string>__HOME__/Library/Logs/t3-thread-sender.log</string>
+  <key>StandardErrorPath</key>
+  <string>__HOME__/Library/Logs/t3-thread-sender.err.log</string>
+</dict>
+</plist>

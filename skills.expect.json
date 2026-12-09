@@ -1,0 +1,292 @@
+{
+  "version": 1,
+  "seeded_at": "2026-12-09T01:26:18.420Z",
+  "auto_sources": [
+    "~/.claude/skills",
+    "~/Code/tstack/skills",
+    "~/Code/b-stack/skills"
+  ],
+  "bypass_patterns": {
+    "file-pr": [
+      {
+        "label": "gh pr create",
+        "target": "exec",
+        "regex": "\\bgh\\s+pr\\s+create\\b(?![^\\n;|&]*(?:^|\\s)[\"']?(?:--help|-h)[\"']?(?:$|[\\s;|&)]))"
+      },
+      {
+        "label": "gh api pulls",
+        "target": "exec",
+        "regex": "\\bgh\\s+api\\b(?![^\\n;|&]*(?:-X\\s*|--method(?:=|\\s+))[\"']?(?:GET|PUT|PATCH|DELETE|HEAD)[\"']?\\b)[^\\n;|&]*(?:(?:-X\\s*[\"']?POST[\"']?|--method(?:=|\\s+)[\"']?POST[\"']?|\\s-[fF]\\s|--(?:raw-)?field\\b|--input\\b)[^\\n;|&]*repos/[^\\s\"'`/]+/[^\\s\"'`/]+/pulls(?=$|[\\s\"'`?;&|)])|repos/[^\\s\"'`/]+/[^\\s\"'`/]+/pulls(?=$|[\\s\"'`?;&|)])[^\\n;|&]*(?:-X\\s*[\"']?POST[\"']?|--method(?:=|\\s+)[\"']?POST[\"']?|\\s-[fF]\\s|--(?:raw-)?field\\b|--input\\b))"
+      },
+      {
+        "label": "pull_request_create",
+        "target": "tool_name",
+        "regex": "(?:^|[_:])pull_request_create$"
+      }
+    ],
+    "babysit-pr": [
+      {
+        "label": "watch_pull_request",
+        "target": "tool_name",
+        "regex": "(?:^|[_:])watch_pull_request$"
+      },
+      {
+        "label": "pr-wait",
+        "target": "exec",
+        "regex": "\\bpr-wait\\b"
+      },
+      {
+        "label": "gh pr checks",
+        "target": "exec",
+        "regex": "\\bgh\\s+pr\\s+checks\\b"
+      }
+    ],
+    "test-integrity": [
+      {
+        "label": "test-integrity/scan.py",
+        "target": "exec",
+        "regex": "test-integrity/scan\\.py"
+      },
+      {
+        "label": "gate record integrity",
+        "target": "exec",
+        "regex": "\\bgate\\s+record\\s+integrity\\b"
+      }
+    ],
+    "leaving-pr-comments": [
+      {
+        "label": "gh pr comment",
+        "target": "exec",
+        "regex": "\\bgh\\s+pr\\s+comment\\b"
+      },
+      {
+        "label": "gh pr review",
+        "target": "exec",
+        "regex": "\\bgh\\s+pr\\s+review\\b"
+      }
+    ],
+    "answer-key": [
+      {
+        "label": "keytool.py",
+        "target": "exec",
+        "regex": "\\bkeytool\\.py\\b"
+      },
+      {
+        "label": "gate record answer-key",
+        "target": "exec",
+        "regex": "\\bgate\\s+record\\s+answer-key\\b"
+      }
+    ],
+    "checkpoints": [
+      {
+        "label": "gate record sweep",
+        "target": "exec",
+        "regex": "\\bgate\\s+record\\s+sweep\\b"
+      }
+    ],
+    "council": [
+      {
+        "label": "check_brief.py",
+        "target": "exec",
+        "regex": "\\bcheck_brief\\.py\\b"
+      }
+    ],
+    "sol-loop": [
+      {
+        "label": "codex exec",
+        "target": "exec",
+        "regex": "\\bcodex\\s+exec\\b"
+      }
+    ],
+    "full-send": [
+      {
+        "label": "scripts/fullsend",
+        "target": "exec",
+        "regex": "scripts/fullsend\\b"
+      },
+      {
+        "label": "gate merge",
+        "target": "exec",
+        "regex": "\\bgate\\s+merge\\b"
+      }
+    ],
+    "modernize": [
+      {
+        "label": "git rebase",
+        "target": "exec",
+        "regex": "\\bgit\\s+rebase\\b"
+      }
+    ]
+  },
+  "declared": {
+    "full-send": {
+      "triggers": [
+        "full send"
+      ],
+      "expected": [
+        "file-pr",
+        "test-integrity",
+        "babysit-pr",
+        "answer-key"
+      ]
+    },
+    "full-stop": {
+      "triggers": [
+        "full stop"
+      ],
+      "expected": [
+        "full-send",
+        "file-pr",
+        "test-integrity",
+        "babysit-pr"
+      ]
+    },
+    "file-pr": {
+      "expected": [
+        "babysit-pr",
+        "leaving-pr-comments"
+      ]
+    },
+    "babysit-pr": {
+      "expected": [
+        "leaving-pr-comments"
+      ]
+    },
+    "takeover": {
+      "expected": [
+        "modernize",
+        "file-pr",
+        "babysit-pr",
+        "leaving-pr-comments"
+      ]
+    },
+    "hill-climb": {
+      "expected": [
+        "council"
+      ]
+    },
+    "answer-key": {
+      "expected": [
+        "checkpoints",
+        "test-integrity"
+      ]
+    },
+    "checkpoints": {
+      "expected": [
+        "fingerprint"
+      ]
+    },
+    "fingerprint": {
+      "expected": [
+        "checkpoints"
+      ]
+    },
+    "correction-loop": {
+      "expected": [
+        "file-pr",
+        "test-integrity"
+      ]
+    },
+    "modernize": {
+      "expected": [
+        "leaving-pr-comments"
+      ]
+    }
+  },
+  "auto": {
+    "answer-key": [
+      "checkpoints",
+      "docs",
+      "test-integrity"
+    ],
+    "babysit-pr": [
+      "leaving-pr-comments"
+    ],
+    "canvas-design": [
+      "pdf"
+    ],
+    "checkpoints": [
+      "fingerprint",
+      "full-send"
+    ],
+    "correction-loop": [
+      "file-pr",
+      "full-send",
+      "test-integrity"
+    ],
+    "docs": [
+      "docx"
+    ],
+    "docx": [
+      "docs",
+      "pdf"
+    ],
+    "file-pr": [
+      "babysit-pr",
+      "leaving-pr-comments"
+    ],
+    "fingerprint": [
+      "checkpoints"
+    ],
+    "full-send": [
+      "answer-key",
+      "checkpoints",
+      "correction-loop",
+      "docs",
+      "fingerprint",
+      "test-integrity"
+    ],
+    "full-stop": [
+      "correction-loop",
+      "file-pr",
+      "full-send"
+    ],
+    "google-workspace": [
+      "docs",
+      "pdf",
+      "pptx",
+      "xlsx"
+    ],
+    "hill-climb": [
+      "council"
+    ],
+    "mcp-builder": [
+      "docs"
+    ],
+    "modernize": [
+      "leaving-pr-comments"
+    ],
+    "morning": [
+      "docs"
+    ],
+    "pdf": [
+      "xlsx"
+    ],
+    "pptx": [
+      "pdf"
+    ],
+    "skill-creator": [
+      "docs",
+      "docx",
+      "xlsx"
+    ],
+    "sol-loop": [
+      "full-send"
+    ],
+    "takeover": [
+      "babysit-pr",
+      "file-pr",
+      "leaving-pr-comments",
+      "modernize"
+    ],
+    "test-integrity": [
+      "correction-loop",
+      "full-send",
+      "sol-loop"
+    ],
+    "theme-factory": [
+      "docs",
+      "pdf"
+    ]
+  }
+}

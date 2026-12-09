@@ -1,0 +1,18 @@
+# Template systemd unit for the resident T3 thread sender (scripts/t3-thread-sender.ts).
+# Replace __USER__, __REPO__, __BUN__, and __CONFIG__ with absolute paths before installing.
+[Unit]
+Description=ai-insight T3 thread metadata sender
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=__USER__
+WorkingDirectory=__REPO__
+ExecStart=__BUN__ run scripts/t3-thread-sender.ts --config __CONFIG__
+Restart=always
+RestartSec=10
+NoNewPrivileges=true
+
+[Install]
+WantedBy=multi-user.target

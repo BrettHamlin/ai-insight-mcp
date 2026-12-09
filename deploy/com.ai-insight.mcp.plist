@@ -1,0 +1,40 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  LaunchAgent for a standalone local ai-insight MCP server (src/server.ts) on macOS.
+  Template: replace every placeholder with an ABSOLUTE path before installing
+  (launchd does not expand ~ or $HOME, and its PATH is minimal, so a bare `bun` won't be found):
+    __BUN__   output of `command -v bun`, e.g. /Users/you/.bun/bin/bun
+    __REPO__  checkout of ai-insight-mcp, e.g. /Users/you/Code/ai-insight-mcp
+    __HOME__  your home directory, e.g. /Users/you
+  Install (see README "Standalone setup on a new machine"):
+    mkdir -p ~/Library/LaunchAgents
+    cp deploy/com.ai-insight.mcp.plist ~/Library/LaunchAgents/ && edit the placeholders
+    launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.ai-insight.mcp.plist
+    launchctl enable gui/$(id -u)/com.ai-insight.mcp
+-->
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.ai-insight.mcp</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>__BUN__</string>
+    <string>--env-file=__HOME__/.config/ai-insight-mcp/server.env</string>
+    <string>run</string>
+    <string>__REPO__/src/server.ts</string>
+  </array>
+  <key>WorkingDirectory</key>
+  <string>__REPO__</string>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+  <key>ThrottleInterval</key>
+  <integer>10</integer>
+  <key>StandardOutPath</key>
+  <string>__HOME__/Library/Logs/ai-insight-mcp.log</string>
+  <key>StandardErrorPath</key>
+  <string>__HOME__/Library/Logs/ai-insight-mcp.err.log</string>
+</dict>
+</plist>
