@@ -1,0 +1,393 @@
+import { z } from "zod";
+import type { ClickHouse, Row } from "./ch.ts";
+import { answerText, conversation, latestUserText } from "./bodies.ts";
+import { CORRECTION_RE, ERROR_CAUSE_EXPR, LAST_MSG, MSG_KEY, PREV_ASSISTANT_TEXT, SESSION_EXPR, lit, msgRole, msgText } from "./sql.ts";
+import { MAX_QUERY_ROWS, cut, range, validateReadOnlySql } from "./util.ts";
+
+export interface ToolDef {
+  name: string;
+  description: string;
+  schema: z.ZodRawShape;
+  run: (ch: ClickHouse, args: any) => Promise<unknown>;
+}
+
+const fromTo = {
+  from: z.string().optional().describe("Start: ISO time or relative like 7d / 24h. Default 7 days ago."),
+  to: z.string().optional().describe("End: ISO time or relative. Default now."),
+};
+const RANGE_WHERE = "ts >= toDateTime64({from:String}, 3, 'UTC') AND ts < toDateTime64({to:String}, 3, 'UTC')";
+const T3_RANGE_WHERE = "timestamp >= toDateTime64({from:String}, 3, 'UTC') AND timestamp < toDateTime64({to:String}, 3, 'UTC')";
+const GAP_SECONDS = 1800;
+/** Request size from the Content-Length header; avoids reading request_body (multi-GB granules). */
+const REQ_BYTES = "toUInt64OrZero(extract(headers, '(?i)(?:^|\\n)Content-Length: (\\d+)'))"; // Gemini (and other id-less clients) sessions split on 30-minute gaps.
+
+/** Rows in range with a stable session_id (id-less clients grouped by time gap). */
+function sessionized(cols: string, where = "1"): string {
+  return `SELECT *, if(sid0 != '', sid0, 'gap:' || client || ':' || toString(toUnixTimestamp64Milli(min(ts) OVER (PARTITION BY client, sid0, grp)))) AS session_id
+FROM (SELECT *, sum(brk) OVER (PARTITION BY client, sid0 ORDER BY ts ROWS UNBOUNDED PRECEDING) AS grp
+  FROM (SELECT *,
+      if(dateDiff('second', lagInFrame(ts, 1, toDateTime64(0, 3, 'UTC')) OVER (PARTITION BY client, sid0 ORDER BY ts ROWS BETWEEN 1 PRECEDING AND CURRENT ROW), ts) > ${GAP_SECONDS}, 1, 0) AS brk
+    FROM (SELECT ts, client, ${cols}, ${SESSION_EXPR} AS sid0 FROM proxy_requests WHERE ${RANGE_WHERE} AND ${where})))`;
+}
+
+const pct = (n: number, d: number) => (d ? Math.round((1000 * n) / d) / 10 : null);
+
+// ---------------------------------------------------------------- basic
+
+const describeData: ToolDef = {
+  name: "describe_data",
+  description: "What each table and column in the `ai` ClickHouse database means, how sessions are identified, and example questions. Start here.",
+  schema: {},
+  async run(ch) {
+    const counts = await ch.query(`SELECT 'proxy_requests' t, count() n, min(ts) first, max(ts) last FROM proxy_requests
+      UNION ALL SELECT 't3_events', count(), min(timestamp), max(timestamp) FROM t3_events
+      UNION ALL SELECT 'cliproxy_usage', count(), min(ts), max(ts) FROM cliproxy_usage`);
+    return {
+      tables: {
+        proxy_requests: {
+          about: "One row per LLM API request through cliproxy. Bodies are huge (avg ~560 KB): never SELECT request_body/response_body raw; use substring()/JSONExtract or the get_request tool.",
+          columns: {
+            ts: "request time, UTC", trace_id: "unique request id (use with get_request)", source_file: "proxy log file it came from",
+            proxy_host: "omarchy = live proxy; sos-macbook-air = backfill from the Air's old proxy",
+            method: "HTTP method", path: "API path", user_agent: "caller UA",
+            client: "claude-cli, codex, t3, google-genai-sdk, grok, curl", model: "requested model",
+            provider: "antigravity, claude, codex, xai; '' = rejected before routing",
+            auth_label: "which account served it", status: "HTTP status", is_error: "1 if failed", attempts: "upstream attempts",
+            duration_ms: "total latency", input_tokens: "prompt tokens", output_tokens: "completion tokens", cached_tokens: "prompt tokens served from cache",
+            request_body: "raw JSON request (messages / input / contents)", response_body: "raw response; SSE text for streams",
+            upstream: "upstream URL", headers: "request headers, 'Name: value' lines, secrets redacted",
+          },
+          sessions: "Claude: X-Claude-Code-Session-Id header (= metadata.user_id.session_id). Codex/T3: Session-Id header (or X-Codex-Turn-Metadata session_id; usually = prompt_cache_key). Gemini has none: grouped by 30-min gaps as 'gap:<client>:<startMs>'.",
+        },
+        t3_events: {
+          about: "T3 Code telemetry events from each machine (mac-mini, macbook-air, omarchy). properties is a JSON string.",
+          columns: { uuid: "event id", event: "event name", distinct_id: "install/person id", timestamp: "event time UTC", received_at: "receiver time", inserted_at: "insert time", properties: "JSON payload", user_agent: "sender UA", to_posthog: "forwarded to PostHog", client_ip: "sender IP", machine: "mac-mini / macbook-air / omarchy" },
+          events: {
+            "provider.turn.completed": "provider, model, inputTokens, cachedInputTokens, outputTokens, durationMs, subagent, terminalStatus",
+            "client.turn.requested": "a user sent a turn", "client.thread.started": "new thread (workspaceStrategy)",
+            "mcp.tool.invoked": "tool, callerProvider, targetProvider/Model, outcome, durationMs",
+            "mcp.delegated_task.finished": "status, caller/target provider+model, crossProvider, durationSeconds",
+            "feature.used": "feature, surface",
+          },
+        },
+        cliproxy_usage: { about: "Historical per-request usage rows from the Air's old proxy: latency_ms, ttft_ms, failed, failure_status, provider, model, tokens (input/output/reasoning/cached/cache_read/cache_creation)." },
+      },
+      row_counts: counts,
+      example_questions: [
+        "Which model had the most errors this week, and why? (errors, compare_models)",
+        "How many tokens did each machine use per day? (usage_summary group_by=day / machine)",
+        "When did I last ask about X? (search_prompts)",
+        "Show me the conversation behind trace X. (get_request, get_conversation)",
+        "How often do I correct each model, and what did it do wrong? (find_corrections)",
+        "Which sessions waste the most context / have poor cache hit rates? (context_waste)",
+        "Do Full Send threads finish or end in a question? (skill_outcomes)",
+      ],
+    };
+  },
+};
+
+const query: ToolDef = {
+  name: "query",
+  description: `Run one read-only SQL SELECT on the ai database. Max ${MAX_QUERY_ROWS} rows; any string over ~2 KB is cut with a marker. Prefer substring()/JSONExtract over raw bodies.`,
+  schema: { sql: z.string().describe("A single SELECT or WITH statement. No FORMAT/SETTINGS.") },
+  async run(ch, { sql }) {
+    const s = validateReadOnlySql(sql);
+    const rows = await ch.query(`SELECT * FROM (\n${s}\n) LIMIT ${MAX_QUERY_ROWS + 1}`);
+    const more = rows.length > MAX_QUERY_ROWS;
+    return { rows: rows.slice(0, MAX_QUERY_ROWS), row_count: Math.min(rows.length, MAX_QUERY_ROWS), more_rows_available: more };
+  },
+};
+
+async function fetchRequest(ch: ClickHouse, traceId: string): Promise<Row> {
+  const rows = await ch.query(`SELECT ts, trace_id, proxy_host, client, model, provider, status, is_error, attempts, duration_ms,
+      input_tokens, output_tokens, cached_tokens, length(request_body) AS request_bytes, length(response_body) AS response_bytes,
+      ${SESSION_EXPR} AS session_id, request_body, response_body
+    FROM proxy_requests WHERE trace_id = {t:String} ORDER BY ts DESC LIMIT 1`, { t: traceId });
+  if (!rows[0]) throw new Error(`no request with trace_id ${traceId}`);
+  return rows[0];
+}
+
+const getRequest: ToolDef = {
+  name: "get_request",
+  description: "One request in readable form: latest user prompt, final answer text, model, tokens, timing, session. Pass `page` (1-based) to page through the full conversation in that request.",
+  schema: {
+    trace_id: z.string(),
+    page: z.number().int().min(1).optional().describe("Conversation page to include (omit for none)."),
+    page_size: z.number().int().min(1).max(30).optional().describe("Turns per page, default 10."),
+  },
+  async run(ch, { trace_id, page, page_size = 10 }) {
+    const r = await fetchRequest(ch, trace_id);
+    const body = String(r.request_body ?? "");
+    const resp = String(r.response_body ?? "");
+    const { request_body: _a, response_body: _b, ...meta } = r;
+    const out: Record<string, unknown> = {
+      ...meta,
+      latest_user_prompt: cut(latestUserText(body)),
+      final_answer: cut(answerText(resp) || (Number(r.is_error) ? resp.slice(0, 500) : "")),
+    };
+    const turns = conversation(body);
+    out.conversation_turns = turns.length;
+    if (page) out.conversation_page = pageOf(turns, page, page_size);
+    return out;
+  },
+};
+
+function pageOf<T>(items: T[], page: number, size: number) {
+  const pages = Math.max(1, Math.ceil(items.length / size));
+  const slice = items.slice((page - 1) * size, page * size).map((t: any, i) => ({ n: (page - 1) * size + i + 1, ...t, text: cut(t.text, 1500) }));
+  return { page, pages, page_size: size, turns: slice };
+}
+
+const searchPrompts: ToolDef = {
+  name: "search_prompts",
+  description: "Find requests whose LATEST user message contains the text (case-insensitive). Returns snippets, trace_id and session_id, newest first, one hit per distinct prompt.",
+  schema: { text: z.string().min(2), ...fromTo, limit: z.number().int().min(1).max(50).optional() },
+  async run(ch, { text, from, to, limit = 20 }) {
+    const rg = range(from, to, 30);
+    const rows = await ch.query(`SELECT trace_id, ts, client, model, session_id, u,
+        substring(u, greatest(1, toInt64(positionCaseInsensitiveUTF8(u, {q:String})) - 120), 360) AS snippet
+      FROM (SELECT *, ${msgText("last")} AS u FROM (SELECT ts, trace_id, client, model, ${SESSION_EXPR} AS session_id, ${LAST_MSG} AS last FROM proxy_requests
+            WHERE ${RANGE_WHERE} AND positionCaseInsensitive(request_body, {q:String}) > 0)
+        WHERE ${msgRole("last")} = 'user')
+      WHERE positionCaseInsensitiveUTF8(u, {q:String}) > 0
+      ORDER BY ts DESC LIMIT 1 BY cityHash64(u) LIMIT {lim:UInt32}`, { ...rg, q: text, lim: limit });
+    return { range: rg, hits: rows.map(({ u: _u, ...r }) => r), note: "Matches only turn-start requests (the prompt as first sent)." };
+  },
+};
+
+const getConversation: ToolDef = {
+  name: "get_conversation",
+  description: "Rebuild one session as an ordered list of user and assistant turns (tool calls collapsed). Give session_id or a trace_id in it. Paged.",
+  schema: {
+    session_id: z.string().optional(),
+    trace_id: z.string().optional(),
+    page: z.number().int().min(1).optional(),
+    page_size: z.number().int().min(1).max(30).optional(),
+  },
+  async run(ch, { session_id, trace_id, page = 1, page_size = 12 }) {
+    let sid: string = session_id ?? "";
+    if (!sid && trace_id) sid = String((await fetchRequest(ch, trace_id)).session_id ?? "");
+    if (!sid) throw new Error("give session_id or a trace_id that has one (Gemini requests: use the gap:* id from context_waste)");
+    let where: string;
+    const params: Record<string, string> = { sid };
+    const gap = /^gap:([^:]+):(\d+)$/.exec(sid);
+    if (gap) {
+      // Rows of that client with no session id, from the start until the first 30-min gap.
+      const start = new Date(Number(gap[2]));
+      const ts = await ch.query<{ ts: string }>(`SELECT ts FROM proxy_requests WHERE client = {c:String} AND ts >= toDateTime64({s:String}, 3, 'UTC')
+          AND ts < toDateTime64({s:String}, 3, 'UTC') + INTERVAL 2 DAY AND ${SESSION_EXPR} = '' ORDER BY ts LIMIT 10000`,
+        { c: gap[1]!, s: start.toISOString().replace("T", " ").replace("Z", "") });
+      let end = start.getTime();
+      for (const r of ts) { const t = Date.parse(r.ts.replace(" ", "T") + "Z"); if (t - end > GAP_SECONDS * 1000) break; end = t; }
+      Object.assign(params, { c: gap[1]!, s: start.toISOString().replace("T", " ").replace("Z", ""), e: new Date(end + 1).toISOString().replace("T", " ").replace("Z", "") });
+      where = `client = {c:String} AND ts >= toDateTime64({s:String}, 3, 'UTC') AND ts < toDateTime64({e:String}, 3, 'UTC') AND ${SESSION_EXPR} = ''`;
+    } else {
+      where = `position(headers, {sid:String}) > 0 AND ${SESSION_EXPR} = {sid:String}`;
+    }
+    const stats = await ch.query(`SELECT count() requests, min(ts) first, max(ts) last, groupUniqArray(model) models, any(client) client,
+        sum(input_tokens) input_tokens, sum(output_tokens) output_tokens, sum(cached_tokens) cached_tokens,
+        argMax(trace_id, (JSONLength(request_body, ${MSG_KEY}), ts)) AS richest
+      FROM proxy_requests WHERE ${where}`, params);
+    const st = stats[0];
+    if (!st || Number(st.requests) === 0) throw new Error(`no requests for session ${sid}`);
+    const r = await fetchRequest(ch, String(st.richest));
+    const turns = conversation(String(r.request_body ?? ""));
+    const ans = answerText(String(r.response_body ?? ""));
+    if (ans) turns.push({ role: "assistant", text: ans });
+    const { richest, ...rest } = st;
+    return { session_id: sid, ...rest, rebuilt_from_trace: richest, total_turns: turns.length, ...pageOf(turns, page, page_size) };
+  },
+};
+
+// ---------------------------------------------------------------- insight
+
+const GROUPS: Record<string, string> = { provider: "provider", model: "model", machine: "proxy_host", client: "client", day: "toString(toDate(ts))" };
+
+const usageSummary: ToolDef = {
+  name: "usage_summary",
+  description: "Requests, errors, tokens and latency over a time range, grouped by provider, model, machine (proxy host), client or day.",
+  schema: { ...fromTo, group_by: z.enum(["provider", "model", "machine", "client", "day"]).optional() },
+  async run(ch, { from, to, group_by = "model" }) {
+    const rg = range(from, to);
+    const rows = await ch.query(`SELECT ${GROUPS[group_by]} AS ${group_by === "day" ? "day" : "key"}, count() requests, sum(is_error) errors,
+        sum(input_tokens) input_tokens, sum(output_tokens) output_tokens, sum(cached_tokens) cached_tokens,
+        round(quantile(0.5)(duration_ms)) p50_ms, round(quantile(0.95)(duration_ms)) p95_ms
+      FROM proxy_requests WHERE ${RANGE_WHERE} GROUP BY 1 ORDER BY ${group_by === "day" ? "1" : "requests DESC"} LIMIT 100`, rg);
+    return { range: rg, group_by, rows };
+  },
+};
+
+const errors: ToolDef = {
+  name: "errors",
+  description: "Failed requests grouped by cause (normalized error message), with counts, first/last seen, providers, models and an example trace_id.",
+  schema: { ...fromTo, limit: z.number().int().min(1).max(50).optional() },
+  async run(ch, { from, to, limit = 20 }) {
+    const rg = range(from, to);
+    const rows = await ch.query(`SELECT ${ERROR_CAUSE_EXPR} AS cause, count() n, groupUniqArray(5)(toString(status)) statuses,
+        groupUniqArray(5)(provider) providers, groupUniqArray(5)(model) models, min(ts) first_seen, max(ts) last_seen, any(trace_id) example_trace
+      FROM proxy_requests WHERE ${RANGE_WHERE} AND is_error GROUP BY cause ORDER BY n DESC LIMIT {lim:UInt32}`, { ...rg, lim: limit });
+    const tot = await ch.query(`SELECT count() requests, sum(is_error) errors FROM proxy_requests WHERE ${RANGE_WHERE}`, rg);
+    return { range: rg, totals: tot[0], causes: rows };
+  },
+};
+
+const t3Activity: ToolDef = {
+  name: "t3_activity",
+  description: "T3 Code activity per machine per day from t3_events: turns requested/completed, threads started, MCP tool calls, delegations, tokens.",
+  schema: { ...fromTo, machine: z.string().optional() },
+  async run(ch, { from, to, machine }) {
+    const rg = range(from, to);
+    const rows = await ch.query(`SELECT machine, toString(toDate(timestamp)) day,
+        countIf(event = 'client.turn.requested') turns_requested, countIf(event = 'provider.turn.completed') turns_completed,
+        countIf(event = 'provider.turn.completed' AND JSONExtractBool(properties, 'subagent')) subagent_turns,
+        countIf(event = 'client.thread.started') threads_started, countIf(event = 'mcp.tool.invoked') tool_calls,
+        countIf(event = 'mcp.delegated_task.finished') delegations,
+        countIf(event = 'mcp.delegated_task.finished' AND JSONExtractString(properties, 'status') != 'completed') delegations_not_completed,
+        sumIf(JSONExtractUInt(properties, 'inputTokens'), event = 'provider.turn.completed') input_tokens,
+        sumIf(JSONExtractUInt(properties, 'outputTokens'), event = 'provider.turn.completed') output_tokens
+      FROM t3_events WHERE ${T3_RANGE_WHERE} ${machine ? "AND machine = {m:String}" : ""}
+      GROUP BY machine, day ORDER BY day, machine LIMIT 200`, { ...rg, m: machine ?? "" });
+    const tools = await ch.query(`SELECT JSONExtractString(properties, 'tool') tool, count() n, countIf(JSONExtractString(properties, 'outcome') NOT IN ('success', 'ok', 'completed')) not_ok
+      FROM t3_events WHERE ${T3_RANGE_WHERE} AND event = 'mcp.tool.invoked' ${machine ? "AND machine = {m:String}" : ""} GROUP BY tool ORDER BY n DESC LIMIT 15`, { ...rg, m: machine ?? "" });
+    return { range: rg, per_machine_day: rows, top_tools: tools };
+  },
+};
+
+/** Turn-start requests (the conversation ends with a user text message) in range, with session and text. */
+function turnStarts(extra = ""): string {
+  return `SELECT ts, trace_id, model, client, sid, u ${extra}
+    FROM (SELECT *, ${msgText("last")} AS u FROM (SELECT ts, trace_id, model, client, ${SESSION_EXPR} AS sid, ${LAST_MSG} AS last
+        FROM proxy_requests WHERE ${RANGE_WHERE} AND NOT is_error)
+      WHERE ${msgRole("last")} = 'user')
+    WHERE u != ''`;
+}
+
+async function correctionStats(ch: ClickHouse, rg: { from: string; to: string }) {
+  return ch.query(`SELECT model, uniqExact(sid, cityHash64(u)) user_turns,
+      uniqExactIf((sid, cityHash64(u)), match(u, ${lit(CORRECTION_RE)})) corrections
+    FROM (${turnStarts()}) GROUP BY model ORDER BY user_turns DESC LIMIT 50`, rg);
+}
+
+const findCorrections: ToolDef = {
+  name: "find_corrections",
+  description: "User turns that correct the agent (start with no / bro / wrong / stop / that's not / ...), each with the assistant turn before it, plus the correction rate per model.",
+  schema: { ...fromTo, model: z.string().optional(), limit: z.number().int().min(1).max(30).optional() },
+  async run(ch, { from, to, model, limit = 10 }) {
+    const rg = range(from, to);
+    const statsP = correctionStats(ch, rg);
+    const hits = await ch.query(`SELECT ts, trace_id, model, client, sid AS session_id, substring(u, 1, 400) AS correction
+      FROM (${turnStarts()}) WHERE match(u, ${lit(CORRECTION_RE)}) ${model ? "AND model = {m:String}" : ""}
+      ORDER BY ts DESC LIMIT 1 BY sid, cityHash64(u) LIMIT {lim:UInt32}`, { ...rg, m: model ?? "", lim: limit });
+    // The assistant turn before each correction, parsed only for the hits.
+    const prev = new Map<string, string>();
+    if (hits.length) {
+      const ids = hits.map((h) => lit(String(h.trace_id))).join(",");
+      for (const r of await ch.query(`SELECT trace_id, substring(${PREV_ASSISTANT_TEXT}, 1, 600) AS prev FROM proxy_requests WHERE ${RANGE_WHERE} AND trace_id IN (${ids})`, rg)) prev.set(String(r.trace_id), String(r.prev));
+    }
+    const examples = hits.map((h) => ({ ...h, assistant_before: prev.get(String(h.trace_id)) ?? "" }));
+    const per = (await statsP).map((r) => ({ ...r, correction_rate_pct: pct(Number(r.corrections), Number(r.user_turns)) }));
+    return { range: rg, rate_per_model: per, examples, matcher: "start of the user's message; prompt deduped per session" };
+  },
+};
+
+const compareModels: ToolDef = {
+  name: "compare_models",
+  description: "Per model: requests, error rate, p50/p95 latency, tokens per request and per user turn, cache hit rate, correction rate.",
+  schema: { ...fromTo },
+  async run(ch, { from, to }) {
+    const rg = range(from, to);
+    const [base, corr] = await Promise.all([
+      ch.query(`SELECT model, count() requests, sum(is_error) errors, round(quantile(0.5)(duration_ms)) p50_ms, round(quantile(0.95)(duration_ms)) p95_ms,
+          round(avg(input_tokens)) avg_input_tokens, round(avg(output_tokens)) avg_output_tokens, sum(input_tokens) in_sum, sum(output_tokens) out_sum, sum(cached_tokens) cached_sum
+        FROM proxy_requests WHERE ${RANGE_WHERE} AND model != '' GROUP BY model ORDER BY requests DESC LIMIT 40`, rg),
+      correctionStats(ch, rg),
+    ]);
+    const cm = new Map(corr.map((r) => [String(r.model), r]));
+    return {
+      range: rg,
+      models: base.map((r) => {
+        const c = cm.get(String(r.model));
+        const turns = Number(c?.user_turns ?? 0);
+        return {
+          model: r.model, requests: r.requests, error_rate_pct: pct(Number(r.errors), Number(r.requests)), p50_ms: r.p50_ms, p95_ms: r.p95_ms,
+          avg_input_tokens: r.avg_input_tokens, avg_output_tokens: r.avg_output_tokens,
+          user_turns: turns, tokens_per_turn: turns ? Math.round((Number(r.in_sum) + Number(r.out_sum)) / turns) : null,
+          cache_hit_pct: pct(Number(r.cached_sum), Number(r.in_sum)),
+          correction_rate_pct: pct(Number(c?.corrections ?? 0), turns),
+        };
+      }),
+    };
+  },
+};
+
+const contextWaste: ToolDef = {
+  name: "context_waste",
+  description: "Cache hit rate (cached_tokens / input_tokens) per model and per session, plus the largest sessions by request size.",
+  schema: { ...fromTo, limit: z.number().int().min(1).max(30).optional() },
+  async run(ch, { from, to, limit = 10 }) {
+    const rg = range(from, to);
+    // Sequential on purpose: both read request_body sizes; in parallel they can exceed the memory cap.
+    const perModel = await ch.query(`SELECT model, count() requests, sum(input_tokens) input_sum, sum(cached_tokens) cached_sum,
+          round(100 * cached_sum / nullIf(input_sum, 0), 1) cache_hit_pct, round(avg(${REQ_BYTES}) / 1024) avg_request_kb
+        FROM proxy_requests WHERE ${RANGE_WHERE} AND model != '' GROUP BY model ORDER BY input_sum DESC LIMIT 30`, rg);
+    const sessions = await ch.query(`SELECT session_id, any(client) client, groupUniqArray(3)(model) models, count() requests, min(ts) first, max(ts) last,
+          round(max(rb) / 1024) max_request_kb, round(sum(rb) / 1048576, 1) total_request_mb,
+          sum(input_tokens) input_sum, round(100 * sum(cached_tokens) / nullIf(input_sum, 0), 1) cache_hit_pct
+        FROM (${sessionized(`${REQ_BYTES} AS rb, input_tokens, cached_tokens, model`)})
+        GROUP BY session_id ORDER BY max_request_kb DESC LIMIT {lim:UInt32}`, { ...rg, lim: limit });
+    return { range: rg, per_model: perModel, largest_sessions: sessions, note: "cache_hit_pct = cached_tokens / input_tokens. Anthropic reports input_tokens WITHOUT cached tokens, so Claude rates can exceed 100 when a provider counts cached tokens outside input_tokens." };
+  },
+};
+
+const SKILL_EXPR = `arrayDistinct(arrayConcat(
+    extractAll(request_body, 'Launching skill: ([A-Za-z0-9_:.-]+)'),
+    extractAll(request_body, '/skills/([A-Za-z0-9_.-]+)/SKILL\\\\.md'),
+    if(positionCaseInsensitive(request_body, 'full send') > 0, ['full-send'], [])))`;
+
+const skillOutcomes: ToolDef = {
+  name: "skill_outcomes",
+  description: "Which skills get loaded (from proxy bodies) and how those sessions end: finished, ended in a question, or errored. Plus T3 turn terminal statuses.",
+  schema: { ...fromTo, skill: z.string().optional().describe("Only this skill, e.g. full-send"), limit: z.number().int().min(1).max(40).optional() },
+  async run(ch, { from, to, skill, limit = 25 }) {
+    const rg = range(from, to);
+    // Per session: skills seen, and its last request (classified below).
+    const sessions = await ch.query(`SELECT sid, arrayDistinct(arrayFlatten(groupArray(skills))) skills, count() requests, max(ts) last_ts, argMax(trace_id, ts) last_trace, argMax(is_error, ts) last_is_error
+      FROM (SELECT ts, trace_id, is_error, ${SESSION_EXPR} AS sid, ${SKILL_EXPR} AS skills FROM proxy_requests
+            WHERE ${RANGE_WHERE} AND (position(request_body, 'skill') > 0 OR positionCaseInsensitive(request_body, 'full send') > 0) AND client != 'google-genai-sdk')
+      WHERE sid != '' GROUP BY sid HAVING notEmpty(skills) ${skill ? "AND has(skills, {sk:String})" : ""} ORDER BY last_ts DESC LIMIT {lim:UInt32}`,
+      { ...rg, sk: skill ?? "", lim: limit });
+    const per: Record<string, { sessions: number; finished: number; question: number; error: number; last_seen: string; example_session: string }> = {};
+    const lastBySid = new Map<string, Row>();
+    if (sessions.length) {
+      const sids = sessions.map((s) => lit(String(s.sid))).join(",");
+      // Last request of each whole session (not just the skill-bearing ones), then its response.
+      const lasts = await ch.query(`SELECT sid, argMax(trace_id, ts) t FROM (SELECT ts, trace_id, ${SESSION_EXPR} AS sid FROM proxy_requests WHERE ${RANGE_WHERE} AND client != 'google-genai-sdk')
+          WHERE sid IN (${sids}) GROUP BY sid`, rg);
+      const tids = lasts.map((l) => lit(String(l.t))).join(",");
+      const bodies = tids ? await ch.query(`SELECT trace_id, is_error, response_body FROM proxy_requests WHERE ${RANGE_WHERE} AND trace_id IN (${tids})`, rg) : [];
+      const byTrace = new Map(bodies.map((b) => [String(b.trace_id), b]));
+      for (const l of lasts) { const b = byTrace.get(String(l.t)); if (b) lastBySid.set(String(l.sid), b); }
+    }
+    for (const s of sessions) {
+      const last = lastBySid.get(String(s.sid));
+      const ans = answerText(String(last?.response_body ?? ""));
+      const outcome = Number(last?.is_error ?? s.last_is_error) ? "error" : /\?\s*$/.test(ans.split("\n").filter((l) => l.trim()).pop() ?? "") ? "question" : "finished";
+      for (const k of s.skills as string[]) {
+        if (skill && k !== skill) continue;
+        const p = (per[k] ??= { sessions: 0, finished: 0, question: 0, error: 0, last_seen: "", example_session: String(s.sid) });
+        p.sessions++; p[outcome]++;
+        if (String(s.last_ts) > p.last_seen) p.last_seen = String(s.last_ts);
+      }
+    }
+    const t3 = await ch.query(`SELECT JSONExtractString(properties, 'terminalStatus') terminal_status, JSONExtractString(properties, 'interactionMode') mode, count() turns
+      FROM t3_events WHERE ${T3_RANGE_WHERE} AND event = 'provider.turn.completed' GROUP BY 1, 2 ORDER BY turns DESC LIMIT 10`, rg);
+    return {
+      range: rg, sessions_scanned: sessions.length,
+      skills: Object.entries(per).map(([skill, v]) => ({ skill, ...v })).sort((a, b) => b.sessions - a.sessions),
+      t3_turn_status: t3,
+      limits: "Outcome = how the session's last proxied request ended (error / final line ends with '?' / otherwise finished). t3_events has no thread or skill ids, so per-thread outcomes (PR merged, stopped for owner) need each machine's T3 thread SQLite ingested — follow-up.",
+    };
+  },
+};
+
+export const TOOLS: ToolDef[] = [describeData, query, getRequest, searchPrompts, getConversation, usageSummary, errors, t3Activity, findCorrections, compareModels, contextWaste, skillOutcomes];
