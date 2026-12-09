@@ -345,3 +345,150 @@ FROM ai.t3_ingest_heartbeats GROUP BY machine
 `ship-t3-threads.ts` remains the one-shot tool for a backfill or repair from a machine with
 ClickHouse access (`--machine` required). New machines don't need it: the sender's first sync
 sends every thread.
+
+## Standalone setup on a new machine (macOS / Linux, no Docker)
+
+Use this when standing up `ai-insight` on an isolated machine (for example, a work laptop not on
+Tailscale/omarchy). Everything runs natively with ClickHouse + Bun + `launchd` (macOS) or `systemd`
+(glibc Linux, since `t3-thread-sender.ts` calls `flock` via `libc.so.6`) — no Docker required.
+
+> **Scope:** This standalone setup creates all `ai.*` tables and runs continuous T3 thread metadata
+> ingest (`ai.t3_threads` and `ai.t3_ingest_heartbeats`), so `describe_data`, `thread_tree`, and
+> read-only SQL queries over threads work immediately. `proxy_requests`, `t3_events`, and
+> `cliproxy_usage` remain empty unless you also run a local LLM proxy / telemetry collector.
+>
+> **Model Routing & Evals:** `t3_resolve_models` and `t3-eval-ledger` are 100% Git-backed and do not
+> require ClickHouse; see `t3-patcher/README.md` for Model Routing setup.
+
+### Instructions for a T3 Code agent
+
+When asked to set up `ai-insight` (ClickHouse + MCP server + T3 thread sender) locally on a new
+machine, do the following:
+
+1. **Prerequisites**
+   - **T3 Code initialized:** Launch T3 Code at least once on this machine so `~/.t3/userdata/statev2.sqlite` and `~/.t3/userdata/environment-id` exist (otherwise set `T3_DB_PATH` and `T3_ENVIRONMENT_ID` explicitly in `t3-sender.env` in step 6).
+   - **Bun:** Ensure `bun` is on `PATH` (`curl -fsSL https://bun.sh/install | bash` if missing).
+   - **OpenSSL:** Ensure `openssl` is on `PATH` (used for generating tokens and portable SHA-256 hashes on both macOS and Linux).
+
+2. **Clone this repo and install dependencies**
+   ```sh
+   git clone https://github.com/BrettHamlin/ai-insight-mcp.git ~/Code/ai-insight-mcp
+   cd ~/Code/ai-insight-mcp
+   bun install
+   ```
+
+3. **Install and start native ClickHouse (no Docker)**
+   - **macOS:**
+     1. Install the native `clickhouse` binary (`brew install --cask clickhouse`, or `curl https://clickhouse.com/ | sh` and place `clickhouse` on `PATH`). Note: macOS exposes a single `clickhouse` binary (`clickhouse server` / `clickhouse client`), **not** `clickhouse-client`.
+     2. Create persistent directories and install the loopback-only server/users config (enables `access_management=1` for `default` on `127.0.0.1`/`::1` so `CREATE USER` / `CREATE SETTINGS PROFILE` / `GRANT` work):
+        ```sh
+        mkdir -p ~/.config/ai-insight-mcp ~/.local/share/clickhouse-local ~/Library/Logs ~/Library/LaunchAgents
+        cp deploy/clickhouse-local-config.xml ~/.config/ai-insight-mcp/clickhouse-config.xml
+        cp deploy/clickhouse-local-users.xml ~/.config/ai-insight-mcp/clickhouse-users.xml
+        # Replace __DATA__ ($HOME/.local/share/clickhouse-local), __CONFIG__ ($HOME/.config/ai-insight-mcp),
+        # and __LOGS__ ($HOME/Library/Logs) with absolute paths in clickhouse-config.xml.
+        ```
+     3. Install and start the LaunchAgent:
+        ```sh
+        cp deploy/com.ai-insight.clickhouse.plist ~/Library/LaunchAgents/
+        # Replace __CLICKHOUSE__ (command -v clickhouse), __HOME__, and __DATA__ with absolute paths.
+        launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.ai-insight.clickhouse.plist
+        launchctl enable gui/$(id -u)/com.ai-insight.clickhouse
+        ```
+     4. Set the client helper for step 4: `CH_CLIENT=(clickhouse client)`
+   - **Linux (glibc — Debian/Ubuntu/RHEL):**
+     1. Install `clickhouse-server` and `clickhouse-client` from the official ClickHouse APT/RPM repository, then `sudo systemctl enable --now clickhouse-server`.
+     2. Ensure the admin user has `<access_management>1</access_management>` (standard in `/etc/clickhouse-server/users.d/`).
+     3. Set the client helper for step 4: `CH_CLIENT=(clickhouse-client)` (append `--user default --password "<admin-pw>"` if you configured a `default` password during package installation; pass it via a file or env rather than committing it).
+   - **Verify HTTP + DDL client connectivity:**
+     ```sh
+     curl -sf http://127.0.0.1:8123/ping
+     "${CH_CLIENT[@]}" --query "SELECT 1"
+     ```
+
+4. **Bootstrap the ClickHouse schema and users**
+   - Pick a short lowercase machine label (e.g. `work-mac`, matching `^[a-z0-9][a-z0-9._-]{0,63}$`).
+   - Run the base schema and `gemini_sid` column:
+     ```sh
+     "${CH_CLIENT[@]}" --multiquery < sql/bootstrap.sql
+     "${CH_CLIENT[@]}" --multiquery < sql/gemini_sid.sql
+     ```
+   - Generate separate random passwords for the read-only MCP user (`insight_mcp`) and the ingest writer user (`t3_ingest`), and create both users in ClickHouse:
+     ```sh
+     sha256_hex() { printf %s "$1" | openssl dgst -sha256 -r | awk '{print $1}'; }
+
+     RO_PW=$(openssl rand -base64 32)
+     RO_HASH=$(sha256_hex "$RO_PW")
+     "${CH_CLIENT[@]}" --query "CREATE USER IF NOT EXISTS insight_mcp IDENTIFIED WITH sha256_hash BY '$RO_HASH' HOST LOCAL SETTINGS PROFILE 'insight_ro_profile'"
+     "${CH_CLIENT[@]}" --query "GRANT SELECT ON ai.* TO insight_mcp"
+
+     WR_PW=$(openssl rand -base64 32)
+     WR_HASH=$(sha256_hex "$WR_PW")
+     "${CH_CLIENT[@]}" --query "CREATE USER IF NOT EXISTS t3_ingest IDENTIFIED WITH sha256_hash BY '$WR_HASH' HOST IP '127.0.0.1', IP '::1'"
+     ```
+   - Apply the thread and ingest tables + grants:
+     ```sh
+     "${CH_CLIENT[@]}" --multiquery < sql/t3_threads.sql
+     "${CH_CLIENT[@]}" --multiquery < sql/t3_ingest.sql
+     "${CH_CLIENT[@]}" --query "GRANT INSERT, SELECT ON ai.t3_threads TO t3_ingest; GRANT INSERT, SELECT ON ai.t3_ingest_heartbeats TO t3_ingest;"
+     ```
+
+5. **Create `~/.config/ai-insight-mcp/server.env` (mode `0600`)**
+   - Generate two distinct random tokens: `MCP_TOKEN` (for T3 Code) and `INGEST_TOKEN` (for `t3-thread-sender`). Store only their SHA-256 hex hashes in `server.env`:
+     ```sh
+     mkdir -p ~/.config/ai-insight-mcp
+     MCP_TOKEN=$(openssl rand -hex 32)
+     MCP_HASH=$(sha256_hex "$MCP_TOKEN")
+     INGEST_TOKEN=$(openssl rand -hex 32)
+     INGEST_HASH=$(sha256_hex "$INGEST_TOKEN")
+     ```
+   - Write `~/.config/ai-insight-mcp/server.env` (`chmod 600`):
+     ```sh
+     HOST=127.0.0.1
+     PORT=8687
+     CH_URL=http://127.0.0.1:8123
+     CH_DATABASE=ai
+     CH_USER=insight_mcp
+     CH_PASSWORD=<RO_PW>
+     MCP_TOKEN_SHA256=<MCP_HASH>
+     INGEST_ALLOWED_MACHINES=<machine-label>
+     INGEST_TOKENS_SHA256={"<INGEST_HASH>":"<machine-label>"}
+     INGEST_CH_USER=t3_ingest
+     INGEST_CH_PASSWORD=<WR_PW>
+     ```
+
+6. **Install and start the `ai-insight-mcp` service**
+   - **macOS (`launchd`):**
+     ```sh
+     mkdir -p ~/Library/LaunchAgents
+     cp deploy/com.ai-insight.mcp.plist ~/Library/LaunchAgents/
+     # Replace __BUN__ (command -v bun), __REPO__ ($HOME/Code/ai-insight-mcp), and __HOME__ with absolute paths.
+     launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.ai-insight.mcp.plist
+     launchctl enable gui/$(id -u)/com.ai-insight.mcp
+     ```
+   - **Linux (`systemd`):** adapt `deploy/ai-insight-mcp.service` (remove `docker.service` from `After=`, replace `User=neo`, `WorkingDirectory`, `EnvironmentFile`, and `ExecStart` with your local user, checkout, `~/.config/ai-insight-mcp/server.env`, and absolute `bun` path) and enable with `sudo systemctl daemon-reload && sudo systemctl enable --now ai-insight-mcp`.
+   - Verify HTTP liveness: `curl -sf http://127.0.0.1:8687/healthz` returns `ok`.
+
+7. **Configure and start the local `t3-thread-sender`**
+   - Write `~/.config/ai-insight-mcp/t3-sender.env` (`chmod 600`):
+     ```sh
+     INGEST_URL=http://127.0.0.1:8687/ingest/t3-threads
+     INGEST_TOKEN=<INGEST_TOKEN>
+     # Optional if T3 userdata is not at ~/.t3/userdata:
+     # T3_DB_PATH=/path/to/statev2.sqlite
+     # T3_ENVIRONMENT_ID=<env-id>
+     ```
+   - Test once: `bun scripts/t3-thread-sender.ts --config ~/.config/ai-insight-mcp/t3-sender.env --once` (exits 0 when the server accepts the sync and heartbeat).
+   - Install the resident sender:
+     - **macOS (`launchd`):** `mkdir -p ~/Library/LaunchAgents`, copy `deploy/com.ai-insight.t3-thread-sender.plist` to `~/Library/LaunchAgents/`, replace `__BUN__`, `__REPO__`, and `__HOME__` with absolute paths, then `launchctl bootstrap` and `launchctl enable` as shown under **Install: macOS (launchd)** above.
+     - **Linux (`systemd`):** adapt `deploy/t3-thread-sender.service` (replace `User=neo`, `WorkingDirectory=/srv/stack/mcp/app`, and `/home/neo/...` Bun/config paths with your local user and absolute paths) before installing to `/etc/systemd/system/` and enabling with `systemctl`.
+
+8. **Register `ai-insight` in T3 Code and verify end-to-end**
+   - Register the MCP server via `t3_mcp_server_update` (never edit `settings.json` directly):
+     - Name: `ai-insight`
+     - Transport: HTTP, URL `http://127.0.0.1:8687/mcp`
+     - Header: `Authorization: Bearer <MCP_TOKEN>`
+   - Verify ClickHouse auth, ingest freshness, and actual thread rows:
+     1. Call `describe_data` on `ai-insight` and confirm `t3_thread_ingest` shows `<machine-label>` with `ok: true` and `stale: false`.
+     2. Call `query` on `ai-insight` with `SELECT count() AS n FROM ai.t3_threads FINAL WHERE machine = '<machine-label>'` and confirm `n > 0` (matching local T3 threads, or call `thread_tree` on a known local thread id).
+

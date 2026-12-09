@@ -501,6 +501,19 @@ export async function assertIngest(): Promise<void> {
   expect(() => ingestConfigFromEnv({ INGEST_TOKENS_SHA256: JSON.stringify({ [sha("x")]: "atlas.local" }), INGEST_CH_USER: "t3_ingest", INGEST_CH_PASSWORD: "pw" }))
     .toThrow("INGEST_TOKENS_SHA256 values must be one of: macbook-air, mac-mini, omarchy, karens-mac");
 
+  // Standalone installs can override the allowed machine set via INGEST_ALLOWED_MACHINES.
+  const customEnv = {
+    INGEST_ALLOWED_MACHINES: "work-mac, work-linux",
+    INGEST_TOKENS_SHA256: JSON.stringify({ [sha("w")]: "work-mac" }),
+    INGEST_CH_USER: "t3_ingest",
+    INGEST_CH_PASSWORD: "pw",
+    CH_USER: "insight_mcp",
+  };
+  expect(configuredIngestMachines(customEnv)).toEqual(["work-mac"]);
+  expect(ingestConfigFromEnv(customEnv)?.tokens.get(sha("w"))).toBe("work-mac");
+  expect(() => ingestConfigFromEnv({ ...customEnv, INGEST_ALLOWED_MACHINES: "Bad Name!" }))
+    .toThrow("INGEST_ALLOWED_MACHINES entry \"Bad Name!\"");
+
   // ---------------------------------------------------------------- sender
   const dir = mkdtempSync(join(tmpdir(), "t3-sender-test-"));
   try {

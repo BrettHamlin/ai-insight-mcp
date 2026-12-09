@@ -47,8 +47,24 @@ export interface IngestConfig {
   deadlineMs?: number;
 }
 
+const MACHINE_NAME_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/;
+
+/** Parse INGEST_ALLOWED_MACHINES (comma-separated), defaulting to KNOWN_MACHINES when unset. */
+export function allowedIngestMachines(env: Record<string, string | undefined> = process.env): readonly string[] {
+  const raw = env.INGEST_ALLOWED_MACHINES?.trim();
+  if (!raw) return KNOWN_MACHINES;
+  const list = raw.split(",").map((s) => s.trim()).filter(Boolean);
+  if (list.length === 0) throw new Error("INGEST_ALLOWED_MACHINES must list at least one machine name");
+  for (const m of list) {
+    if (!MACHINE_NAME_RE.test(m)) {
+      throw new Error(`INGEST_ALLOWED_MACHINES entry "${m}" must match ${MACHINE_NAME_RE}`);
+    }
+  }
+  return [...new Set(list)];
+}
+
 /** Parse INGEST_TOKENS_SHA256 (`{"<sha256 hex>": "<machine>"}`). Throws on anything malformed. */
-export function parseIngestTokens(json: string): Map<string, string> {
+export function parseIngestTokens(json: string, allowed: readonly string[] = KNOWN_MACHINES): Map<string, string> {
   let obj: unknown;
   try {
     obj = JSON.parse(json);
@@ -60,8 +76,8 @@ export function parseIngestTokens(json: string): Map<string, string> {
   for (const [hash, machine] of Object.entries(obj)) {
     const h = hash.toLowerCase();
     if (!/^[0-9a-f]{64}$/.test(h)) throw new Error("INGEST_TOKENS_SHA256 keys must be 64-char sha256 hex");
-    if (typeof machine !== "string" || !(KNOWN_MACHINES as readonly string[]).includes(machine)) {
-      throw new Error(`INGEST_TOKENS_SHA256 values must be one of: ${KNOWN_MACHINES.join(", ")}`);
+    if (typeof machine !== "string" || !allowed.includes(machine)) {
+      throw new Error(`INGEST_TOKENS_SHA256 values must be one of: ${allowed.join(", ")}`);
     }
     out.set(h, machine);
   }
@@ -75,14 +91,14 @@ export function parseIngestTokens(json: string): Map<string, string> {
  */
 export function configuredIngestMachines(env: Record<string, string | undefined> = process.env): string[] {
   const raw = env.INGEST_TOKENS_SHA256?.trim();
-  return raw ? [...new Set(parseIngestTokens(raw).values())].sort() : [];
+  return raw ? [...new Set(parseIngestTokens(raw, allowedIngestMachines(env)).values())].sort() : [];
 }
 
 /** Ingest config from env, or null when INGEST_TOKENS_SHA256 is unset (the route then 404s). */
 export function ingestConfigFromEnv(env: Record<string, string | undefined> = process.env): IngestConfig | null {
   const raw = env.INGEST_TOKENS_SHA256?.trim();
   if (!raw) return null;
-  const tokens = parseIngestTokens(raw);
+  const tokens = parseIngestTokens(raw, allowedIngestMachines(env));
   const user = env.INGEST_CH_USER;
   const password = env.INGEST_CH_PASSWORD;
   if (!user || password === undefined) throw new Error("INGEST_CH_USER and INGEST_CH_PASSWORD must be set when INGEST_TOKENS_SHA256 is");

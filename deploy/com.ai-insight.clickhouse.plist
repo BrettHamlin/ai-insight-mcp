@@ -1,0 +1,39 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  LaunchAgent for a standalone local ClickHouse server on macOS (no Docker).
+  Template: replace every placeholder with an ABSOLUTE path before installing
+  (launchd does not expand ~ or $HOME, and its PATH is minimal):
+    __CLICKHOUSE__  output of `command -v clickhouse`, e.g. /opt/homebrew/bin/clickhouse
+    __HOME__        your home directory, e.g. /Users/you
+    __DATA__        persistent data directory, e.g. /Users/you/.local/share/clickhouse-local
+  Install (see README "Standalone setup on a new machine"):
+    mkdir -p ~/Library/LaunchAgents
+    cp deploy/com.ai-insight.clickhouse.plist ~/Library/LaunchAgents/ && edit the placeholders
+    launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.ai-insight.clickhouse.plist
+    launchctl enable gui/$(id -u)/com.ai-insight.clickhouse
+-->
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.ai-insight.clickhouse</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>__CLICKHOUSE__</string>
+    <string>server</string>
+    <string>--config-file=__HOME__/.config/ai-insight-mcp/clickhouse-config.xml</string>
+  </array>
+  <key>WorkingDirectory</key>
+  <string>__DATA__</string>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+  <key>ThrottleInterval</key>
+  <integer>10</integer>
+  <key>StandardOutPath</key>
+  <string>__HOME__/Library/Logs/clickhouse-launchd.log</string>
+  <key>StandardErrorPath</key>
+  <string>__HOME__/Library/Logs/clickhouse-launchd.err.log</string>
+</dict>
+</plist>
