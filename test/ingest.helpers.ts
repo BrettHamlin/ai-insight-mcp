@@ -4,9 +4,9 @@ import { expect } from "bun:test";
 import { Database } from "bun:sqlite";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, writeFileSync, chmodSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync, chmodSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { ClickHouse, type Row } from "../src/ch.ts";
 import { INGEST_DEADLINE_MS, configuredIngestMachines, ingestConfigFromEnv, ingestFreshness, machineForToken, parseIngestTokens, planWrites, type IngestConfig } from "../src/ingest.ts";
 import { createFetchHandler } from "../src/server.ts";
@@ -940,6 +940,27 @@ export async function assertIngest(): Promise<void> {
     const warns: string[] = [];
     expect(readState(corruptPath, (m) => warns.push(m))).toEqual({ hashes: new Map(), pending: new Set(), corrupt: true });
     expect(warns).toEqual(["state file unreadable (invalid JSON); starting from an empty state"]);
+    // Follow-up 5: valid JSON of the wrong shape is also read as empty, with one warning.
+    const shapePath = join(dir, "shape-state.json");
+    for (const bad of ['{"pending":"t-root"}', '{"hashes":{"t-root":1}}', '{"hashes":["x"]}', "[]", "null"]) {
+      writeFileSync(shapePath, bad);
+      const w: string[] = [];
+      expect([readState(shapePath, (m) => w.push(m)), w]).toEqual([{ hashes: new Map(), pending: new Set(), corrupt: true }, ["state file has an invalid shape; starting from an empty state"]]);
+    }
+    writeFileSync(shapePath, '{"version":1,"hashes":{"t-root":"h1"},"pending":["t-root"]}');
+    expect(readState(shapePath)).toEqual({ hashes: new Map([["t-root", "h1"]]), pending: new Set(["t-root"]) });
+    // Follow-up 4: errors reading the file itself are thrown, not treated as a corrupt state.
+    const dirState = join(dir, "state-is-a-dir.json");
+    mkdirSync(dirState);
+    expect(() => readState(dirState)).toThrow("EISDIR");
+    const unreadable = join(dir, "unreadable-state.json");
+    writeFileSync(unreadable, "{}");
+    chmodSync(unreadable, 0o000);
+    try {
+      expect(() => readState(unreadable)).toThrow("EACCES");
+    } finally {
+      chmodSync(unreadable, 0o600);
+    }
     writeFileSync(corruptPath, '{"hashes": {"t-root": "ab');
     const logs15: string[] = [];
     const s15 = new T3Sender({ ...cfg2, statePath: corruptPath }, { fetchFn: toHandler, now: () => now, log: (l) => logs15.push(l) });
@@ -998,6 +1019,56 @@ export async function assertIngest(): Promise<void> {
       chmodSync(lockedDir, 0o700);
       s17.close();
     }
+
+    // Follow-up 6: a state directory with spaces nested in the database directory (also with
+    // spaces) is stripped whole: the longest known directory goes first.
+    const dbDir = join(dir, "My DB");
+    mkdirSync(dbDir);
+    buildFixtureSqlite(join(dbDir, "statev2.sqlite")).close();
+    writeFileSync(join(dbDir, "environment-id"), "env-fixture\n");
+    // The state directory "Sub State/deeper" can't be created because "Sub State" is a file: the
+    // error names the state directory itself, which must reduce to its last component.
+    writeFileSync(join(dbDir, "Sub State"), "not a directory");
+    const logs18: string[] = [];
+    const s18 = new T3Sender({ ...cfg2, dbPath: join(dbDir, "statev2.sqlite"), statePath: join(dbDir, "Sub State", "deeper", "state.json") }, { fetchFn: toHandler, now: () => now, log: (l) => logs18.push(l) });
+    try {
+      expect((await s18.sync()).error).toBe("ENOTDIR: not a directory, mkdir 'deeper'");
+      expect(logs18.some((l) => l.includes("My DB") || l.includes("Sub State") || l.includes(dir))).toBe(false);
+    } finally {
+      s18.close();
+    }
+
+    // Follow-up 1: a backup copied over the live file in place keeps the inode, and the reader's
+    // data_version doesn't move; size/mtime differ, so the next poll reopens and ships the change.
+    // WAL mode with T3's writer connection open, as in the reviewer's reproduction (in rollback mode
+    // SQLite's header change counter already reveals the copy).
+    const walDb = new Database(cfg2.dbPath);
+    walDb.exec("PRAGMA journal_mode = WAL");
+    walDb.query("INSERT INTO orchestration_v2_projection_messages VALUES ('wal-1', 't-root', '{}')").run();
+    walDb.exec("PRAGMA wal_checkpoint(TRUNCATE)");
+    const s19 = new T3Sender(cfg2, { fetchFn: toHandler, now: () => now, log: () => {} });
+    now += 10_000;
+    expect(await s19.tick()).toBe("sync");
+    now += 10_000;
+    expect(await s19.tick()).toBe("idle");
+    const copySrc = join(dir2, "copy-source.sqlite");
+    const copied = buildFixtureSqlite(copySrc);
+    copied.query("UPDATE orchestration_v2_projection_threads SET title = 'Copied in place' WHERE thread_id = 't-root'").run();
+    copied.exec("PRAGMA journal_mode = WAL");
+    copied.close();
+    const inoLive = statSync(cfg2.dbPath).ino;
+    copyFileSync(copySrc, cfg2.dbPath);
+    expect(statSync(cfg2.dbPath).ino).toBe(inoLive);
+    const reqI: string[][] = [];
+    (s19 as unknown as { fetchFn: typeof fetch }).fetchFn = ((input: string | URL | Request, init?: RequestInit) => {
+      reqI.push((JSON.parse(String(init?.body)).rows as T3ThreadRow[]).map((r) => `${r.thread_id}=${r.title}`));
+      return toHandler(input, init);
+    }) as typeof fetch;
+    now += 10_000;
+    expect(await s19.tick()).toBe("sync");
+    expect([reqI, ch.latest("macbook-air", "t-root")!.title]).toEqual([[["t-root=Copied in place"]], "Copied in place"]);
+    s19.close();
+    walDb.close();
     writer.close();
 
     // (g) single-instance lock.
@@ -1012,7 +1083,7 @@ export async function assertIngest(): Promise<void> {
     release();
     expect(existsSync(lockPath)).toBe(false);
     // A lock left by a dead process is taken over; the lock records our pid and start time.
-    const myStart = processStart(process.pid);
+    const myStart = processStart(process.pid) ?? "";
     expect(/^\w{3} \w{3} \d{1,2} \d{2}:\d{2}:\d{2} \d{4}$/.test(myStart)).toBe(true);
     const dead = spawnSync("/usr/bin/true");
     writeFileSync(lockPath, `${dead.pid} ${myStart}`);
@@ -1029,6 +1100,44 @@ export async function assertIngest(): Promise<void> {
     writeFileSync(lockPath, String(process.pid)); // an old-format lock without a start time
     const release4 = acquireLock(lockPath);
     release4();
+    // Follow-up 2: a second sender starting at the instant the lock file appears finds it complete
+    // (pid and start time, linked into place) and is refused; no temp file is left behind.
+    const raced: string[] = [];
+    const release5 = acquireLock(lockPath, {
+      afterCreate: () => {
+        if (raced.length) return;
+        try {
+          acquireLock(lockPath);
+          raced.push("acquired");
+        } catch (e) {
+          raced.push((e as Error).message);
+        }
+      },
+    });
+    expect([raced, readFileSync(lockPath, "utf8")]).toEqual([[`another t3-thread-sender is running (pid ${process.pid}, lock ${lockPath})`], `${process.pid} ${myStart}`]);
+    release5();
+    expect(readdirSync(dirname(lockPath)).filter((f) => f.endsWith(".tmp"))).toEqual([]);
+    // Follow-up 3: ps always runs as /bin/ps under TZ=UTC, LC_ALL=C, so our own time zone can't
+    // change the recorded start time. If ps can't run at all, a live pid holds the lock (logged).
+    // A stand-in ps that prints the TZ and locale it was run with.
+    const fakePs = join(dir, "fake-ps");
+    writeFileSync(fakePs, '#!/bin/sh\necho "TZ=$TZ LC_ALL=$LC_ALL"\n');
+    chmodSync(fakePs, 0o755);
+    expect(processStart(process.pid, fakePs)).toBe("TZ=UTC LC_ALL=C");
+    // By default it is /bin/ps, never whatever "ps" comes first on PATH.
+    const fakeBin = join(dir, "fake-bin");
+    mkdirSync(fakeBin);
+    writeFileSync(join(fakeBin, "ps"), "#!/bin/sh\necho FAKE\n");
+    chmodSync(join(fakeBin, "ps"), 0o755);
+    const senderModule = join(import.meta.dir, "..", "scripts", "t3-thread-sender.ts");
+    const viaPath = spawnSync(process.execPath, ["-e", `import { processStart } from ${JSON.stringify(senderModule)}; console.log(processStart(process.pid))`], { encoding: "utf8", env: { PATH: `${fakeBin}:${process.env.PATH ?? ""}`, HOME: dir } });
+    expect(/^\w{3} \w{3} \d{1,2} \d{2}:\d{2}:\d{2} \d{4}\n$/.test(viaPath.stdout)).toBe(true);
+    expect(processStart(process.pid, "/nonexistent/ps")).toBe(null);
+    writeFileSync(lockPath, `${process.pid} Thu Jan 1 00:00:00 1970`);
+    const lockLogs: string[] = [];
+    expect(() => acquireLock(lockPath, { psPath: "/nonexistent/ps", log: (l) => lockLogs.push(l) })).toThrow(`another t3-thread-sender is running (pid ${process.pid}, lock ${lockPath})`);
+    expect(lockLogs.map((l) => JSON.parse(l))).toEqual([{ event: "warning", error: `cannot run ps to check the lock owner's start time; treating live pid ${process.pid} as holding the lock` }]);
+    rmSync(lockPath);
 
     // (h) the backfill shipper refuses a real ship without an explicit known machine.
     const known = "macbook-air, mac-mini, omarchy, karens-mac";

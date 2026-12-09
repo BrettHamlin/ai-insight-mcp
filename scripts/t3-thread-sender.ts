@@ -19,7 +19,7 @@
 import { Database } from "bun:sqlite";
 import { createHash } from "node:crypto";
 import { spawnSync } from "node:child_process";
-import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, statSync, writeSync } from "node:fs";
+import { closeSync, existsSync, fsyncSync, linkSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, statSync, unlinkSync, writeSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { extractThreadsFromDb, loadEnvFile, resolveEnvironmentId } from "./ship-t3-threads.ts";
@@ -102,19 +102,33 @@ export interface SenderState {
 }
 
 /**
- * Read the state file. An empty or invalid one (e.g. after an unclean shutdown) is reported via
- * `warn` and read as empty: resending every row is safe, the server drops identical rows.
+ * Read the state file. Empty content, invalid JSON, or a wrong shape (e.g. after an unclean
+ * shutdown) is reported via `warn` and read as empty: resending every row is safe, the server
+ * drops identical rows. Errors reading the file itself (EACCES, EISDIR, ...) are thrown.
  */
 export function readState(path: string, warn: (msg: string) => void = () => {}): SenderState & { corrupt?: true } {
   if (!existsSync(path)) return { hashes: new Map(), pending: new Set() };
+  const text = readFileSync(path, "utf8");
+  const empty = (msg: string) => {
+    warn(msg);
+    return { hashes: new Map<string, string>(), pending: new Set<string>(), corrupt: true as const };
+  };
+  let parsed: unknown;
   try {
-    const parsed = JSON.parse(readFileSync(path, "utf8")) as { hashes?: Record<string, string>; pending?: string[] };
-    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error("not an object");
-    return { hashes: new Map(Object.entries(parsed.hashes ?? {})), pending: new Set(parsed.pending ?? []) };
+    parsed = JSON.parse(text);
   } catch {
-    warn("state file unreadable (invalid JSON); starting from an empty state");
-    return { hashes: new Map(), pending: new Set(), corrupt: true };
+    return empty("state file unreadable (invalid JSON); starting from an empty state");
   }
+  const o = parsed as { hashes?: unknown; pending?: unknown };
+  const isObj = (v: unknown) => Boolean(v) && typeof v === "object" && !Array.isArray(v);
+  if (
+    !isObj(o) ||
+    (o.hashes !== undefined && (!isObj(o.hashes) || !Object.values(o.hashes as object).every((h) => typeof h === "string"))) ||
+    (o.pending !== undefined && (!Array.isArray(o.pending) || !o.pending.every((id) => typeof id === "string")))
+  ) {
+    return empty("state file has an invalid shape; starting from an empty state");
+  }
+  return { hashes: new Map(Object.entries((o.hashes ?? {}) as Record<string, string>)), pending: new Set((o.pending ?? []) as string[]) };
 }
 
 /** Write the state atomically: a 0600 temp file in the same directory, then rename over the old one. */
@@ -131,37 +145,71 @@ export function writeStateAtomic(path: string, state: SenderState): void {
   renameSync(tmp, path);
 }
 
-/**
- * Single-instance lock: create `<state>.lock` exclusively and write our pid and its start time.
- * The lock is held only while that pid is alive AND started at the recorded time; otherwise (the
- * process is gone, or after a reboot the pid now belongs to another process) it is taken over.
- */
-export function acquireLock(lockPath: string): () => void {
-  mkdirSync(dirname(lockPath), { recursive: true, mode: 0o700 });
-  for (let attempt = 0; attempt < 2; attempt++) {
-    try {
-      const fd = openSync(lockPath, "wx", 0o600);
-      writeSync(fd, `${process.pid} ${processStart(process.pid)}`);
-      closeSync(fd);
-      return () => rmSync(lockPath, { force: true });
-    } catch (e) {
-      if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e;
-      const text = readFileSync(lockPath, "utf8").trim();
-      const sp = text.indexOf(" ");
-      const pid = Number(sp < 0 ? text : text.slice(0, sp));
-      const started = sp < 0 ? "" : text.slice(sp + 1);
-      if (Number.isInteger(pid) && pid > 0 && pidAlive(pid) && started !== "" && processStart(pid) === started) {
-        throw new Error(`another t3-thread-sender is running (pid ${pid}, lock ${lockPath})`);
-      }
-      rmSync(lockPath, { force: true }); // stale: its process is gone (or the pid was reused)
-    }
-  }
-  throw new Error(`could not take lock ${lockPath}`);
+export interface LockOptions {
+  /** Test seam: runs right after the lock file has appeared at lockPath. */
+  afterCreate?: () => void;
+  psPath?: string;
+  log?: (line: string) => void;
 }
 
-/** A process's start time as `ps -o lstart=` prints it (macOS and Linux), or "" if unknown. */
-export function processStart(pid: number): string {
-  const r = spawnSync("ps", ["-o", "lstart=", "-p", String(pid)], { encoding: "utf8" });
+/**
+ * Single-instance lock at `<state>.lock` holding our pid and its start time. The content is
+ * written to a temp file first and hard-linked into place, so the lock never exists empty and
+ * link() fails with EEXIST if another sender got there first. The lock is held while that pid is
+ * alive AND started at the recorded time (if `ps` can't run at all, a live pid holds it); otherwise
+ * it is stale (process gone, or the pid reused after a reboot): unlink it and link again once; a
+ * sender that loses that race gets EEXIST and exits.
+ */
+export function acquireLock(lockPath: string, opts: LockOptions = {}): () => void {
+  const psPath = opts.psPath ?? "/bin/ps";
+  const log = opts.log ?? ((line: string) => console.error(line));
+  mkdirSync(dirname(lockPath), { recursive: true, mode: 0o700 });
+  const tmp = `${lockPath}.${process.pid}.tmp`;
+  const fd = openSync(tmp, "w", 0o600);
+  try {
+    writeSync(fd, `${process.pid} ${processStart(process.pid, psPath) ?? ""}`);
+    fsyncSync(fd);
+  } finally {
+    closeSync(fd);
+  }
+  const held = (pid: number) => new Error(`another t3-thread-sender is running (pid ${pid}, lock ${lockPath})`);
+  try {
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        linkSync(tmp, lockPath);
+        opts.afterCreate?.();
+        return () => rmSync(lockPath, { force: true });
+      } catch (e) {
+        if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e;
+        if (attempt > 0) throw new Error(`another t3-thread-sender took lock ${lockPath} first`);
+        const text = readFileSync(lockPath, "utf8").trim();
+        const sp = text.indexOf(" ");
+        const pid = Number(sp < 0 ? text : text.slice(0, sp));
+        const started = sp < 0 ? "" : text.slice(sp + 1);
+        if (Number.isInteger(pid) && pid > 0 && pidAlive(pid)) {
+          const actual = processStart(pid, psPath);
+          if (actual === null) {
+            log(JSON.stringify({ event: "warning", error: `cannot run ps to check the lock owner's start time; treating live pid ${pid} as holding the lock` }));
+            throw held(pid);
+          }
+          if (started !== "" && actual === started) throw held(pid);
+        }
+        unlinkSync(lockPath); // stale: its process is gone (or the pid was reused)
+      }
+    }
+    throw new Error(`could not take lock ${lockPath}`);
+  } finally {
+    rmSync(tmp, { force: true });
+  }
+}
+
+/**
+ * A process's start time as `ps -o lstart=` prints it, always in UTC and the C locale so the
+ * format doesn't depend on our environment; "" if there is no such process, null if ps can't run.
+ */
+export function processStart(pid: number, psPath = "/bin/ps"): string | null {
+  const r = spawnSync(psPath, ["-o", "lstart=", "-p", String(pid)], { encoding: "utf8", env: { TZ: "UTC", LC_ALL: "C" } });
+  if (r.error) return null;
   return r.status === 0 ? String(r.stdout).trim().replace(/\s+/g, " ") : "";
 }
 
@@ -174,11 +222,14 @@ function pidAlive(pid: number): boolean {
   }
 }
 
-/** "dev:ino" of the file at `path`, or null if there is none. */
+/**
+ * "dev:ino:size:mtimeMs" of the file at `path`, or null if there is none. Size and mtime catch a
+ * file copied over in place (same inode), which doesn't move the reader's data_version.
+ */
 function fileIdent(path: string): string | null {
   try {
     const st = statSync(path);
-    return `${st.dev}:${st.ino}`;
+    return `${st.dev}:${st.ino}:${st.size}:${st.mtimeMs}`;
   } catch {
     return null;
   }
@@ -339,8 +390,11 @@ export class T3Sender {
    * space-free path to its file name.
    */
   private sanitize(msg: string): string {
-    for (const p of [this.cfg.dbPath, this.cfg.statePath]) {
-      msg = msg.split(p).join(basename(p)).split(dirname(p) + "/").join("").split(dirname(p)).join(basename(dirname(p)));
+    // Longest first, so a directory nested in another known one is stripped whole.
+    const byLength = (a: string, b: string) => b.length - a.length;
+    for (const p of [this.cfg.dbPath, this.cfg.statePath].sort(byLength)) msg = msg.split(p).join(basename(p));
+    for (const d of [dirname(this.cfg.dbPath), dirname(this.cfg.statePath)].sort(byLength)) {
+      msg = msg.split(d + "/").join("").split(d).join(basename(d));
     }
     return msg.replace(/(?:[A-Za-z]:)?(?:[\\/][^\s\\/:]+)*[\\/]([^\s\\/]+)/g, "$1");
   }
