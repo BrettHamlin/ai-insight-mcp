@@ -337,14 +337,13 @@ function turnStarts(extra = ""): string {
   return `SELECT ts, trace_id, model, client,
       if(sid0 != '', sid0, ${GEMINI_SID_COL}) AS sid,
       u ${extra}
-    FROM (SELECT ts, trace_id, model, client, sid0, ${msgText("last")} AS u, request_body
-      FROM (SELECT ts, trace_id, model, client, ${SESSION_EXPR} AS sid0, ${LAST_MSG} AS last, request_body
+    FROM (SELECT ts, trace_id, model, client, sid0, ${GEMINI_SID_COL}, ${msgText("last")} AS u, request_body
+      FROM (SELECT ts, trace_id, model, client, ${SESSION_EXPR} AS sid0, ${GEMINI_SID_COL}, ${LAST_MSG} AS last, request_body
         FROM proxy_requests WHERE ${RANGE_WHERE} AND NOT is_error)
       WHERE ${msgRole("last")} = 'user')
     WHERE u != ''`;
 }
 
-/** One scan: per model, user turns, corrections, and the correction rows themselves (rare, so collected whole). */
 /** One scan: per model, distinct user turns, corrections, and the newest distinct correction rows. */
 async function correctionStats(ch: ClickHouse, rg: { from: string; to: string }) {
   return ch.query(`SELECT model, count() user_turns, countIf(is_corr) corrections,
