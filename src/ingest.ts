@@ -1,11 +1,11 @@
 // POST /ingest/t3-threads: per-machine T3 thread metadata ingest, plus the read-side freshness
 // helper the MCP tools use. The only write path in this server, and it never uses the read-only
 // MCP ClickHouse user: writes go through a separate writer login (INGEST_CH_USER/PASSWORD) with
-// INSERT on ai.t3_threads + ai.t3_ingest_heartbeats and SELECT on ai.t3_threads.
+// INSERT + SELECT on ai.t3_threads and ai.t3_ingest_heartbeats.
 import { createHash, timingSafeEqual } from "node:crypto";
 import { ClickHouse, chErrorCode, type ChConfig, type Row } from "./ch.ts";
 import { lit } from "./sql.ts";
-import { T3_ROW_FIELDS, formatChTime, parseChTime, validateThreadRow, type T3ThreadRow } from "./t3-thread-row.ts";
+import { CH_TIME_RE, KNOWN_MACHINES, T3_ROW_FIELDS, formatChTime, parseChTime, validateThreadRow, type T3ThreadRow } from "./t3-thread-row.ts";
 import { chTime } from "./util.ts";
 
 export const INGEST_PATH = "/ingest/t3-threads";
@@ -15,6 +15,13 @@ export const ERROR_CAP = 300;
 /** Thread ids per `IN (...)` lookup; keeps each SELECT well under max_query_size (256 KiB). */
 export const LOOKUP_CHUNK = 500;
 export const STALE_AFTER_MS = 15 * 60_000;
+/**
+ * Whole-request budget for ClickHouse work, including the wait for the machine's lock. The sender's
+ * fetch timeout (60 s, scripts/t3-thread-sender.ts) is set above it, so a sender never gives up on
+ * (and resends past) a request the server may still apply.
+ */
+export const INGEST_DEADLINE_MS = 40_000;
+const EPOCH = "1970-01-01 00:00:00.000";
 
 export interface IngestConfig {
   /** sha256 hex of each ingest token -> the machine it belongs to. */
@@ -38,13 +45,24 @@ export function parseIngestTokens(json: string): Map<string, string> {
   for (const [hash, machine] of Object.entries(obj)) {
     const h = hash.toLowerCase();
     if (!/^[0-9a-f]{64}$/.test(h)) throw new Error("INGEST_TOKENS_SHA256 keys must be 64-char sha256 hex");
-    if (typeof machine !== "string" || !/^[a-z0-9][a-z0-9-]{0,62}$/.test(machine)) {
-      throw new Error("INGEST_TOKENS_SHA256 values must be machine names like mac-mini");
+    if (typeof machine !== "string" || !(KNOWN_MACHINES as readonly string[]).includes(machine)) {
+      throw new Error(`INGEST_TOKENS_SHA256 values must be one of: ${KNOWN_MACHINES.join(", ")}`);
     }
     out.set(h, machine);
   }
   if (out.size === 0) throw new Error("INGEST_TOKENS_SHA256 has no tokens");
   return out;
+}
+
+/**
+ * Machines expected to send heartbeats: INGEST_MACHINES (comma list; lets a process without the
+ * token map know the names), else the values of INGEST_TOKENS_SHA256. Sorted, unique.
+ */
+export function configuredIngestMachines(env: Record<string, string | undefined> = process.env): string[] {
+  const list = env.INGEST_MACHINES?.trim()
+    ? env.INGEST_MACHINES.split(",").map((m) => m.trim()).filter(Boolean)
+    : env.INGEST_TOKENS_SHA256?.trim() ? [...parseIngestTokens(env.INGEST_TOKENS_SHA256).values()] : [];
+  return [...new Set(list)].sort();
 }
 
 /** Ingest config from env, or null when INGEST_TOKENS_SHA256 is unset (the route then 404s). */
@@ -94,10 +112,12 @@ export interface HeartbeatRow {
   sender_version: string;
   error: string;
   ok: number;
+  /** When the sender read SQLite for these rows; epoch for an empty heartbeat. */
+  snapshot_at: string;
 }
 
 /** INSERT rows as JSONEachRow and wait for ClickHouse to finish; a 200 carrying an exception is a failure. */
-async function chInsert(cfg: ChConfig, table: string, rows: object[], fetchFn: typeof fetch): Promise<void> {
+async function chInsert(cfg: ChConfig, table: string, rows: object[], fetchFn: typeof fetch, timeoutMs = 30_000): Promise<void> {
   const u = new URL(cfg.url);
   u.searchParams.set("database", cfg.database);
   u.searchParams.set("query", `INSERT INTO ${table} FORMAT JSONEachRow`);
@@ -106,7 +126,7 @@ async function chInsert(cfg: ChConfig, table: string, rows: object[], fetchFn: t
     method: "POST",
     headers: { "X-ClickHouse-User": cfg.user, "X-ClickHouse-Key": cfg.password, "Content-Type": "application/x-ndjson; charset=utf-8" },
     body: rows.map((r) => JSON.stringify(r)).join("\n") + "\n",
-    signal: AbortSignal.timeout(30_000),
+    signal: AbortSignal.timeout(Math.max(1, timeoutMs)),
   });
   const text = await res.text();
   const code = /Code: (\d+)/.exec(text)?.[1];
@@ -138,7 +158,7 @@ async function readCapped(req: Request, max: number): Promise<string | null> {
   return Buffer.concat(chunks).toString("utf8");
 }
 
-type Parsed = { rows: T3ThreadRow[]; sender: { version: string; rows_scanned: number; error: string } };
+type Parsed = { rows: T3ThreadRow[]; snapshotAt: string; sender: { version: string; rows_scanned: number; error: string } };
 
 function parseBody(text: string): Parsed | { status: number; error: string } {
   let body: unknown;
@@ -156,6 +176,11 @@ function parseBody(text: string): Parsed | { status: number; error: string } {
     || !Number.isInteger(s.rows_scanned) || s.rows_scanned < 0 || (s.error !== undefined && typeof s.error !== "string")) {
     return { status: 400, error: "sender must be {version: string, rows_scanned: non-negative integer, error?: string}" };
   }
+  // snapshot_at: when the sender read SQLite. Required with rows; an empty heartbeat may omit it.
+  const snap = b.snapshot_at;
+  if (snap === undefined ? b.rows.length > 0 : typeof snap !== "string" || !CH_TIME_RE.test(snap) || Number.isNaN(parseChTime(snap))) {
+    return { status: 400, error: "snapshot_at must be 'YYYY-MM-DD hh:mm:ss.sss' UTC" };
+  }
   const rows: T3ThreadRow[] = [];
   const seen = new Set<string>();
   for (let i = 0; i < b.rows.length; i++) {
@@ -165,7 +190,7 @@ function parseBody(text: string): Parsed | { status: number; error: string } {
     seen.add(v.row.thread_id);
     rows.push(v.row);
   }
-  return { rows, sender: { version: sanitizeError(s.version, 64), rows_scanned: s.rows_scanned, error: sanitizeError(s.error) } };
+  return { rows, snapshotAt: b.rows.length ? (snap as string) : EPOCH, sender: { version: sanitizeError(s.version, 64), rows_scanned: s.rows_scanned, error: sanitizeError(s.error) } };
 }
 
 /** Same content as the stored row, ignoring machine (set by the server) and the version itself. */
@@ -208,13 +233,14 @@ export function planWrites(incoming: T3ThreadRow[], stored: Map<string, Row>): {
 }
 
 /** Latest stored row per thread id for one machine, looked up in IN-list chunks. */
-async function storedLatest(ch: ClickHouse, machine: string, ids: string[]): Promise<Map<string, Row>> {
+async function storedLatest(ch: ClickHouse, machine: string, ids: string[], timeoutMs: () => number): Promise<Map<string, Row>> {
   const out = new Map<string, Row>();
   for (let i = 0; i < ids.length; i += LOOKUP_CHUNK) {
     const chunk = ids.slice(i, i + LOOKUP_CHUNK);
     const rows = await ch.query(
       `SELECT ${T3_ROW_FIELDS.join(", ")} FROM t3_threads FINAL WHERE machine = {m:String} AND thread_id IN (${chunk.map(lit).join(", ")})`,
       { m: machine },
+      { timeoutMs: timeoutMs() },
     );
     for (const r of rows) out.set(String(r.thread_id), r);
   }
@@ -252,31 +278,91 @@ export async function handleIngest(req: Request, cfg: IngestConfig): Promise<Res
     sender_version: parsed.sender.version,
     error: sanitizeError([parsed.sender.error, serverError].filter(Boolean).join(" | ")),
     ok: ok ? 1 : 0,
+    snapshot_at: parsed.snapshotAt,
   });
 
+  const st = stateOf(cfg);
+  const deadline = started + INGEST_DEADLINE_MS;
+  const left = () => {
+    const ms = deadline - Date.now();
+    if (ms <= 0) throw new Error(`ingest deadline of ${INGEST_DEADLINE_MS} ms passed`);
+    return ms;
+  };
+  const ch = new ClickHouse(cfg.writer, fetchFn);
   let plan = { write: [] as T3ThreadRow[], bumped: 0 };
+  let stale = false;
   try {
-    if (rows.length) {
-      const stored = await storedLatest(new ClickHouse(cfg.writer, fetchFn), machine, rows.map((r) => r.thread_id));
-      plan = planWrites(rows, stored);
-      if (plan.write.length) await chInsert(cfg.writer, "t3_threads", plan.write, fetchFn);
+    // Newest accepted snapshot, read once per machine per process (durable in the heartbeats table).
+    if (rows.length && !st.newest.has(machine)) {
+      const got = await ch.query(
+        `SELECT max(snapshot_at) AS s FROM t3_ingest_heartbeats WHERE machine = {m:String} AND ok = 1`,
+        { m: machine },
+        { timeoutMs: left() },
+      );
+      const ms = parseChTime(String(got[0]?.s ?? EPOCH));
+      st.newest.set(machine, Math.max(ms, st.newest.get(machine) ?? -Infinity));
     }
-    await chInsert(cfg.writer, "t3_ingest_heartbeats", [heartbeat(plan.write.length, true)], fetchFn);
+    // One request per machine at a time: lookup + insert can't interleave with another request's.
+    await withMachineLock(st, machine, async () => {
+      left();
+      const snapMs = parseChTime(parsed.snapshotAt);
+      if (rows.length && snapMs < (st.newest.get(machine) ?? -Infinity)) {
+        stale = true;
+        return;
+      }
+      if (rows.length) {
+        const stored = await storedLatest(ch, machine, rows.map((r) => r.thread_id), left);
+        plan = planWrites(rows, stored);
+        if (plan.write.length) await chInsert(cfg.writer, "t3_threads", plan.write, fetchFn, left());
+      }
+      await chInsert(cfg.writer, "t3_ingest_heartbeats", [heartbeat(plan.write.length, true)], fetchFn, left());
+      if (rows.length) st.newest.set(machine, Math.max(snapMs, st.newest.get(machine) ?? -Infinity));
+    });
   } catch (e) {
     const msg = sanitizeError(`server: ${e instanceof Error ? e.message : String(e)}`, 200);
     await chInsert(cfg.writer, "t3_ingest_heartbeats", [heartbeat(0, false, msg)], fetchFn).catch(() => {});
     return done(502, { error: "clickhouse write failed; retry later" }, { machine, received: rows.length });
   }
+  if (stale) return done(409, { stale_snapshot: true }, { machine, received: rows.length });
   return done(200, { ok: true, machine, received: rows.length, written: plan.write.length, bumped: plan.bumped }, {
     machine, received: rows.length, written: plan.write.length, bumped: plan.bumped,
   });
+}
+
+/** Per-config server state: one lock chain and one newest-accepted snapshot (ms) per machine. */
+interface IngestState {
+  locks: Map<string, Promise<void>>;
+  newest: Map<string, number>;
+}
+const states = new WeakMap<IngestConfig, IngestState>();
+function stateOf(cfg: IngestConfig): IngestState {
+  let st = states.get(cfg);
+  if (!st) states.set(cfg, (st = { locks: new Map(), newest: new Map() }));
+  return st;
+}
+
+/** Run `fn` after every earlier holder of `machine`'s lock has finished. */
+async function withMachineLock(st: IngestState, machine: string, fn: () => Promise<void>): Promise<void> {
+  const prev = st.locks.get(machine) ?? Promise.resolve();
+  let release!: () => void;
+  const mine = new Promise<void>((r) => (release = r));
+  const tail = prev.then(() => mine);
+  st.locks.set(machine, tail);
+  await prev;
+  try {
+    await fn();
+  } finally {
+    release();
+    if (st.locks.get(machine) === tail) st.locks.delete(machine);
+  }
 }
 
 // ---------------------------------------------------------------- read side
 
 export interface IngestFreshness {
   machine: string;
-  last_seen_at: string;
+  /** null: a configured machine that has never sent a heartbeat. */
+  last_seen_at: string | null;
   ok: boolean;
   last_error: string;
   last_error_at: string | null;
@@ -286,14 +372,19 @@ export interface IngestFreshness {
 
 /**
  * Per machine: the latest heartbeat (time, ok), the latest non-empty error, rows written in the
- * last 24 h, and stale = no heartbeat for 15 minutes. Empty when ai.t3_ingest_heartbeats doesn't
- * exist yet (ClickHouse error 60, UNKNOWN_TABLE).
+ * last 24 h, and stale = no heartbeat for 15 minutes. Every configured machine
+ * (configuredIngestMachines) is listed, with last_seen_at null and stale true if it never sent one.
+ * Without the heartbeats table (ClickHouse error 60, UNKNOWN_TABLE) only those placeholders remain.
  */
 export async function ingestFreshness(
   ch: ClickHouse,
-  opts: { machines?: string[]; now?: number } = {},
+  opts: { machines?: string[]; now?: number; configured?: string[] } = {},
 ): Promise<IngestFreshness[]> {
   const now = opts.now ?? Date.now();
+  const configured = (opts.configured ?? configuredIngestMachines()).filter((m) => !opts.machines || opts.machines.includes(m));
+  const never = (seen: Set<string>): IngestFreshness[] => configured.filter((m) => !seen.has(m))
+    .map((machine) => ({ machine, last_seen_at: null, ok: false, last_error: "", last_error_at: null, rows_written_24h: 0, stale: true }));
+  const sorted = (xs: IngestFreshness[]) => xs.sort((a, b) => a.machine.localeCompare(b.machine));
   if (opts.machines && opts.machines.length === 0) return [];
   const where = opts.machines ? `WHERE machine IN (${opts.machines.map(lit).join(", ")})` : "";
   let rows: Row[];
@@ -306,10 +397,10 @@ export async function ingestFreshness(
       { since: chTime(new Date(now - 86_400_000)) },
     );
   } catch (e) {
-    if (chErrorCode(e) === 60) return [];
+    if (chErrorCode(e) === 60) return never(new Set());
     throw e;
   }
-  return rows.map((r) => {
+  const seen = rows.map((r): IngestFreshness => {
     const last = String(r.last_seen_at);
     const lastError = String(r.last_error ?? "");
     return {
@@ -322,4 +413,5 @@ export async function ingestFreshness(
       stale: now - parseChTime(last) > STALE_AFTER_MS,
     };
   });
+  return sorted([...seen, ...never(new Set(seen.map((x) => x.machine)))]);
 }

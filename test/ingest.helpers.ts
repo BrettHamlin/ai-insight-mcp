@@ -8,13 +8,13 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync,
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ClickHouse, type Row } from "../src/ch.ts";
-import { ingestFreshness, machineForToken, parseIngestTokens, planWrites, type IngestConfig } from "../src/ingest.ts";
+import { INGEST_DEADLINE_MS, configuredIngestMachines, ingestConfigFromEnv, ingestFreshness, machineForToken, parseIngestTokens, planWrites, type IngestConfig } from "../src/ingest.ts";
 import { createFetchHandler } from "../src/server.ts";
-import type { T3ThreadRow } from "../src/t3-thread-row.ts";
+import { KNOWN_MACHINES, formatChTime, type T3ThreadRow } from "../src/t3-thread-row.ts";
 import { threadTreeTool } from "../src/thread-tree.ts";
 import { TOOLS } from "../src/tools.ts";
-import { extractThreadsFromDb, shipMachine } from "../scripts/ship-t3-threads.ts";
-import { SERVER_ASSIGNED_MACHINE, T3Sender, acquireLock, readState, rowHash, type SenderConfig } from "../scripts/t3-thread-sender.ts";
+import { KNOWN_MACHINES as SHIP_KNOWN_MACHINES, extractThreadsFromDb, shipMachine } from "../scripts/ship-t3-threads.ts";
+import { FETCH_TIMEOUT_MS, SERVER_ASSIGNED_MACHINE, T3Sender, acquireLock, readState, rowHash, type SenderConfig } from "../scripts/t3-thread-sender.ts";
 import { buildFixtureSqlite } from "./thread-tree.helpers.ts";
 
 const sha = (s: string) => createHash("sha256").update(s).digest("hex");
@@ -22,13 +22,19 @@ const MCP_TOKEN = "mcp-token-not-for-ingest";
 const MINI_TOKEN = "ingest-token-mini";
 const AIR_TOKEN = "ingest-token-air";
 const T0 = Date.parse("2026-12-09T12:30:00.000Z");
+const SNAP = "2026-12-09 12:00:00.000";
+const EPOCH = "1970-01-01 00:00:00.000";
 
 /**
  * ClickHouse over HTTP, in memory: answers exactly the SELECT ... FINAL lookup and the two
  * JSONEachRow INSERTs the ingest route sends, and records which login each request used.
  */
 function fakeClickHouseHttp() {
-  const state = { threads: [] as Row[], heartbeats: [] as Row[], users: new Set<string>(), failThreadsInsert: false, failAll: false };
+  const state = {
+    threads: [] as Row[], heartbeats: [] as Row[], users: new Set<string>(), failThreadsInsert: false, failAll: false,
+    /** Optional hook awaited before a SELECT is answered: "snapshot" (newest accepted) or "lookup" (stored rows). */
+    stall: null as ((kind: "snapshot" | "lookup") => Promise<void> | undefined) | null,
+  };
   const fetchFn = (async (input: string | URL | Request, init?: RequestInit) => {
     const u = new URL(String(input));
     const headers = new Headers(init?.headers);
@@ -48,6 +54,12 @@ function fakeClickHouseHttp() {
       } else throw new Error(`unexpected insert: ${q}`);
       return new Response("", { status: 200 });
     }
+    if (body === "SELECT max(snapshot_at) AS s FROM t3_ingest_heartbeats WHERE machine = {m:String} AND ok = 1") {
+      await state.stall?.("snapshot");
+      const snaps = state.heartbeats.filter((h) => h.machine === u.searchParams.get("param_m") && h.ok === 1).map((h) => String(h.snapshot_at));
+      return new Response(JSON.stringify({ s: snaps.length ? snaps.sort().at(-1) : EPOCH }) + "\n", { status: 200 });
+    }
+    await state.stall?.("lookup");
     const m = /FROM t3_threads FINAL WHERE machine = \{m:String\} AND thread_id IN \(([^)]*)\)$/.exec(body);
     if (!m) throw new Error(`unexpected SQL: ${body}`);
     const ids = new Set([...m[1]!.matchAll(/'((?:\\.|[^'])*)'/g)].map((x) => x[1]!));
@@ -94,8 +106,13 @@ export async function assertIngest(): Promise<void> {
     handler(new Request(`http://omarchy:8687${path}`, {
       method: "POST",
       headers: { authorization: `Bearer ${token}`, "content-type": "application/json", accept: "application/json, text/event-stream" },
-      body: typeof body === "string" ? body : JSON.stringify(body),
+      // Requests with rows need snapshot_at; default to one fixed snapshot unless the test sets it.
+      body: typeof body === "string" ? body : JSON.stringify(withSnap(body)),
     }));
+  const withSnap = (b: unknown) => {
+    const o = b as { rows?: unknown[]; snapshot_at?: string };
+    return Array.isArray(o.rows) && o.rows.length && !("snapshot_at" in o) ? { ...o, snapshot_at: SNAP } : b;
+  };
   const sender = { version: "test/1", rows_scanned: 4 };
   const rows = fixtureRows();
   const strip = (l: string) => { const o = JSON.parse(l); delete o.ms; return o; };
@@ -136,6 +153,8 @@ export async function assertIngest(): Promise<void> {
   expect([res.status, await res.json()]).toEqual([413, { error: "at most 5000 rows per request" }]);
   res = await post(MINI_TOKEN, "x".repeat(16 * 1024 * 1024 + 1));
   expect([res.status, await res.json()]).toEqual([413, { error: "body exceeds 16777216 bytes" }]);
+  res = await post(MINI_TOKEN, { rows: [rows[0]], snapshot_at: "2026-12-09T12:00:00Z", sender });
+  expect([res.status, await res.json()]).toEqual([400, { error: "snapshot_at must be 'YYYY-MM-DD hh:mm:ss.sss' UTC" }]);
   // Only the writer login touched ClickHouse; logs carry no tokens or row contents.
   expect([...ch.state.users]).toEqual(["t3_ingest"]);
   expect(logs.some((l) => l.includes(MINI_TOKEN) || l.includes("Root coordinator thread"))).toBe(false);
@@ -166,7 +185,7 @@ export async function assertIngest(): Promise<void> {
   ch.state.heartbeats.length = 0;
   res = await post(MINI_TOKEN, { rows: [], sender: { version: "test/1", rows_scanned: 7, error: "HTTP 502\nretry Bearer abc.def" } });
   expect(await res.json()).toEqual({ ok: true, machine: "mac-mini", received: 0, written: 0, bumped: 0 });
-  expect(ch.state.heartbeats).toEqual([{ machine: "mac-mini", seen_at: "2026-12-09 12:30:00.000", rows_received: 0, rows_written: 0, rows_scanned: 7, sender_version: "test/1", error: "HTTP 502 retry Bearer [redacted]", ok: 1 }]);
+  expect(ch.state.heartbeats).toEqual([{ machine: "mac-mini", seen_at: "2026-12-09 12:30:00.000", rows_received: 0, rows_written: 0, rows_scanned: 7, sender_version: "test/1", error: "HTTP 502 retry Bearer [redacted]", ok: 1, snapshot_at: EPOCH }]);
   res = await post(MINI_TOKEN, { rows: [], sender: { ...sender, error: "e".repeat(500) } });
   expect(ch.state.heartbeats[1]!.error).toBe("e".repeat(300));
   // ClickHouse failing: 502, and a best-effort heartbeat with ok=0.
@@ -174,7 +193,7 @@ export async function assertIngest(): Promise<void> {
   now = T0 + 1000;
   res = await post(MINI_TOKEN, { rows: [{ ...back, thread_id: "t-new" }], sender });
   expect([res.status, await res.json()]).toEqual([502, { error: "clickhouse write failed; retry later" }]);
-  expect(ch.state.heartbeats[2]).toEqual({ machine: "mac-mini", seen_at: "2026-12-09 12:30:01.000", rows_received: 1, rows_written: 0, rows_scanned: 4, sender_version: "test/1", error: "server: insert into t3_threads failed (HTTP 500, ClickHouse code 241)", ok: 0 });
+  expect(ch.state.heartbeats[2]).toEqual({ machine: "mac-mini", seen_at: "2026-12-09 12:30:01.000", rows_received: 1, rows_written: 0, rows_scanned: 4, sender_version: "test/1", error: "server: insert into t3_threads failed (HTTP 500, ClickHouse code 241)", ok: 0, snapshot_at: SNAP });
   expect(ch.latest("mac-mini", "t-new")).toBe(undefined);
   ch.state.failThreadsInsert = false;
   ch.state.failAll = true; // even the lookup fails: still 502, the heartbeat attempt fails quietly
@@ -182,14 +201,68 @@ export async function assertIngest(): Promise<void> {
   expect(res.status).toBe(502);
   ch.state.failAll = false;
 
+  // R1-01: an older snapshot can't overwrite an acknowledged newer one. A fresh server (cold
+  // newest-snapshot cache) gets request A (snapshot 12:40); A stalls in the snapshot lookup, B
+  // (12:41) is accepted meanwhile, A resumes and gets 409; the stored row stays B's.
+  const fresh = (): IngestConfig => ({ ...ingest, log: () => {} });
+  const handlerFor = (cfg: IngestConfig) => createFetchHandler({ mcpTokenSha256: sha(MCP_TOKEN), ch: readOnly, ingest: cfg });
+  const postTo = (h: (r: Request) => Promise<Response>, body: unknown) =>
+    h(new Request("http://omarchy:8687/ingest/t3-threads", { method: "POST", headers: { authorization: `Bearer ${MINI_TOKEN}` }, body: JSON.stringify(body) }));
+  const race = (status: string, snapshot_at: string) => ({ rows: [{ ...back, thread_id: "t-race", status }], snapshot_at, sender });
+  const h1 = handlerFor(fresh());
+  let releaseA: (() => void) | null = null;
+  ch.state.stall = (kind) => (kind === "snapshot" && !releaseA ? new Promise<void>((r) => (releaseA = r)) : undefined);
+  const pendingA = postTo(h1, race("A-old", "2026-12-09 12:40:00.000"));
+  while (!releaseA) await Bun.sleep(1);
+  res = await postTo(h1, race("B-new", "2026-12-09 12:41:00.000"));
+  expect([res.status, await res.json()]).toEqual([200, { ok: true, machine: "mac-mini", received: 1, written: 1, bumped: 0 }]);
+  (releaseA as () => void)();
+  res = await pendingA;
+  expect([res.status, await res.json()]).toEqual([409, { stale_snapshot: true }]);
+  expect(ch.latest("mac-mini", "t-race")!.status).toBe("B-new");
+  expect(ch.state.threads.filter((r) => r.thread_id === "t-race").map((r) => r.status)).toEqual(["B-new"]);
+  ch.state.stall = null;
+  // Durable across restarts: another fresh server reads the newest accepted snapshot from heartbeats.
+  res = await postTo(handlerFor(fresh()), race("A-old", "2026-12-09 12:40:00.000"));
+  expect([res.status, await res.json()]).toEqual([409, { stale_snapshot: true }]);
+  // The per-machine lock: C stalls inside the stored-row lookup, D (newer) waits for it, then both apply in order.
+  const h2 = handlerFor(fresh());
+  res = await postTo(h2, { rows: [], sender }); // warm nothing: heartbeats skip the snapshot lookup
+  let releaseC: (() => void) | null = null;
+  ch.state.stall = (kind) => (kind === "lookup" && !releaseC ? new Promise<void>((r) => (releaseC = r)) : undefined);
+  const pendingC = postTo(h2, race("C", "2026-12-09 12:42:00.000"));
+  while (!releaseC) await Bun.sleep(1);
+  let dDone = false;
+  const pendingD = postTo(h2, race("D", "2026-12-09 12:43:00.000")).then((x) => { dDone = true; return x; });
+  await Bun.sleep(5);
+  expect(dDone).toBe(false);
+  (releaseC as () => void)();
+  expect(await Promise.all([pendingC, pendingD].map(async (p) => { const x = await p; return [x.status, await x.json()]; }))).toEqual([
+    [200, { ok: true, machine: "mac-mini", received: 1, written: 1, bumped: 1 }],
+    [200, { ok: true, machine: "mac-mini", received: 1, written: 1, bumped: 1 }],
+  ]);
+  expect(ch.state.threads.filter((r) => r.thread_id === "t-race").map((r) => [r.status, r.updated_at])).toEqual([
+    ["B-new", "2026-12-09 12:00:00.000"], ["C", "2026-12-09 12:00:00.001"], ["D", "2026-12-09 12:00:00.002"],
+  ]);
+  ch.state.stall = null;
+  // The sender's timeout is above the server's whole-request deadline.
+  expect([FETCH_TIMEOUT_MS, INGEST_DEADLINE_MS]).toEqual([60_000, 40_000]);
+
+  // R1-06: token-map machines must be canonical (one set shared with the backfill).
+  expect(SHIP_KNOWN_MACHINES).toBe(KNOWN_MACHINES);
+  expect(() => parseIngestTokens(JSON.stringify({ [sha("x")]: "atlas-local" }))).toThrow("INGEST_TOKENS_SHA256 values must be one of: macbook-air, mac-mini, omarchy, karens-mac");
+  expect(() => ingestConfigFromEnv({ INGEST_TOKENS_SHA256: JSON.stringify({ [sha("x")]: "atlas.local" }), INGEST_CH_USER: "t3_ingest", INGEST_CH_PASSWORD: "pw" }))
+    .toThrow("INGEST_TOKENS_SHA256 values must be one of: macbook-air, mac-mini, omarchy, karens-mac");
+
   // ---------------------------------------------------------------- sender
   const dir = mkdtempSync(join(tmpdir(), "t3-sender-test-"));
   try {
     const dbPath = join(dir, "statev2.sqlite");
     buildFixtureSqlite(dbPath).close();
+    writeFileSync(join(dir, "environment-id"), "env-fixture\n");
     const cfg: SenderConfig = { ingestUrl: "http://omarchy:8687/ingest/t3-threads", token: AIR_TOKEN, dbPath, statePath: join(dir, "state.json"), pollSeconds: 10, heartbeatSeconds: 300 };
     // The sender talks to the real handler in process; `failNext` makes the next N POSTs a 503.
-    const sent: { rows: T3ThreadRow[]; sender: Record<string, unknown> }[] = [];
+    const sent: { rows: T3ThreadRow[]; snapshot_at?: string; sender: Record<string, unknown> }[] = [];
     let failNext = 0;
     const senderFetch = (async (input: string | URL | Request, init?: RequestInit) => {
       const body = JSON.parse(String(init?.body));
@@ -219,7 +292,14 @@ export async function assertIngest(): Promise<void> {
     expect(r).toEqual({ ok: false, scanned: 4, changed: 4, sent: 2, written: 2, bumped: 0, batches: 1, error: "HTTP 503: upstream down" });
     expect(sent.map((b) => b.rows.map((x) => x.thread_id))).toEqual([["t-root", "t-deleg"], ["thread:subagent:sub1", "t-v1-legacy"]]);
     expect(sent[0]!.rows.map((x) => x.machine)).toEqual([SERVER_ASSIGNED_MACHINE, SERVER_ASSIGNED_MACHINE]);
-    expect(existsSync(cfg.statePath)).toBe(false);
+    // R1-03: rows carry the environment id from the file next to statev2.sqlite, like the backfill.
+    expect(sent[0]!.rows.map((x) => x.environment_id)).toEqual(["env-fixture", "env-fixture"]);
+    expect(ch.latest("macbook-air", "t-root")!.environment_id).toBe("env-fixture");
+    // Both batches of one sync carry the same snapshot_at: when SQLite was read.
+    expect(sent.map((b) => b.snapshot_at)).toEqual([formatChTime(now), formatChTime(now)]);
+    // Batch 1 was acked; batch 2's ids were persisted as pending before its POST and stay pending.
+    const afterFail = readState(cfg.statePath);
+    expect([[...afterFail.hashes.keys()], [...afterFail.pending]]).toEqual([["t-root", "t-deleg"], ["thread:subagent:sub1", "t-v1-legacy"]]);
     expect(ch.state.threads.filter((x) => x.machine === "macbook-air").length).toBe(before2 + 2);
     // Backoff: nothing for 10 s, then the retry sends only the two unsent rows and carries the last error.
     now += 5_000;
@@ -230,7 +310,8 @@ export async function assertIngest(): Promise<void> {
     expect(sent.map((b) => [b.rows.map((x) => x.thread_id), b.sender])).toEqual([[["thread:subagent:sub1", "t-v1-legacy"], { version: "t3-thread-sender/1", rows_scanned: 4, error: "HTTP 503: upstream down" }]]);
     expect(ch.state.heartbeats.at(-1)!.error).toBe("HTTP 503: upstream down");
     const state = readState(cfg.statePath);
-    expect(Object.fromEntries(state)).toEqual(Object.fromEntries(rows.map((x) => [x.thread_id, rowHash({ ...x, machine: SERVER_ASSIGNED_MACHINE })])));
+    expect(Object.fromEntries(state.hashes)).toEqual(Object.fromEntries(rows.map((x) => [x.thread_id, rowHash({ ...x, machine: SERVER_ASSIGNED_MACHINE, environment_id: "env-fixture" })])));
+    expect([...state.pending]).toEqual([]);
     expect(statSync(cfg.statePath).mode & 0o777).toBe(0o600);
     expect(rowHash({ ...rows[0]!, machine: "a" })).toBe(rowHash({ ...rows[0]!, machine: "b" }));
     expect(rowHash({ ...rows[0]!, title: "other" }) === rowHash(rows[0]!)).toBe(false);
@@ -251,11 +332,8 @@ export async function assertIngest(): Promise<void> {
     // (f) data_version polling: sync at startup, then only when another connection commits.
     const s3 = new T3Sender(cfg, { fetchFn: senderFetch, now: () => now, log: (l) => senderLogs.push(l) });
     sent.length = 0;
-    expect(await s3.tick()).toBe("sync"); // startup sync: state already current, so no request
-    expect(sent.length).toBe(0);
-    // Nothing sent yet by this process: the next poll announces it with a heartbeat.
-    now += 10_000;
-    expect(await s3.tick()).toBe("heartbeat");
+    // Startup sync: state already current, so no rows; nothing sent yet by this process, so a heartbeat.
+    expect(await s3.tick()).toBe("sync");
     expect(sent).toEqual([{ rows: [], sender: { version: "t3-thread-sender/1", rows_scanned: 4 } }]);
     sent.length = 0;
     now += 10_000;
@@ -282,8 +360,62 @@ export async function assertIngest(): Promise<void> {
     expect(await s3.tick()).toBe("full-sync");
     expect(sent.map((b) => b.rows.length)).toEqual([4]);
     expect(JSON.parse(senderLogs.at(-1)!)).toEqual({ event: "sync", full: true, ok: true, scanned: 4, changed: 4, sent: 4, written: 0, bumped: 0, batches: 1, ms: 0 });
+    // R1-04: T3 commits on every poll but nothing shipped changes: each poll syncs, and the
+    // heartbeat still goes out once HEARTBEAT_SECONDS pass without a request.
+    sent.length = 0;
+    const polls: string[] = [];
+    for (let i = 1; i <= 30; i++) {
+      now += 10_000;
+      writer.query(`INSERT INTO orchestration_v2_projection_messages VALUES ('busy-${i}', 't-root', '{}')`).run();
+      polls.push(await s3.tick());
+    }
+    expect(polls).toEqual(Array.from({ length: 30 }, () => "sync"));
+    expect(sent).toEqual([{ rows: [], sender: { version: "t3-thread-sender/1", rows_scanned: 4 } }]);
     expect(senderLogs.some((l) => l.includes(AIR_TOKEN) || l.includes("Root again"))).toBe(false);
     s3.close();
+
+    // R1-02: a lost ack can't hide T3's retry. "preparing" is acked; "failed" commits but its ack is
+    // lost; T3's retry restores the exact "preparing" row (same hash as acked). The pending thread is
+    // resent anyway, and the server bumps it past "failed".
+    const s4 = new T3Sender(cfg, { fetchFn: senderFetch, now: () => now, log: (l) => senderLogs.push(l) });
+    writer.query("INSERT INTO orchestration_v2_projection_runs (run_id, thread_id, ordinal, status, requested_at, completed_at) VALUES ('run-2', 't-root', 2, 'preparing', '2026-12-08T11:00:00.000Z', NULL)").run();
+    sent.length = 0;
+    expect(await s4.sync()).toEqual({ ok: true, scanned: 4, changed: 1, sent: 1, written: 1, bumped: 0, batches: 1 });
+    expect([sent[0]!.rows[0]!.status, sent[0]!.rows[0]!.updated_at]).toEqual(["preparing", "2026-12-08 11:00:00.000"]);
+    writer.query("UPDATE orchestration_v2_projection_runs SET status = 'failed', completed_at = '2026-12-08T11:05:00.000Z' WHERE run_id = 'run-2'").run();
+    const lostAck = (async (input: string | URL | Request, init?: RequestInit) => {
+      await senderFetch(input, init); // the server commits...
+      throw new Error("connection reset"); // ...but the response never arrives
+    }) as unknown as typeof fetch;
+    const s5 = new T3Sender(cfg, { fetchFn: lostAck, now: () => now, log: (l) => senderLogs.push(l) });
+    expect(await s5.sync()).toEqual({ ok: false, scanned: 4, changed: 1, sent: 0, written: 0, bumped: 0, batches: 0, error: "request failed: connection reset" });
+    s5.close();
+    expect([ch.latest("macbook-air", "t-root")!.status, [...readState(cfg.statePath).pending]]).toEqual(["failed", ["t-root"]]);
+    writer.query("UPDATE orchestration_v2_projection_runs SET status = 'preparing', completed_at = NULL WHERE run_id = 'run-2'").run();
+    const s6 = new T3Sender(cfg, { fetchFn: senderFetch, now: () => now, log: (l) => senderLogs.push(l) });
+    sent.length = 0;
+    expect(await s6.sync()).toEqual({ ok: true, scanned: 4, changed: 1, sent: 1, written: 1, bumped: 1, batches: 1 });
+    expect(sent[0]!.rows.map((x) => [x.thread_id, x.status])).toEqual([["t-root", "preparing"]]);
+    expect([ch.latest("macbook-air", "t-root")!.status, ch.latest("macbook-air", "t-root")!.updated_at, [...readState(cfg.statePath).pending]])
+      .toEqual(["preparing", "2026-12-08 11:05:00.001", []]);
+
+    // R1-01 (d): on 409 the sender drops the in-flight batch and re-extracts (here T3 changed meanwhile).
+    writer.query("UPDATE orchestration_v2_projection_threads SET title = 'Before 409' WHERE thread_id = 't-root'").run();
+    let conflicts = 1;
+    const conflictOnce = (async (input: string | URL | Request, init?: RequestInit) => {
+      if (conflicts-- > 0) {
+        sent.push(JSON.parse(String(init?.body)));
+        writer.query("UPDATE orchestration_v2_projection_threads SET title = 'After 409' WHERE thread_id = 't-root'").run();
+        return new Response(JSON.stringify({ stale_snapshot: true }), { status: 409 });
+      }
+      return senderFetch(input, init);
+    }) as typeof fetch;
+    sent.length = 0;
+    expect(await s6.sync.call(new T3Sender(cfg, { fetchFn: conflictOnce, now: () => now, log: (l) => senderLogs.push(l) })))
+      .toEqual({ ok: true, scanned: 4, changed: 1, sent: 1, written: 1, bumped: 1, batches: 1 });
+    expect(sent.map((b) => b.rows.map((x) => x.title))).toEqual([["Before 409"], ["After 409"]]);
+    expect(senderLogs.filter((l) => l.includes("stale_snapshot")).map((l) => JSON.parse(l))).toEqual([{ event: "stale_snapshot", attempt: 1 }]);
+    s6.close();
     writer.close();
 
     // (g) single-instance lock.
@@ -340,12 +472,20 @@ export async function assertIngest(): Promise<void> {
     { machine: "mac-mini", last_seen_at: "2026-12-09 12:10:00.000", ok: 1, last_error: "", last_error_at: "1970-01-01 00:00:00.000", rows_written_24h: "12" },
     { machine: "macbook-air", last_seen_at: "2026-12-09 12:25:00.000", ok: 0, last_error: "HTTP 503", last_error_at: "2026-12-09 12:25:00.000", rows_written_24h: "0" },
   ];
-  expect(await ingestFreshness(fakeRead, { now: T0 })).toEqual([
+  expect(await ingestFreshness(fakeRead, { now: T0, configured: [] })).toEqual([
     { machine: "mac-mini", last_seen_at: "2026-12-09 12:10:00.000", ok: true, last_error: "", last_error_at: null, rows_written_24h: 12, stale: true },
     { machine: "macbook-air", last_seen_at: "2026-12-09 12:25:00.000", ok: false, last_error: "HTTP 503", last_error_at: "2026-12-09 12:25:00.000", rows_written_24h: 0, stale: false },
   ]);
   expect(calls[0]!.params).toEqual({ since: "2026-12-08 12:30:00.000" });
   expect(calls[0]!.sql.includes("WHERE machine IN")).toBe(false);
+  // R1-05: a configured machine that never sent a heartbeat is listed, stale, with last_seen_at null.
+  expect((await ingestFreshness(fakeRead, { now: T0, configured: ["karens-mac", "mac-mini", "macbook-air"] })).map((x) => [x.machine, x.last_seen_at, x.stale]))
+    .toEqual([["karens-mac", null, true], ["mac-mini", "2026-12-09 12:10:00.000", true], ["macbook-air", "2026-12-09 12:25:00.000", false]]);
+  expect((await ingestFreshness(fakeRead, { now: T0, configured: ["karens-mac"] }))[0]).toEqual(
+    { machine: "karens-mac", last_seen_at: null, ok: false, last_error: "", last_error_at: null, rows_written_24h: 0, stale: true });
+  expect(configuredIngestMachines({ INGEST_MACHINES: "omarchy, mac-mini,," })).toEqual(["mac-mini", "omarchy"]);
+  expect(configuredIngestMachines({ INGEST_TOKENS_SHA256: JSON.stringify({ [sha("a")]: "omarchy", [sha("b")]: "karens-mac" }) })).toEqual(["karens-mac", "omarchy"]);
+  expect(configuredIngestMachines({})).toEqual([]);
   calls.length = 0;
   expect(await ingestFreshness(fakeRead, { machines: [] })).toEqual([]);
   expect(calls.length).toBe(0);
@@ -359,7 +499,8 @@ export async function assertIngest(): Promise<void> {
   expect(described.t3_thread_ingest.map((x) => x.machine)).toEqual(["mac-mini"]);
   // UNKNOWN_TABLE (code 60) -> []; any other error still fails the tool.
   answer = () => { throw new Error("Code: 60. DB::Exception: Unknown table expression identifier 't3_ingest_heartbeats'. (UNKNOWN_TABLE)"); };
-  expect(await ingestFreshness(fakeRead)).toEqual([]);
+  expect(await ingestFreshness(fakeRead, { configured: [] })).toEqual([]);
+  expect((await ingestFreshness(fakeRead, { configured: ["omarchy"] })).map((x) => [x.machine, x.last_seen_at, x.stale])).toEqual([["omarchy", null, true]]);
   answer = () => { throw new Error("Code: 241. DB::Exception: Memory limit exceeded. (MEMORY_LIMIT_EXCEEDED)"); };
   await expect(ingestFreshness(fakeRead)).rejects.toThrow("Code: 241.");
 }

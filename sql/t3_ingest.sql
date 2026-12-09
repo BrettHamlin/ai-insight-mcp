@@ -16,11 +16,17 @@ CREATE TABLE IF NOT EXISTS ai.t3_ingest_heartbeats
     rows_scanned    UInt32,
     sender_version  LowCardinality(String),
     error           String,
-    ok              UInt8
+    ok              UInt8,
+    -- When the sender read SQLite for this request's rows (epoch for an empty heartbeat). The server
+    -- answers 409 to a request older than max(snapshot_at) over this machine's ok=1 rows.
+    snapshot_at     DateTime64(3, 'UTC') DEFAULT toDateTime64(0, 3, 'UTC')
 )
 ENGINE = MergeTree
 ORDER BY (machine, seen_at)
 TTL toDateTime(seen_at) + INTERVAL 30 DAY;
+
+-- For a table created before snapshot_at existed.
+ALTER TABLE ai.t3_ingest_heartbeats ADD COLUMN IF NOT EXISTS snapshot_at DateTime64(3, 'UTC') DEFAULT toDateTime64(0, 3, 'UTC');
 
 -- Writer login used only by the server's ingest route (INGEST_CH_USER / INGEST_CH_PASSWORD in
 -- /srv/stack/mcp/.env). Never the read-only insight_mcp user. Commented out on purpose so running
@@ -35,6 +41,7 @@ TTL toDateTime(seen_at) + INTERVAL 30 DAY;
 -- GRANT INSERT ON ai.t3_threads TO t3_ingest;
 -- GRANT SELECT ON ai.t3_threads TO t3_ingest;
 -- GRANT INSERT ON ai.t3_ingest_heartbeats TO t3_ingest;
+-- GRANT SELECT ON ai.t3_ingest_heartbeats TO t3_ingest;   -- newest accepted snapshot_at per machine
 
 -- Read side: describe_data / thread_tree report ingest freshness (insight_mcp already has SELECT ON ai.*).
 GRANT SELECT ON ai.t3_ingest_heartbeats TO insight_mcp;

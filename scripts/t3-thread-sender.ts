@@ -8,7 +8,8 @@
  *   bun scripts/t3-thread-sender.ts --config <file> --dry-run   # print counts only; sends nothing
  *
  * Config file (owner-only 0600; checked like the shipper's --env-file): INGEST_URL, INGEST_TOKEN,
- * optional T3_DB_PATH (default ~/.t3/userdata/statev2.sqlite), STATE_PATH (default
+ * optional T3_DB_PATH (default ~/.t3/userdata/statev2.sqlite), T3_ENVIRONMENT_ID (default: the
+ * `environment-id` file next to the database, as the backfill does), STATE_PATH (default
  * ~/.config/ai-insight-mcp/t3-sender-state.json), POLL_SECONDS (10), HEARTBEAT_SECONDS (300).
  *
  * The sender holds no machine label and no ClickHouse credentials: the server takes the machine
@@ -20,15 +21,22 @@ import { createHash } from "node:crypto";
 import { closeSync, existsSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, writeSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
-import { extractThreadsFromDb, loadEnvFile } from "./ship-t3-threads.ts";
-import { T3_ROW_FIELDS, type T3ThreadRow } from "../src/t3-thread-row.ts";
+import { extractThreadsFromDb, loadEnvFile, resolveEnvironmentId } from "./ship-t3-threads.ts";
+import { T3_ROW_FIELDS, formatChTime, type T3ThreadRow } from "../src/t3-thread-row.ts";
 
 export const SENDER_VERSION = "t3-thread-sender/1";
 export const SERVER_ASSIGNED_MACHINE = "server-assigned";
 export const BATCH_ROWS = 2_000;
 /** Half the server's 16 MB cap, so a batch of unusually wide rows still fits. */
 export const BATCH_BYTES = 8 * 1024 * 1024;
-export const FETCH_TIMEOUT_MS = 15_000;
+/**
+ * Above the server's worst case (INGEST_DEADLINE_MS = 40 s for the lock wait plus every ClickHouse
+ * call, src/ingest.ts), so the sender never abandons a request the server may still apply and then
+ * races it with a resend.
+ */
+export const FETCH_TIMEOUT_MS = 60_000;
+/** Re-extractions after a 409 stale_snapshot before the sync counts as failed. */
+export const STALE_RETRIES = 2;
 export const BACKOFF_MIN_MS = 10_000;
 export const BACKOFF_MAX_MS = 300_000;
 export const FULL_SYNC_MS = 60 * 60_000;
@@ -37,6 +45,8 @@ export interface SenderConfig {
   ingestUrl: string;
   token: string;
   dbPath: string;
+  /** Override; otherwise resolveEnvironmentId(dbPath) like the backfill. */
+  environmentId?: string;
   statePath: string;
   pollSeconds: number;
   heartbeatSeconds: number;
@@ -65,6 +75,7 @@ export function loadSenderConfig(path: string, opts: { checkPermissions?: boolea
     ingestUrl: env.INGEST_URL,
     token: env.INGEST_TOKEN,
     dbPath: home(env.T3_DB_PATH || join(homedir(), ".t3", "userdata", "statev2.sqlite")),
+    ...(env.T3_ENVIRONMENT_ID ? { environmentId: env.T3_ENVIRONMENT_ID } : {}),
     statePath: home(env.STATE_PATH || join(homedir(), ".config", "ai-insight-mcp", "t3-sender-state.json")),
     pollSeconds: num("POLL_SECONDS", 10),
     heartbeatSeconds: num("HEARTBEAT_SECONDS", 300),
@@ -78,19 +89,28 @@ export function rowHash(row: T3ThreadRow): string {
   return h.digest("hex").slice(0, 32);
 }
 
-export function readState(path: string): Map<string, string> {
-  if (!existsSync(path)) return new Map();
-  const parsed = JSON.parse(readFileSync(path, "utf8")) as { hashes?: Record<string, string> };
-  return new Map(Object.entries(parsed.hashes ?? {}));
+/**
+ * hashes: thread_id -> hash of the row the server acknowledged. pending: thread ids posted but not
+ * yet acknowledged (the server may have committed them); they are always resent until an ack.
+ */
+export interface SenderState {
+  hashes: Map<string, string>;
+  pending: Set<string>;
+}
+
+export function readState(path: string): SenderState {
+  if (!existsSync(path)) return { hashes: new Map(), pending: new Set() };
+  const parsed = JSON.parse(readFileSync(path, "utf8")) as { hashes?: Record<string, string>; pending?: string[] };
+  return { hashes: new Map(Object.entries(parsed.hashes ?? {})), pending: new Set(parsed.pending ?? []) };
 }
 
 /** Write the state atomically: a 0600 temp file in the same directory, then rename over the old one. */
-export function writeStateAtomic(path: string, hashes: Map<string, string>): void {
+export function writeStateAtomic(path: string, state: SenderState): void {
   mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
   const tmp = `${path}.tmp-${process.pid}`;
   const fd = openSync(tmp, "w", 0o600);
   try {
-    writeSync(fd, JSON.stringify({ version: 1, hashes: Object.fromEntries(hashes) }));
+    writeSync(fd, JSON.stringify({ version: 1, hashes: Object.fromEntries(state.hashes), pending: [...state.pending] }));
   } finally {
     closeSync(fd);
   }
@@ -143,7 +163,8 @@ export interface SyncResult {
 
 export class T3Sender {
   private db: Database | null = null;
-  private hashes: Map<string, string>;
+  private readonly state: SenderState;
+  private readonly environmentId: string;
   private lastSyncedDataVersion: number | null = null;
   private lastFullSyncAt = -Infinity;
   private lastRequestAt = -Infinity;
@@ -161,7 +182,8 @@ export class T3Sender {
     this.now = deps.now ?? Date.now;
     this.log = deps.log ?? ((line) => console.log(line));
     this.batchRows = deps.batchRows ?? BATCH_ROWS;
-    this.hashes = readState(cfg.statePath);
+    this.state = readState(cfg.statePath);
+    this.environmentId = resolveEnvironmentId(cfg.dbPath, cfg.environmentId);
   }
 
   /** Open the T3 database read-only once and keep the connection. */
@@ -183,14 +205,22 @@ export class T3Sender {
     return row.data_version;
   }
 
-  /** Rows that differ from the recorded hashes (all rows when `full`). */
+  /**
+   * Rows to send: those whose hash differs from the acknowledged one, plus every still-pending
+   * thread (its last post may have committed without an ack), or all rows when `full`.
+   */
   pending(full = false): { scanned: number; changed: T3ThreadRow[] } {
     this.open();
-    const { rows } = extractThreadsFromDb(this.db!, { machine: SERVER_ASSIGNED_MACHINE });
-    return { scanned: rows.length, changed: full ? rows : rows.filter((r) => this.hashes.get(r.thread_id) !== rowHash(r)) };
+    const { rows } = extractThreadsFromDb(this.db!, { machine: SERVER_ASSIGNED_MACHINE, environmentId: this.environmentId });
+    const present = new Set(rows.map((r) => r.thread_id));
+    for (const id of this.state.pending) if (!present.has(id)) this.state.pending.delete(id); // deleted from T3
+    return {
+      scanned: rows.length,
+      changed: full ? rows : rows.filter((r) => this.state.pending.has(r.thread_id) || this.state.hashes.get(r.thread_id) !== rowHash(r)),
+    };
   }
 
-  private async post(rows: T3ThreadRow[]): Promise<{ written: number; bumped: number }> {
+  private async post(rows: T3ThreadRow[], snapshotAt?: string): Promise<{ written: number; bumped: number }> {
     const sender: { version: string; rows_scanned: number; error?: string } = { version: SENDER_VERSION, rows_scanned: this.lastScanned };
     if (this.lastError) sender.error = this.lastError;
     this.lastRequestAt = this.now();
@@ -199,7 +229,7 @@ export class T3Sender {
       res = await this.fetchFn(this.cfg.ingestUrl, {
         method: "POST",
         headers: { authorization: `Bearer ${this.cfg.token}`, "content-type": "application/json" },
-        body: JSON.stringify({ rows, sender }),
+        body: JSON.stringify(snapshotAt ? { rows, snapshot_at: snapshotAt, sender } : { rows, sender }),
         signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
       });
     } catch (e) {
@@ -210,6 +240,7 @@ export class T3Sender {
     try {
       body = JSON.parse(text) as Record<string, unknown>;
     } catch {}
+    if (res.status === 409 && body.stale_snapshot === true) throw new StaleSnapshot();
     if (res.status !== 200 || body.ok !== true) {
       const why = typeof body.error === "string" ? `: ${body.error.slice(0, 160)}` : "";
       throw new Error(`HTTP ${res.status}${why}`);
@@ -229,28 +260,51 @@ export class T3Sender {
     this.backoffUntil = -Infinity;
   }
 
-  /** Send new/changed rows in batches; the state file advances only when every batch was accepted. */
+  /**
+   * Send new/changed rows in batches. Before each POST its thread ids are persisted as pending;
+   * an ack records their hashes and clears them. A 409 (the server already accepted a newer
+   * snapshot) discards the batch and re-extracts with a fresh snapshot_at.
+   */
   async sync(opts: { full?: boolean } = {}): Promise<SyncResult> {
+    for (let attempt = 0; ; attempt++) {
+      try {
+        return await this.syncOnce(opts, attempt < STALE_RETRIES);
+      } catch (e) {
+        if (!(e instanceof StaleSnapshot)) throw e;
+        this.log(JSON.stringify({ event: "stale_snapshot", attempt: attempt + 1 }));
+      }
+    }
+  }
+
+  private async syncOnce(opts: { full?: boolean }, retryStale: boolean): Promise<SyncResult> {
     const started = this.now();
     this.open();
     const dv = this.dataVersion();
+    // One snapshot time for every batch of this extraction; a re-extraction gets a new one.
+    const snapshotAt = formatChTime(this.now());
     const { scanned, changed } = this.pending(opts.full);
     this.lastScanned = scanned;
     const out: SyncResult = { ok: true, scanned, changed: changed.length, sent: 0, written: 0, bumped: 0, batches: 0 };
     try {
       for (const batch of batches(changed, this.batchRows, BATCH_BYTES)) {
-        const r = await this.post(batch);
-        for (const row of batch) this.hashes.set(row.thread_id, rowHash(row));
+        for (const row of batch) this.state.pending.add(row.thread_id);
+        writeStateAtomic(this.cfg.statePath, this.state);
+        const r = await this.post(batch, snapshotAt);
+        for (const row of batch) {
+          this.state.hashes.set(row.thread_id, rowHash(row));
+          this.state.pending.delete(row.thread_id);
+        }
         out.sent += batch.length;
         out.written += r.written;
         out.bumped += r.bumped;
         out.batches++;
       }
-      writeStateAtomic(this.cfg.statePath, this.hashes);
+      writeStateAtomic(this.cfg.statePath, this.state);
       this.lastSyncedDataVersion = dv;
       if (opts.full) this.lastFullSyncAt = started;
       this.succeeded();
     } catch (e) {
+      if (e instanceof StaleSnapshot && retryStale) throw e;
       out.ok = false;
       out.error = e instanceof Error ? e.message : String(e);
       this.failed(out.error);
@@ -290,6 +344,8 @@ export class T3Sender {
       const r = await this.sync();
       // The first successful sync starts the hourly full-sync clock.
       if (r.ok && this.lastFullSyncAt === -Infinity) this.lastFullSyncAt = now;
+      // A sync that sent nothing (data_version moves on every T3 write) must not starve heartbeats.
+      if (r.ok && r.batches === 0 && this.now() - this.lastRequestAt >= this.cfg.heartbeatSeconds * 1000) await this.heartbeat();
       return "sync";
     }
     if (now - this.lastRequestAt >= this.cfg.heartbeatSeconds * 1000) {
@@ -297,6 +353,13 @@ export class T3Sender {
       return "heartbeat";
     }
     return "idle";
+  }
+}
+
+/** The server already accepted a newer snapshot from this machine (409 {"stale_snapshot":true}). */
+export class StaleSnapshot extends Error {
+  constructor() {
+    super("HTTP 409: stale snapshot");
   }
 }
 

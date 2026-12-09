@@ -2,6 +2,9 @@
 // (scripts/ship-t3-threads.ts), the resident sender (scripts/t3-thread-sender.ts) and the
 // server's ingest endpoint (src/ingest.ts), plus the validation the endpoint applies.
 
+/** The canonical machine labels (t3_events, ai.t3_threads, ingest tokens, the backfill's --machine). */
+export const KNOWN_MACHINES = ["macbook-air", "mac-mini", "omarchy", "karens-mac"] as const;
+
 export interface T3ThreadRow {
   machine: string;
   environment_id: string;

@@ -19,8 +19,9 @@ import { spawnSync } from "node:child_process";
 import { hostname, homedir } from "node:os";
 import { dirname, join } from "node:path";
 
-import type { T3ThreadRow } from "../src/t3-thread-row.ts";
+import { KNOWN_MACHINES, type T3ThreadRow } from "../src/t3-thread-row.ts";
 export type { T3ThreadRow };
+export { KNOWN_MACHINES };
 
 export interface ShipStats {
   machine: string;
@@ -599,9 +600,6 @@ export async function shipRows(
   return { inserted, batches };
 }
 
-/** Machine labels t3_events and ai.t3_threads use. A shipped row's label must be one of these. */
-export const KNOWN_MACHINES = ["macbook-air", "mac-mini", "omarchy", "karens-mac"] as const;
-
 /**
  * The machine label for a real (non-dry) ship: only an explicit --machine or T3_MACHINE from
  * KNOWN_MACHINES. Guessing from ~/.t3/usage-host-id or the hostname drifts (the Air's id is
@@ -613,6 +611,15 @@ export function shipMachine(flag: string | undefined, envMachine: string | undef
   if (!m) return { error: `a real ship needs an explicit --machine (or T3_MACHINE), one of: ${known}` };
   if (!(KNOWN_MACHINES as readonly string[]).includes(m)) return { error: `unknown machine "${m}"; use one of: ${known}` };
   return { machine: m };
+}
+
+/**
+ * The T3 environment id for rows read from `dbPath`: an explicit override (--environment-id /
+ * T3_ENVIRONMENT_ID), else the `environment-id` file next to statev2.sqlite. Shared by this
+ * backfill and the resident sender so both ship the same id.
+ */
+export function resolveEnvironmentId(dbPath: string, override?: string): string {
+  return override?.trim() || readOptionalText(join(dirname(dbPath), "environment-id"));
 }
 
 function readOptionalText(path: string): string {
@@ -674,10 +681,7 @@ if (import.meta.main) {
     process.exit(1);
   }
   const machine = "machine" in explicit ? explicit.machine : (typeof flags.machine === "string" ? flags.machine : env.T3_MACHINE ?? defaultMachine);
-  const environmentId =
-    typeof flags["environment-id"] === "string"
-      ? flags["environment-id"]
-      : env.T3_ENVIRONMENT_ID ?? readOptionalText(join(dirname(dbPath), "environment-id"));
+  const environmentId = resolveEnvironmentId(dbPath, typeof flags["environment-id"] === "string" ? flags["environment-id"] : env.T3_ENVIRONMENT_ID);
   const since = typeof flags.since === "string" ? flags.since : undefined;
 
   const db = new Database(dbPath, { readonly: true });

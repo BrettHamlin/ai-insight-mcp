@@ -150,12 +150,14 @@ and delete their env files once every machine runs the sender below.
   Each machine has its own ingest token; the server stores only `INGEST_TOKENS_SHA256` =
   `{"<sha256 hex of token>": "<machine>"}` and compares hashes in constant time. The machine label
   comes **only** from the token (a `machine` in the body is overwritten), so labels can't drift.
-  The MCP token doesn't work here and ingest tokens don't work on `/mcp`. Without
-  `INGEST_TOKENS_SHA256` the route is 404 and the server is read-only as before.
-- **Body:** `{"rows": [T3ThreadRow...], "sender": {"version", "rows_scanned", "error"?}}`, at most
+  The MCP token doesn't work here and ingest tokens don't work on `/mcp`. Machine names must be one
+  of `macbook-air`, `mac-mini`, `omarchy`, `karens-mac` (the backfill's set); anything else refuses to
+  start. Without `INGEST_TOKENS_SHA256` the route is 404 and the server is read-only as before.
+- **Body:** `{"rows": [T3ThreadRow...], "snapshot_at": "YYYY-MM-DD hh:mm:ss.sss", "sender": {"version", "rows_scanned", "error"?}}`
+  (`snapshot_at`, when the sender read SQLite, is required with rows), at most
   5,000 rows and 16 MB (413 otherwise; 400 for a malformed row, naming the field, never its value).
 - **Writes** use a separate ClickHouse login (`INGEST_CH_USER` / `INGEST_CH_PASSWORD`, user
-  `t3_ingest`: INSERT + SELECT on `ai.t3_threads`, INSERT on `ai.t3_ingest_heartbeats`), never the
+  `t3_ingest`: INSERT + SELECT on `ai.t3_threads` and `ai.t3_ingest_heartbeats`), never the
   read-only `insight_mcp`. ClickHouse passwords stay on omarchy.
 - **Monotonic versions:** for the incoming thread ids the server reads the stored latest rows
   (`FINAL`, 500 ids per `IN` list). A row newer than the stored one is written as is; an identical
@@ -163,6 +165,12 @@ and delete their env files once every machine runs the sender below.
   after a failed workspace preparation moves a run back to `preparing` with `completed_at = null`,
   so the computed timestamp goes backwards) is written with `updated_at` = stored + 1 ms, so
   `ReplacingMergeTree(updated_at)` keeps the newest content.
+- **Ordering:** requests from one machine are serialized (a per-machine lock around lookup + insert),
+  and a request whose `snapshot_at` is older than the newest one already accepted for that machine
+  gets `409 {"stale_snapshot":true}`, so a late, older request can't overwrite an acknowledged
+  newer one. "Newest accepted" is `max(snapshot_at)` over the machine's `ok=1` heartbeat rows (read
+  once per process, then cached), so it survives restarts. Each request has a 40 s budget for the
+  lock wait and all ClickHouse calls; the sender's 60 s timeout is above it.
 - **Heartbeats:** every request, including an empty `{"rows": []}`, adds a row to
   `ai.t3_ingest_heartbeats` (rows received/written/scanned, sender version, the sender's last
   error, `ok`). `200 {"ok":true,"machine","received","written","bumped"}` is sent only after
@@ -172,19 +180,23 @@ and delete their env files once every machine runs the sender below.
   connection to `statev2.sqlite` (`busy_timeout` 5 s) and polls `PRAGMA data_version` every
   `POLL_SECONDS` (10); a sync runs at startup, whenever another connection has committed since the
   last successful sync, and as a full resend every 60 minutes (the server drops the identical rows).
-  A sync extracts all rows, hashes each (every field except `machine`), and sends only new or
-  changed rows in batches of at most 2,000 rows / 8 MB. The state file
-  (`{thread_id: hash}`, written atomically, 0600) advances only after every batch got a 200;
-  failed rows are retried with backoff 10 s doubling to 5 min. With nothing to send for
-  `HEARTBEAT_SECONDS` (300) it posts an empty heartbeat carrying its last error. 15 s request
-  timeout, single-instance lock file (`<state>.lock`), clean exit on SIGTERM/SIGINT, one log line
+  A sync extracts all rows (with the environment id from the `environment-id` file next to the
+  database, or `T3_ENVIRONMENT_ID`, exactly as the backfill resolves it), hashes each (every field
+  except `machine`), and sends only new or changed rows in batches of at most 2,000 rows / 8 MB,
+  all stamped with one `snapshot_at`. Before each POST the batch's thread ids are written to the
+  state file as `pending` (atomic write, 0600); an ack records their hashes and clears them. Pending
+  threads are resent on every sync until acked, so a lost ack can't hide a later change back to an
+  already-acked value. A 409 drops the batch and re-extracts. Failures back off 10 s doubling to
+  5 min. With nothing sent for `HEARTBEAT_SECONDS` (300) it posts an empty heartbeat carrying its
+  last error, also after syncs that found nothing to send. 60 s request timeout, single-instance lock file (`<state>.lock`), clean exit on SIGTERM/SIGINT, one log line
   per sync. `--once` runs one sync plus a heartbeat and exits; `--dry-run` prints counts only.
   The sender has no machine label and no ClickHouse password; rows are extracted with the
   placeholder machine `server-assigned`, which the server replaces.
 
 ### Server setup (omarchy, once)
 
-1. `clickhouse-client --multiquery < sql/t3_ingest.sql` (heartbeats table + read grant), then create
+1. `clickhouse-client --multiquery < sql/t3_ingest.sql` (heartbeats table, its `snapshot_at` column
+   for an existing table, read grant), then create
    the `t3_ingest` writer user with the commented block in that file.
 2. For each machine, generate a token **on that machine** and send only its hash to omarchy:
    `TOKEN=$(openssl rand -hex 32); printf %s "$TOKEN" | shasum -a 256` (the token goes into that
@@ -207,6 +219,7 @@ INGEST_URL=http://omarchy:8687/ingest/t3-threads
 INGEST_TOKEN=<this machine's token>
 # Optional:
 # T3_DB_PATH=~/.t3/userdata/statev2.sqlite
+# T3_ENVIRONMENT_ID=...   (default: the environment-id file next to the database)
 # STATE_PATH=~/.config/ai-insight-mcp/t3-sender-state.json
 # POLL_SECONDS=10
 # HEARTBEAT_SECONDS=300
@@ -255,7 +268,9 @@ journalctl -u t3-thread-sender -f
 
 `describe_data` returns `t3_thread_ingest` and `thread_tree` returns `ingest` (for the machines in
 the tree): per machine the last heartbeat time, its `ok`, the last error, rows written in the last
-24 h, and `stale: true` when the last heartbeat is older than 15 minutes. An idle machine still
+24 h, and `stale: true` when the last heartbeat is older than 15 minutes. Every configured machine
+is listed (the values of `INGEST_TOKENS_SHA256`, or `INGEST_MACHINES=mac-mini,macbook-air,...` for a
+process without the token map); one that never sent a heartbeat shows `last_seen_at: null`, `stale: true`. An idle machine still
 heartbeats every 5 minutes, so `stale` means the sender is down or can't reach the server. Directly:
 
 ```sql
