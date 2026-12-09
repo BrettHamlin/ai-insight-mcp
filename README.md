@@ -181,7 +181,9 @@ and delete their env files once every machine runs the sender below.
   `POLL_SECONDS` (10); a sync runs at startup, whenever another connection has committed since the
   last successful sync, and as a full resend every 60 minutes (the server drops the identical rows).
   A sync extracts all rows (with the environment id from the `environment-id` file next to the
-  database, or `T3_ENVIRONMENT_ID`, exactly as the backfill resolves it), hashes each (every field
+  database, or `T3_ENVIRONMENT_ID`, exactly as the backfill resolves it, re-resolved every sync; if
+  none resolves it sends no rows, only a heartbeat with the error "environment id unavailable", and
+  retries on the next poll), hashes each (every field
   except `machine`), and sends only new or changed rows in batches of at most 2,000 rows / 8 MB,
   all stamped with one `snapshot_at`. Before each POST the batch's thread ids are written to the
   state file as `pending` (atomic write, 0600); an ack records their hashes and clears them. Pending
@@ -269,8 +271,8 @@ journalctl -u t3-thread-sender -f
 `describe_data` returns `t3_thread_ingest` and `thread_tree` returns `ingest` (for the machines in
 the tree): per machine the last heartbeat time, its `ok`, the last error, rows written in the last
 24 h, and `stale: true` when the last heartbeat is older than 15 minutes. Every configured machine
-is listed (the values of `INGEST_TOKENS_SHA256`, or `INGEST_MACHINES=mac-mini,macbook-air,...` for a
-process without the token map); one that never sent a heartbeat shows `last_seen_at: null`, `stale: true`. An idle machine still
+is listed (the machine names in `INGEST_TOKENS_SHA256`; the ingest route and the MCP tools run in
+the same server process); one that never sent a heartbeat shows `last_seen_at: null`, `stale: true`. An idle machine still
 heartbeats every 5 minutes, so `stale` means the sender is down or can't reach the server. Directly:
 
 ```sql

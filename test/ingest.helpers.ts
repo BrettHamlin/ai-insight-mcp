@@ -13,7 +13,7 @@ import { createFetchHandler } from "../src/server.ts";
 import { KNOWN_MACHINES, formatChTime, type T3ThreadRow } from "../src/t3-thread-row.ts";
 import { threadTreeTool } from "../src/thread-tree.ts";
 import { TOOLS } from "../src/tools.ts";
-import { KNOWN_MACHINES as SHIP_KNOWN_MACHINES, extractThreadsFromDb, shipMachine } from "../scripts/ship-t3-threads.ts";
+import { KNOWN_MACHINES as SHIP_KNOWN_MACHINES, extractThreadsFromDb, resolveEnvironmentId, shipMachine } from "../scripts/ship-t3-threads.ts";
 import { FETCH_TIMEOUT_MS, SERVER_ASSIGNED_MACHINE, T3Sender, acquireLock, readState, rowHash, type SenderConfig } from "../scripts/t3-thread-sender.ts";
 import { buildFixtureSqlite } from "./thread-tree.helpers.ts";
 
@@ -416,6 +416,24 @@ export async function assertIngest(): Promise<void> {
     expect(sent.map((b) => b.rows.map((x) => x.title))).toEqual([["Before 409"], ["After 409"]]);
     expect(senderLogs.filter((l) => l.includes("stale_snapshot")).map((l) => JSON.parse(l))).toEqual([{ event: "stale_snapshot", attempt: 1 }]);
     s6.close();
+
+    // A missing environment-id file (and no override): no rows go out, a heartbeat reports it, and
+    // the next poll re-resolves and sends once the file is back.
+    rmSync(join(dir, "environment-id"));
+    writer.query("UPDATE orchestration_v2_projection_threads SET title = 'No env id' WHERE thread_id = 't-root'").run();
+    const s7 = new T3Sender(cfg, { fetchFn: senderFetch, now: () => now, log: (l) => senderLogs.push(l) });
+    sent.length = 0;
+    now += 10_000;
+    expect(await s7.tick()).toBe("sync");
+    expect(sent).toEqual([{ rows: [], sender: { version: "t3-thread-sender/1", rows_scanned: 0, error: "environment id unavailable" } }]);
+    expect(JSON.parse(senderLogs.at(-1)!)).toEqual({ event: "sync", full: false, ok: false, scanned: 0, changed: 0, sent: 0, written: 0, bumped: 0, batches: 0, error: "environment id unavailable", ms: 0 });
+    expect([ch.state.heartbeats.at(-1)!.error, ch.latest("macbook-air", "t-root")!.environment_id, ch.latest("macbook-air", "t-root")!.title]).toEqual(["environment id unavailable", "env-fixture", "After 409"]);
+    writeFileSync(join(dir, "environment-id"), "env-fixture\n");
+    sent.length = 0;
+    now += 10_000;
+    expect(await s7.tick()).toBe("sync");
+    expect(sent.map((b) => [b.rows.map((x) => [x.thread_id, x.environment_id, x.title]), b.sender.error])).toEqual([[[["t-root", "env-fixture", "No env id"]], "environment id unavailable"]]);
+    s7.close();
     writer.close();
 
     // (g) single-instance lock.
@@ -450,7 +468,13 @@ export async function assertIngest(): Promise<void> {
     out = ship([], { T3_MACHINE: "mac-mini" });
     expect([out.status, out.stderr]).toEqual([1, "CH_URL, CH_USER, and CH_PASSWORD must be set (via env or --env-file) when not using --dry-run\n"]);
     out = ship(["--dry-run"]);
-    expect([out.status, JSON.parse(out.stdout).total_threads]).toEqual([0, 4]);
+    expect([out.status, JSON.parse(out.stdout).total_threads, JSON.parse(out.stdout).has_environment_id]).toEqual([0, 4, true]);
+    // An explicitly provided environment id wins over the sibling file, even when empty.
+    out = ship(["--dry-run", "--environment-id", ""]);
+    expect([out.status, JSON.parse(out.stdout).has_environment_id]).toEqual([0, false]);
+    out = ship(["--dry-run"], { T3_ENVIRONMENT_ID: "" });
+    expect([out.status, JSON.parse(out.stdout).has_environment_id]).toEqual([0, false]);
+    expect([resolveEnvironmentId(dbPath), resolveEnvironmentId(dbPath, ""), resolveEnvironmentId(dbPath, " env-x ")]).toEqual(["env-fixture", "", "env-x"]);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -483,8 +507,10 @@ export async function assertIngest(): Promise<void> {
     .toEqual([["karens-mac", null, true], ["mac-mini", "2026-12-09 12:10:00.000", true], ["macbook-air", "2026-12-09 12:25:00.000", false]]);
   expect((await ingestFreshness(fakeRead, { now: T0, configured: ["karens-mac"] }))[0]).toEqual(
     { machine: "karens-mac", last_seen_at: null, ok: false, last_error: "", last_error_at: null, rows_written_24h: 0, stale: true });
-  expect(configuredIngestMachines({ INGEST_MACHINES: "omarchy, mac-mini,," })).toEqual(["mac-mini", "omarchy"]);
+  // Only the token map's names count: a separate machine list can't hide or invent machines.
   expect(configuredIngestMachines({ INGEST_TOKENS_SHA256: JSON.stringify({ [sha("a")]: "omarchy", [sha("b")]: "karens-mac" }) })).toEqual(["karens-mac", "omarchy"]);
+  expect(configuredIngestMachines({ INGEST_MACHINES: "mac-mini,phantom", INGEST_TOKENS_SHA256: JSON.stringify({ [sha("a")]: "omarchy" }) })).toEqual(["omarchy"]);
+  expect(configuredIngestMachines({ INGEST_MACHINES: "mac-mini" })).toEqual([]);
   expect(configuredIngestMachines({})).toEqual([]);
   calls.length = 0;
   expect(await ingestFreshness(fakeRead, { machines: [] })).toEqual([]);

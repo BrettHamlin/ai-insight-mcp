@@ -55,14 +55,12 @@ export function parseIngestTokens(json: string): Map<string, string> {
 }
 
 /**
- * Machines expected to send heartbeats: INGEST_MACHINES (comma list; lets a process without the
- * token map know the names), else the values of INGEST_TOKENS_SHA256. Sorted, unique.
+ * Machines expected to send heartbeats: only the values of INGEST_TOKENS_SHA256 (the ingest route
+ * and the MCP tools run in the same server process), sorted and unique.
  */
 export function configuredIngestMachines(env: Record<string, string | undefined> = process.env): string[] {
-  const list = env.INGEST_MACHINES?.trim()
-    ? env.INGEST_MACHINES.split(",").map((m) => m.trim()).filter(Boolean)
-    : env.INGEST_TOKENS_SHA256?.trim() ? [...parseIngestTokens(env.INGEST_TOKENS_SHA256).values()] : [];
-  return [...new Set(list)].sort();
+  const raw = env.INGEST_TOKENS_SHA256?.trim();
+  return raw ? [...new Set(parseIngestTokens(raw).values())].sort() : [];
 }
 
 /** Ingest config from env, or null when INGEST_TOKENS_SHA256 is unset (the route then 404s). */

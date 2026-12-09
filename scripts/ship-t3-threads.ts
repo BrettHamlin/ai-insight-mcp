@@ -614,12 +614,13 @@ export function shipMachine(flag: string | undefined, envMachine: string | undef
 }
 
 /**
- * The T3 environment id for rows read from `dbPath`: an explicit override (--environment-id /
- * T3_ENVIRONMENT_ID), else the `environment-id` file next to statev2.sqlite. Shared by this
- * backfill and the resident sender so both ship the same id.
+ * The T3 environment id for rows read from `dbPath`: an explicitly provided override
+ * (--environment-id / T3_ENVIRONMENT_ID) wins even when empty; otherwise the `environment-id` file
+ * next to statev2.sqlite ("" if missing or unreadable). Shared by this backfill and the resident
+ * sender so both ship the same id.
  */
 export function resolveEnvironmentId(dbPath: string, override?: string): string {
-  return override?.trim() || readOptionalText(join(dirname(dbPath), "environment-id"));
+  return override !== undefined ? override.trim() : readOptionalText(join(dirname(dbPath), "environment-id"));
 }
 
 function readOptionalText(path: string): string {

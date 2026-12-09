@@ -37,6 +37,8 @@ export const BATCH_BYTES = 8 * 1024 * 1024;
 export const FETCH_TIMEOUT_MS = 60_000;
 /** Re-extractions after a 409 stale_snapshot before the sync counts as failed. */
 export const STALE_RETRIES = 2;
+/** Sent as the heartbeat error while no environment id resolves; rows are held back meanwhile. */
+export const ENV_ID_UNAVAILABLE = "environment id unavailable";
 export const BACKOFF_MIN_MS = 10_000;
 export const BACKOFF_MAX_MS = 300_000;
 export const FULL_SYNC_MS = 60 * 60_000;
@@ -164,7 +166,6 @@ export interface SyncResult {
 export class T3Sender {
   private db: Database | null = null;
   private readonly state: SenderState;
-  private readonly environmentId: string;
   private lastSyncedDataVersion: number | null = null;
   private lastFullSyncAt = -Infinity;
   private lastRequestAt = -Infinity;
@@ -183,7 +184,6 @@ export class T3Sender {
     this.log = deps.log ?? ((line) => console.log(line));
     this.batchRows = deps.batchRows ?? BATCH_ROWS;
     this.state = readState(cfg.statePath);
-    this.environmentId = resolveEnvironmentId(cfg.dbPath, cfg.environmentId);
   }
 
   /** Open the T3 database read-only once and keep the connection. */
@@ -205,13 +205,18 @@ export class T3Sender {
     return row.data_version;
   }
 
+  /** Resolved on every sync (the environment-id file may appear later); "" when unavailable. */
+  environmentId(): string {
+    return resolveEnvironmentId(this.cfg.dbPath, this.cfg.environmentId);
+  }
+
   /**
    * Rows to send: those whose hash differs from the acknowledged one, plus every still-pending
    * thread (its last post may have committed without an ack), or all rows when `full`.
    */
-  pending(full = false): { scanned: number; changed: T3ThreadRow[] } {
+  pending(full = false, environmentId = this.environmentId()): { scanned: number; changed: T3ThreadRow[] } {
     this.open();
-    const { rows } = extractThreadsFromDb(this.db!, { machine: SERVER_ASSIGNED_MACHINE, environmentId: this.environmentId });
+    const { rows } = extractThreadsFromDb(this.db!, { machine: SERVER_ASSIGNED_MACHINE, environmentId });
     const present = new Set(rows.map((r) => r.thread_id));
     for (const id of this.state.pending) if (!present.has(id)) this.state.pending.delete(id); // deleted from T3
     return {
@@ -280,9 +285,20 @@ export class T3Sender {
     const started = this.now();
     this.open();
     const dv = this.dataVersion();
+    // Rows without an environment id would blank the stored ids (and break environment-scoped
+    // delegation/handoff links): send none, report it in a heartbeat, and retry on the next poll.
+    const environmentId = this.environmentId();
+    if (!environmentId) {
+      const out: SyncResult = { ok: false, scanned: 0, changed: 0, sent: 0, written: 0, bumped: 0, batches: 0, error: ENV_ID_UNAVAILABLE };
+      this.lastError = ENV_ID_UNAVAILABLE;
+      await this.heartbeat();
+      this.lastError = ENV_ID_UNAVAILABLE;
+      this.log(JSON.stringify({ event: "sync", full: Boolean(opts.full), ...out, ms: this.now() - started }));
+      return out;
+    }
     // One snapshot time for every batch of this extraction; a re-extraction gets a new one.
     const snapshotAt = formatChTime(this.now());
-    const { scanned, changed } = this.pending(opts.full);
+    const { scanned, changed } = this.pending(opts.full, environmentId);
     this.lastScanned = scanned;
     const out: SyncResult = { ok: true, scanned, changed: changed.length, sent: 0, written: 0, bumped: 0, batches: 0 };
     try {
@@ -409,7 +425,7 @@ if (import.meta.main) {
   const sender = new T3Sender(cfg);
   if (args.dryRun) {
     const { scanned, changed } = sender.pending();
-    console.log(JSON.stringify({ dry_run: true, scanned, changed: changed.length, batches: batches(changed, BATCH_ROWS, BATCH_BYTES).length }));
+    console.log(JSON.stringify({ dry_run: true, environment_id_found: sender.environmentId() !== "", scanned, changed: changed.length, batches: batches(changed, BATCH_ROWS, BATCH_BYTES).length }));
     sender.close();
     process.exit(0);
   }
