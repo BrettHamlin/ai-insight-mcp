@@ -287,12 +287,13 @@ journalctl -u t3-thread-sender -f
 
 Stop the sender, update the checkout, then start it, so the old and new code never run at once.
 Each step runs only if the one before it succeeded, and the stop also succeeds when the sender is
-already stopped, so the sequence can be rerun after a failed update:
+already stopped (`launchctl print` exits 113 only for a service that isn't loaded; any other
+failure stops the sequence), so it can be rerun after a failed update:
 
 ```sh
 # macOS
 L=gui/$(id -u)/com.ai-insight.t3-thread-sender
-{ launchctl bootout $L || ! launchctl print $L >/dev/null 2>&1; } &&
+{ launchctl bootout $L || { launchctl print $L >/dev/null 2>&1; [ $? -eq 113 ]; }; } &&
   git -C ~/.local/share/ai-insight-mcp fetch -q &&
   git -C ~/.local/share/ai-insight-mcp checkout -q --detach origin/main &&
   launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.ai-insight.t3-thread-sender.plist
