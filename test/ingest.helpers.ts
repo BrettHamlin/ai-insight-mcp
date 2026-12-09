@@ -4,7 +4,7 @@ import { expect } from "bun:test";
 import { Database } from "bun:sqlite";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync, chmodSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync, chmodSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ClickHouse, type Row } from "../src/ch.ts";
@@ -775,6 +775,60 @@ export async function assertIngest(): Promise<void> {
     expect(airBeats().slice(beatsC).map((h) => [h.ok, h.error, h.rows_received])).toEqual([[1, "", 0], [1, "", 0]]);
     expect(await airFresh()).toEqual([[true, formatChTime(now)]]);
     s10.close();
+
+    // R5-01 (1): the sender starts before the T3 database exists. Opening it is a sync failure:
+    // an error heartbeat at once (file name only, no directories), the upload backoff, and error
+    // heartbeats every HEARTBEAT_SECONDS. Over 15 minutes: heartbeats at 0, 300, 600, 900 s.
+    const dir2 = join(dir, "later");
+    mkdirSync(dir2);
+    const cfg2: SenderConfig = { ...cfg, dbPath: join(dir2, "statev2.sqlite"), statePath: join(dir2, "state.json") };
+    const beatsD = airBeats().length;
+    const startD = now;
+    const reqD: [number, number, string | null][] = [];
+    const recordD = (async (input: string | URL | Request, init?: RequestInit) => {
+      const b = JSON.parse(String(init?.body));
+      reqD.push([(now - startD) / 1000, b.rows.length, b.sender.error ?? null]);
+      return handler(new Request(String(input), init));
+    }) as typeof fetch;
+    const s11 = new T3Sender(cfg2, { fetchFn: recordD, now: () => now, log: () => {} });
+    const ticksD: [number, string][] = [];
+    for (let k = 0; k <= 91; k++) { // polls every 10 s through 910 s
+      now = startD + k * 10_000;
+      ticksD.push([k * 10, await s11.tick()]);
+    }
+    // Open attempts follow the upload backoff (10 s doubling to 5 min); heartbeats fall inside it.
+    expect(ticksD.filter(([, r]) => r !== "backoff")).toEqual([
+      [0, "sync"], [10, "sync"], [30, "sync"], [70, "sync"], [150, "sync"], [300, "heartbeat"], [310, "sync"],
+      [600, "heartbeat"], [610, "sync"], [900, "heartbeat"], [910, "sync"],
+    ]);
+    const NF = "T3 SQLite database not found: statev2.sqlite";
+    expect(reqD).toEqual([[0, 0, NF], [300, 0, NF], [600, 0, NF], [900, 0, NF]]);
+    expect(airBeats().slice(beatsD).map((h) => [h.ok, h.error])).toEqual([[0, NF], [0, NF], [0, NF], [0, NF]]);
+    expect((await ingestFreshness(aggRead, { now, machines: ["macbook-air"], configured: [] })).map((x) => [x.ok, x.last_error])).toEqual([[false, NF]]);
+    // (2) The database appears mid-backoff (the 910 s failure backed off to 1210 s): the next poll
+    // opens it and syncs, and the upload (no error carried) is recorded ok=1.
+    buildFixtureSqlite(cfg2.dbPath).close();
+    writeFileSync(join(dir2, "environment-id"), "env-fixture\n");
+    now = startD + 920_000;
+    expect(await s11.tick()).toBe("sync");
+    expect(reqD.slice(4)).toEqual([[920, 4, null]]);
+    expect(airBeats().slice(beatsD + 4).map((h) => [h.ok, h.error, h.rows_received])).toEqual([[1, "", 4]]);
+    expect(await airFresh()).toEqual([[true, formatChTime(now)]]);
+    // (3) An extraction error (a column the extractor reads disappears) is reported at once, and the
+    // next sync after the column is back clears it with a clean heartbeat.
+    const writer2 = new Database(cfg2.dbPath);
+    writer2.exec("ALTER TABLE orchestration_v2_projection_runs RENAME COLUMN completed_at TO done_at");
+    now += 10_000;
+    expect(await s11.tick()).toBe("sync");
+    writer2.exec("ALTER TABLE orchestration_v2_projection_runs RENAME COLUMN done_at TO completed_at");
+    now += 5_000;
+    expect(await s11.tick()).toBe("backoff");
+    now += 5_000;
+    expect(await s11.tick()).toBe("sync");
+    expect(airBeats().slice(beatsD + 5).map((h) => [h.ok, h.error, h.rows_received])).toEqual([[0, "no such column: completed_at", 0], [1, "", 0]]);
+    expect(await airFresh()).toEqual([[true, formatChTime(now)]]);
+    writer2.close();
+    s11.close();
     writer.close();
 
     // (g) single-instance lock.

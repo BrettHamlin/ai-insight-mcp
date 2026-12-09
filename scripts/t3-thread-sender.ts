@@ -289,11 +289,31 @@ export class T3Sender {
     }
   }
 
+  /**
+   * A local SQLite failure (open, data_version, extraction) is a sync failure like any other:
+   * it sets syncError (file name only, no directories), applies the upload backoff, and is
+   * reported in an error heartbeat at once when new, then on the usual schedule.
+   */
+  private async localFailure(e: unknown, full: boolean, started: number): Promise<SyncResult> {
+    const msg = (e instanceof Error ? e.message : String(e)).replace(/(?:[A-Za-z]:)?(?:[\\/][^\s\\/:]+)*[\\/]([^\s\\/]+)/g, "$1");
+    const previous = this.syncError;
+    this.failed(msg);
+    if (this.syncError !== previous) await this.errorHeartbeatIfDue(true);
+    const out: SyncResult = { ok: false, scanned: 0, changed: 0, sent: 0, written: 0, bumped: 0, batches: 0, error: this.syncError };
+    this.log(JSON.stringify({ event: "sync", full, ...out, ms: this.now() - started }));
+    return out;
+  }
+
   private async syncOnce(opts: { full?: boolean }, retryStale: boolean): Promise<SyncResult> {
     const started = this.now();
-    this.open();
-    const dv = this.dataVersion();
     const hadError = this.syncError !== "";
+    let dv: number;
+    try {
+      this.open();
+      dv = this.dataVersion();
+    } catch (e) {
+      return this.localFailure(e, Boolean(opts.full), started);
+    }
     // Rows without an environment id would blank the stored ids (and break environment-scoped
     // delegation/handoff links): send none, report it in a heartbeat, and retry on the next poll.
     const environmentId = this.environmentId();
@@ -309,7 +329,13 @@ export class T3Sender {
     }
     // One snapshot time for every batch of this extraction; a re-extraction gets a new one.
     const snapshotAt = formatChTime(this.now());
-    const { scanned, changed } = this.pending(opts.full, environmentId);
+    let scanned: number;
+    let changed: T3ThreadRow[];
+    try {
+      ({ scanned, changed } = this.pending(opts.full, environmentId));
+    } catch (e) {
+      return this.localFailure(e, Boolean(opts.full), started);
+    }
     this.lastScanned = scanned;
     const out: SyncResult = { ok: true, scanned, changed: changed.length, sent: 0, written: 0, bumped: 0, batches: 0 };
     try {
@@ -364,8 +390,8 @@ export class T3Sender {
    * While uploads fail, report the last error in a heartbeat every HEARTBEAT_SECONDS. Leaves the
    * error and the upload backoff exactly as they are.
    */
-  private async errorHeartbeatIfDue(): Promise<boolean> {
-    if (!this.syncError || this.now() - this.lastHeartbeatAt < this.cfg.heartbeatSeconds * 1000) return false;
+  private async errorHeartbeatIfDue(force = false): Promise<boolean> {
+    if (!this.syncError || (!force && this.now() - this.lastHeartbeatAt < this.cfg.heartbeatSeconds * 1000)) return false;
     this.lastHeartbeatAt = this.now();
     try {
       await this.post([]);
@@ -382,14 +408,24 @@ export class T3Sender {
    */
   async tick(): Promise<"sync" | "full-sync" | "heartbeat" | "idle" | "backoff"> {
     const now = this.now();
-    if (now < this.backoffUntil) return (await this.errorHeartbeatIfDue()) ? "heartbeat" : "backoff";
-    this.open();
+    // A database that was missing and now exists is retried at once, not after the backoff.
+    const dbAppeared = this.db === null && this.syncError !== "" && existsSync(this.cfg.dbPath);
+    if (now < this.backoffUntil && !dbAppeared) return (await this.errorHeartbeatIfDue()) ? "heartbeat" : "backoff";
+    let dv: number;
+    try {
+      this.open();
+      dv = this.dataVersion();
+    } catch (e) {
+      await this.localFailure(e, false, now);
+      await this.errorHeartbeatIfDue();
+      return "sync";
+    }
     if (now - this.lastFullSyncAt >= FULL_SYNC_MS && this.lastSyncedDataVersion !== null) {
       const r = await this.sync({ full: true });
       if (!r.ok) await this.errorHeartbeatIfDue();
       return "full-sync";
     }
-    if (this.lastSyncedDataVersion === null || this.dataVersion() !== this.lastSyncedDataVersion) {
+    if (this.lastSyncedDataVersion === null || dv !== this.lastSyncedDataVersion) {
       const r = await this.sync();
       // The first successful sync starts the hourly full-sync clock.
       if (r.ok && this.lastFullSyncAt === -Infinity) this.lastFullSyncAt = now;

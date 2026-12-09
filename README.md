@@ -205,7 +205,10 @@ and delete their env files once every machine runs the sender below.
   an error heartbeat every `HEARTBEAT_SECONDS` without touching the upload backoff. Only heartbeats
   carry the error, and only an unresolved sync failure (upload or extraction error, environment-id
   outage); data uploads never do. A heartbeat that fails to reach the server is only logged: it
-  sets no error and no backoff, and the next heartbeat is clean. A successful sync clears it, and if that sync uploaded
+  sets no error and no backoff, and the next heartbeat is clean. Local SQLite failures (the
+  database missing or unreadable, a failing `data_version` poll or extraction) are sync failures:
+  an error heartbeat at once (file name only), the upload backoff, error heartbeats every
+  `HEARTBEAT_SECONDS`, and a retry on the next poll as soon as a missing database appears. A successful sync clears it, and if that sync uploaded
   nothing it sends a clean heartbeat at once, so freshness turns ok within one poll. 60 s request timeout, single-instance lock file (`<state>.lock`), clean exit on SIGTERM/SIGINT, one log line
   per sync. `--once` runs one sync plus a heartbeat and exits; `--dry-run` prints counts only.
   The sender has no machine label and no ClickHouse password; rows are extracted with the
