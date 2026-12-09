@@ -8,12 +8,16 @@ import {
 } from "../scripts/seed-skill-expect.ts";
 import {
   type AnalyzedSession,
+  CH_SKILL_MD_READ_RES,
   buildCandidateWhereSql,
+  defaultChildSessionResolver,
   evaluateSessionChains,
   extractSessionSignals,
+  noChildSessionResolver,
   normalizeSkillName,
   resolveExpectations,
   runSkillChains,
+  usableChildSessionIds,
 } from "../src/skill-chains.ts";
 import { fit } from "../src/util.ts";
 
@@ -135,6 +139,71 @@ export async function assertSkillChains(): Promise<void> {
   ]);
   expect(postAndReads.bypassHits).toEqual([
     { index: 0, child: "file-pr", label: "gh api pulls" },
+  ]);
+
+  // SC-03: a bypass is an executable at a command position, not a search for its text.
+  //   `rg`/`grep`/`git log | grep` for "gh pr create" and a comment are not bypasses; `cd repo && gh pr create --fill`,
+  //   `GH_TOKEN=x gh pr create`, `bash -lc '... && gh pr create'`, and the `pull_request_create` tool are.
+  const bashCalls = (cmds: string[]) =>
+    JSON.stringify({ messages: cmds.map((command, i) => ({ role: "assistant", content: [{ type: "tool_use", id: `cmd-${i}`, name: "Bash", input: { command } }] })) });
+  const searches = extractSessionSignals(
+    bashCalls([
+      "rg -n 'gh pr create' README.md",
+      `grep -rn "gh pr create" docs/`,
+      "git log --oneline | grep 'gh pr create'",
+      "# gh pr create\nls",
+      `bash -lc "rg 'gh pr create' ."`,
+    ]),
+    TEST_CONFIG,
+  );
+  expect(searches.bypassHits).toEqual([]);
+  const invocations = extractSessionSignals(
+    JSON.stringify({
+      messages: [
+        ...JSON.parse(bashCalls(["cd repo && gh pr create --fill", "GH_TOKEN=x gh pr create", "bash -lc 'cd r && gh pr create'"])).messages,
+        { role: "assistant", content: [{ type: "tool_use", id: "mcp-1", name: "mcp__t3-code__pull_request_create", input: { title: "x" } }] },
+      ],
+    }),
+    TEST_CONFIG,
+  );
+  expect(invocations.bypassHits).toEqual([
+    { index: 0, child: "file-pr", label: "gh pr create", callId: "cmd-0" },
+    { index: 1, child: "file-pr", label: "gh pr create", callId: "cmd-1" },
+    { index: 2, child: "file-pr", label: "gh pr create", callId: "cmd-2" },
+    { index: 3, child: "file-pr", label: "pull_request_create", callId: "mcp-1" },
+  ]);
+  const searchAfterFullSend = evaluateSessionChains(
+    [{
+      session_id: "s-rg", trace_id: "t-rg", client: "claude-cli", model: "claude-opus", day: "2026-12-08", last_ts: "2026-12-08 10:00:00.000",
+      snapshots: [extractSessionSignals(JSON.stringify({ messages: [{ role: "user", content: "full send" }, ...JSON.parse(bashCalls(["rg -n 'gh pr create' README.md"])).messages] }), TEST_CONFIG)],
+    }],
+    TEST_CONFIG,
+    { range: { from: "2026-12-01 00:00:00.000", to: "2026-12-09 00:00:00.000" } },
+  );
+  expect(searchAfterFullSend.parents[0]!.expected_children.map((c) => [c.child, c.called, c.bypassed, c.missing])).toEqual([
+    ["file-pr", 0, 0, 1],
+    ["babysit-pr", 0, 0, 1],
+  ]);
+
+  // SC-04: the SQL prefilter accepts a JSON-escaped newline before `cat` (Codex `pwd\ncat skills/full-send/SKILL.md`),
+  // as the parser does; sed in-place edits (-i, combined -ni, --in-place, --in-place=SUFFIX) are edits, not loads.
+  const codexExec = (cmd: string) =>
+    JSON.stringify({ input: [{ type: "function_call", call_id: "cx", name: "exec_command", arguments: JSON.stringify({ cmd }) }] });
+  const pwdThenCat = codexExec("pwd\ncat skills/full-send/SKILL.md");
+  expect(CH_SKILL_MD_READ_RES.map((re) => new RegExp(re).test(pwdThenCat))).toEqual([true, false]);
+  expect(extractSessionSignals(pwdThenCat, TEST_CONFIG).skillCalls).toEqual([
+    { skill: "full-send", index: 0, confidence: "low", via: "skill_md_read", callId: "cx" },
+  ]);
+  for (const edit of [
+    "sed --in-place -n 's/foo/bar/p' skills/full-send/SKILL.md",
+    "sed --in-place=.bak 's/foo/bar/' skills/full-send/SKILL.md",
+    "sed -ni 's/foo/bar/p' skills/full-send/SKILL.md",
+    "sed -i.bak 's/foo/bar/' skills/full-send/SKILL.md",
+  ]) {
+    expect(extractSessionSignals(codexExec(edit), TEST_CONFIG).skillCalls).toEqual([]);
+  }
+  expect(extractSessionSignals(codexExec("sed -n '1,20p' skills/full-send/SKILL.md"), TEST_CONFIG).skillCalls).toEqual([
+    { skill: "full-send", index: 0, confidence: "low", via: "skill_md_read", callId: "cx" },
   ]);
 
   // 3. Session 2 (Claude Code): Skill tool calls full-send, Launching skill: file-pr in tool_result,
@@ -277,6 +346,59 @@ export async function assertSkillChains(): Promise<void> {
   const multiByteReport = evaluateSessionChains(multiByteSessions, TEST_CONFIG, { range: rg });
   expect(Buffer.byteLength(fit(multiByteReport), "utf8")).toBeLessThanOrEqual(24_000); // the 24 KB budget is the requirement
 
+  // The 24 KB cap keeps the report schema and every outcome count, and says what it cut: 40 sessions over 40 days and
+  // 20 models with 12 expected children are too big, so by_day keeps the last 7 days and by_model the top 5 models.
+  const wideConfig: SkillExpectConfig = {
+    ...TEST_CONFIG,
+    declared: { "full-send": { triggers: ["full send"], expected: ["file-pr", ...Array.from({ length: 11 }, (_, i) => `child-skill-${String(i + 1).padStart(2, "0")}`)] } },
+  };
+  const wideSessions: AnalyzedSession[] = Array.from({ length: 40 }, (_, i) => ({
+    session_id: `wide-${i}`,
+    trace_id: `wide-tr-${i}`,
+    client: "claude-cli",
+    model: `model-${String(i % 20).padStart(2, "0")}`,
+    day: new Date(Date.UTC(2026, 9, 1 + i)).toISOString().slice(0, 10),
+    last_ts: `${new Date(Date.UTC(2026, 9, 1 + i)).toISOString().slice(0, 10)} 12:00:00.000`,
+    snapshots: [s1Signals],
+  }));
+  const wide = evaluateSessionChains(wideSessions, wideConfig, { range: rg });
+  expect(Buffer.byteLength(fit(wide), "utf8")).toBeLessThanOrEqual(24_000); // the 24 KB budget is the requirement
+  expect(Object.keys(wide)).toEqual(["range", "sessions_scanned", "filters", "parents", "parents_total", "notes", "truncated"]);
+  expect(Object.keys(wide.parents[0]!)).toEqual([
+    "skill", "expectation_source", "sessions", "high_confidence_sessions", "low_confidence_sessions",
+    "expected_children", "by_model", "by_day", "example_sessions", "coverage",
+  ]);
+  expect(wide.parents_total).toBe(1);
+  expect(wide.parents[0]!.sessions).toBe(40);
+  expect(wide.parents[0]!.expected_children.map((c) => [c.child, c.called, c.bypassed, c.missing])).toEqual([
+    ["file-pr", 0, 40, 0],
+    ...Array.from({ length: 11 }, (_, i) => [`child-skill-${String(i + 1).padStart(2, "0")}`, 0, 0, 40]),
+  ]);
+  expect(wide.parents[0]!.coverage).toEqual({
+    sessions_with_capped_sampling: 0,
+    by_day: { kept: 7, total: 40 },
+    by_model: { kept: 5, total: 20 },
+    expected_children: { kept: 12, total: 12 },
+  });
+  expect(wide.parents[0]!.by_day.map((d) => [d.day, d.sessions])).toEqual([
+    ["2026-11-03", 1], ["2026-11-04", 1], ["2026-11-05", 1], ["2026-11-06", 1], ["2026-11-07", 1], ["2026-11-08", 1], ["2026-11-09", 1],
+  ]);
+  expect(wide.parents[0]!.by_model.map((m) => [m.model, m.sessions])).toEqual([
+    ["model-00", 2], ["model-01", 2], ["model-02", 2], ["model-03", 2], ["model-04", 2],
+  ]);
+  expect(wide.truncated).toEqual([
+    "examples cut to 1 per outcome, example_sessions to 2",
+    "by_day cut to the last 7 days, by_model to the top 5 models (see coverage)",
+  ]);
+  expect(multiByteReport.truncated).toEqual(["model, session and trace ids shortened"]);
+  expect(multiByteReport.parents[0]!.coverage).toEqual({
+    sessions_with_capped_sampling: 0,
+    by_day: { kept: 9, total: 9 },
+    by_model: { kept: 15, total: 15 },
+    expected_children: { kept: 2, total: 2 },
+  });
+  expect(report.truncated).toBe(undefined);
+
   expect(report.sessions_scanned).toBe(4);
   expect(report.parents.map((p) => [p.skill, p.expectation_source, p.sessions])).toEqual([
     ["full-send", "declared", 3],
@@ -385,50 +507,138 @@ export async function assertSkillChains(): Promise<void> {
     `(position(request_body, '"name":"Skill"') > 0 OR position(request_body, 'Launching skill: ') > 0 OR positionCaseInsensitive(request_body, 'full send') > 0 OR (positionCaseInsensitive(request_body, '/full-send') > 0 AND match(request_body, '(?i)(?:["\\\\s\\\\n\\\\r]|\\\\\\\\[nr])/full-send(?:$|[\\\\s,.:;!?()"\\\\\\\\])'))) AND (positionCaseInsensitive(request_body, 'full-send') > 0 OR positionCaseInsensitive(request_body, 'full send') > 0)`,
   );
 
-  // 10. runSkillChains wires compaction-era matched_points, ChildSessionResolver, and streaming mapRow end-to-end.
-  const executedSql: string[] = [];
-  const fakeCh = {
-    async query(sql: string, _params: unknown, opts?: { mapRow?: (r: Record<string, unknown>) => Record<string, unknown> }) {
-      executedSql.push(sql);
-      if (sql.includes("matched_points")) {
-        return [{
-          sid: "parent-1",
-          last_ts: "2026-12-08 12:00:00.000",
-          matched_points: [
-            ["2026-12-08 11:00:00.000", 900_000, "tr-p0"],
-            ["2026-12-08 11:30:00.000", 400_000, "tr-p1"],
-            ["2026-12-08 11:50:00.000", 150_000, "tr-p2"],
-          ],
-        }];
-      }
-      if (sql.includes("richest_trace")) {
-        return [
-          { sid: "parent-1", session_client: "claude-cli", primary_model: "claude-opus", first_ts: "2026-12-08 11:00:00.000", last_ts: "2026-12-08 12:00:00.000", richest_trace: "tr-p0", richest_ts: "2026-12-08 11:00:00.000", latest_trace: "tr-p2", latest_ts: "2026-12-08 12:00:00.000" },
-          { sid: "child-1", session_client: "claude-cli", primary_model: "claude-opus", first_ts: "2026-12-08 11:35:00.000", last_ts: "2026-12-08 11:45:00.000", richest_trace: "tr-c1", richest_ts: "2026-12-08 11:45:00.000", latest_trace: "tr-c1", latest_ts: "2026-12-08 11:45:00.000" },
-        ];
-      }
-      const rawRows = [
-        // Era 1 (largest): unrelated skill; Era 2 (middle compaction peak): /full-send; Era 3 (latest): unrelated skill.
-        { trace_id: "tr-p0", request_body: JSON.stringify({ messages: [{ role: "assistant", content: [{ type: "tool_use", id: "u0", name: "Skill", input: { skill: "takeover" } }] }] }) },
-        { trace_id: "tr-p1", request_body: JSON.stringify({ messages: [{ role: "user", content: "\n/full-send please" }] }) },
-        { trace_id: "tr-p2", request_body: JSON.stringify({ messages: [{ role: "assistant", content: [{ type: "tool_use", id: "u2", name: "Skill", input: { skill: "takeover" } }] }] }) },
-        { trace_id: "tr-c1", request_body: JSON.stringify({ messages: [{ role: "assistant", content: [{ type: "tool_use", id: "c1", name: "Skill", input: { skill: "file-pr" } }] }] }) },
-      ];
-      return opts?.mapRow ? rawRows.map((r) => opts.mapRow!(r)) : rawRows;
-    },
-  };
+  // 10. runSkillChains wires compaction-era evidence points, ChildSessionResolver, and streaming mapRow end-to-end.
+  //     The fake returns bodies only for the trace_ids a query actually asked for, so a dropped trace shows up as a wrong outcome.
+  const p1 = fakeSkillChainsCh(["parent-1"], [
+    // Era 1 (largest): unrelated skill; Era 2 (middle compaction peak): /full-send; Era 3 (latest): unrelated skill.
+    { sid: "parent-1", ts: "2026-12-08 11:00:00.000", bytes: 900_000, trace_id: "tr-p0", body: skillUse("u0", "takeover") },
+    { sid: "parent-1", ts: "2026-12-08 11:30:00.000", bytes: 400_000, trace_id: "tr-p1", body: JSON.stringify({ messages: [{ role: "user", content: "\n/full-send please" }] }) },
+    { sid: "parent-1", ts: "2026-12-08 11:50:00.000", bytes: 150_000, trace_id: "tr-p2", body: skillUse("u2", "takeover") },
+    { sid: "child-1", ts: "2026-12-08 11:45:00.000", bytes: 100_000, trace_id: "tr-c1", body: skillUse("c1", "file-pr") },
+  ]);
   const wired = await runSkillChains(
-    fakeCh as any,
+    p1.ch,
     { from: "2026-12-01T00:00:00Z", to: "2026-12-09T00:00:00Z", skill: "full-send" },
     {
       config: TEST_CONFIG,
       resolveChildSessions: async (_ch, parentIds) => new Map(parentIds.map((p) => [p, ["child-1"]])),
     },
   );
-  expect(executedSql.length).toBe(3);
+  expect(p1.sql.length).toBe(4);
+  expect(p1.fetched).toEqual([["tr-p0", "tr-p1", "tr-p2", "tr-c1"]]);
   expect(wired.parents[0]!.sessions).toBe(1);
   expect(wired.parents[0]!.expected_children[0]!.called).toBe(1);
   expect(wired.parents[0]!.expected_children[1]!.missing).toBe(1);
+
+  // 10a. Delegated evidence only counts for the parent run it can belong to.
+  //   p-time: its child ran `gh pr create` at 11:00, before the parent's full-send at 12:00 -> missing, not bypassed.
+  //   p-ok: its child ran `gh pr create` at 12:30, after full-send at 12:00 -> bypassed.
+  //   p-cyc: the resolver lists the parent itself and c-cyc, which is also p-cyc's ancestor (A -> B -> A) -> neither counts.
+  //   p-del: its child's only `gh pr create` sits between the child's largest and latest requests -> still bypassed.
+  const fullSendAt = (sid: string, ts: string, trace: string) =>
+    ({ sid, ts, bytes: 50_000, trace_id: trace, body: JSON.stringify({ messages: [{ role: "user", content: "full send" }] }) });
+  const ghAt = (sid: string, ts: string, trace: string, bytes = 60_000) =>
+    ({ sid, ts, bytes, trace_id: trace, body: bashUse(`b-${trace}`, "cd repo && gh pr create --fill") });
+  const plainAt = (sid: string, ts: string, trace: string, bytes: number) =>
+    ({ sid, ts, bytes, trace_id: trace, evidence: false, body: JSON.stringify({ messages: [{ role: "user", content: "keep going" }] }) });
+  const d1 = fakeSkillChainsCh(["p-time", "p-ok", "p-cyc", "p-del"], [
+    fullSendAt("p-time", "2026-12-08 12:00:00.000", "t-time"),
+    ghAt("c-early", "2026-12-08 11:00:00.000", "t-early"),
+    fullSendAt("p-ok", "2026-12-08 12:00:00.000", "t-ok"),
+    ghAt("c-late", "2026-12-08 12:30:00.000", "t-late"),
+    fullSendAt("p-cyc", "2026-12-08 12:00:00.000", "t-cyc"),
+    ghAt("c-cyc", "2026-12-08 12:30:00.000", "t-cyc-child"),
+    fullSendAt("p-del", "2026-12-08 10:00:00.000", "t-del"),
+    plainAt("c-del", "2026-12-08 11:00:00.000", "t-del-big", 900_000),
+    ghAt("c-del", "2026-12-08 11:10:00.000", "t-del-gh", 300_000),
+    plainAt("c-del", "2026-12-08 11:20:00.000", "t-del-last", 100_000),
+  ]);
+  const delegated = await runSkillChains(
+    d1.ch,
+    { from: "2026-12-01T00:00:00Z", to: "2026-12-09T00:00:00Z", skill: "full-send" },
+    {
+      config: TEST_CONFIG,
+      resolveChildSessions: async () => new Map<string, string[] | { child_session_ids: string[]; ancestor_session_ids?: string[] }>([
+        ["p-time", ["c-early"]],
+        ["p-ok", ["c-late"]],
+        ["p-cyc", { child_session_ids: ["p-cyc", "c-cyc"], ancestor_session_ids: ["c-cyc"] }],
+        ["p-del", ["c-del"]],
+      ]),
+    },
+  );
+  expect(d1.fetched.flat().sort()).toEqual(["t-cyc", "t-del", "t-del-big", "t-del-gh", "t-del-last", "t-early", "t-late", "t-ok", "t-time"]);
+  expect(delegated.parents[0]!.expected_children[0]).toEqual({
+    child: "file-pr",
+    called: 0,
+    called_low_confidence: 0,
+    bypassed: 2,
+    missing: 2,
+    called_rate_pct: 0,
+    bypassed_rate_pct: 50,
+    missing_rate_pct: 50,
+    bypass_matches: { "gh pr create": 2 },
+    examples: {
+      called: [],
+      bypassed: [
+        { session_id: "p-ok", trace_id: "t-ok", model: "claude-opus", day: "2026-12-08", via: "gh pr create" },
+        { session_id: "p-del", trace_id: "t-del", model: "claude-opus", day: "2026-12-08", via: "gh pr create" },
+      ],
+      missing: [
+        { session_id: "p-time", trace_id: "t-time", model: "claude-opus", day: "2026-12-08" },
+        { session_id: "p-cyc", trace_id: "t-cyc", model: "claude-opus", day: "2026-12-08" },
+      ],
+    },
+  });
+  expect(usableChildSessionIds("a", { child_session_ids: ["a", "b", "c", "c"], ancestor_session_ids: ["b"] })).toEqual(["c"]);
+  // The default resolver reports a cycle member as an ancestor, from real thread_tree links (A's parent is B, B's parent is A).
+  const cycleThreads = [
+    { machine: "m", environment_id: "e", thread_id: "tA", provider_session_id: "sA", parent_thread_id: "tB", created_at: "2026-12-08 10:00:00.000", updated_at: "2026-12-08 10:00:00.000" },
+    { machine: "m", environment_id: "e", thread_id: "tB", provider_session_id: "sB", parent_thread_id: "tA", created_at: "2026-12-08 10:05:00.000", updated_at: "2026-12-08 10:05:00.000" },
+  ];
+  const threadsCh = {
+    async query(sql: string) {
+      const list = quotedList(sql);
+      if (sql.includes("WHERE provider_session_id IN (")) return cycleThreads.filter((t) => list.includes(t.provider_session_id));
+      if (sql.includes("WHERE parent_thread_id IN (")) return cycleThreads.filter((t) => list.includes(t.parent_thread_id));
+      throw new Error(`unexpected thread query: ${sql}`);
+    },
+  };
+  expect(await defaultChildSessionResolver(threadsCh as any, ["sA"], rg)).toEqual(
+    new Map([["sA", { child_session_ids: ["sB"], ancestor_session_ids: ["sB"] }]]),
+  );
+
+  // 10b. Sampling: eight matched snapshots of descending size with full-send only in the second are all read
+  //      (file-pr is then called in the fourth); twelve eras exceed ERA_TRACE_CAP and the report says so.
+  const desc = (sid: string, n: number, bodyAt: (i: number) => string) =>
+    Array.from({ length: n }, (_, i) => ({
+      sid,
+      ts: `2026-12-08 10:${String(i).padStart(2, "0")}:00.000`,
+      bytes: (n - i) * 100_000,
+      trace_id: `${sid}-${i}`,
+      body: bodyAt(i),
+    }));
+  const s1 = fakeSkillChainsCh(["p-desc", "p-cap"], [
+    ...desc("p-desc", 8, (i) => (i === 1 ? JSON.stringify({ messages: [{ role: "user", content: "full send" }] }) : i === 3 ? skillUse("fp", "file-pr") : skillUse(`x${i}`, "takeover"))),
+    ...desc("p-cap", 12, (i) => (i === 11 ? JSON.stringify({ messages: [{ role: "user", content: "full send" }] }) : skillUse(`y${i}`, "takeover"))),
+  ]);
+  const sampled = await runSkillChains(
+    s1.ch,
+    { from: "2026-12-01T00:00:00Z", to: "2026-12-09T00:00:00Z", skill: "full-send" },
+    { config: TEST_CONFIG, resolveChildSessions: noChildSessionResolver },
+  );
+  expect(s1.fetched.flat().filter((t) => t.startsWith("p-desc")).sort()).toEqual(Array.from({ length: 8 }, (_, i) => `p-desc-${i}`));
+  expect(s1.fetched.flat().filter((t) => t.startsWith("p-cap")).sort()).toEqual(["p-cap-0", "p-cap-10", "p-cap-11", "p-cap-2", "p-cap-3", "p-cap-4", "p-cap-5", "p-cap-6", "p-cap-7", "p-cap-8", "p-cap-9"]);
+  expect(sampled.parents[0]!.sessions).toBe(2);
+  expect(sampled.parents[0]!.expected_children.map((c) => [c.child, c.called, c.bypassed, c.missing])).toEqual([
+    ["file-pr", 1, 0, 1],
+    ["babysit-pr", 0, 0, 2],
+  ]);
+  expect(sampled.parents[0]!.coverage).toEqual({
+    sessions_with_capped_sampling: 1,
+    by_day: { kept: 1, total: 1 },
+    by_model: { kept: 1, total: 1 },
+    expected_children: { kept: 2, total: 2 },
+  });
 
   // 11. seed-skill-expect: derives auto mentions from SKILL.md docs and preserves declared config.
   expect(extractSkillName("---\nname: full-send\ndescription: x\n---\nbody", "/x/other/SKILL.md")).toBe("full-send");
@@ -467,4 +677,70 @@ export async function assertSkillChains(): Promise<void> {
       "full-send": ["file-pr", "test-integrity"],
     },
   });
+}
+
+const skillUse = (id: string, skill: string) =>
+  JSON.stringify({ messages: [{ role: "assistant", content: [{ type: "tool_use", id, name: "Skill", input: { skill } }] }] });
+const bashUse = (id: string, command: string) =>
+  JSON.stringify({ messages: [{ role: "assistant", content: [{ type: "tool_use", id, name: "Bash", input: { command } }] }] });
+
+/** Values of the first `IN ('a','b')` list in `sql`. */
+function quotedList(sql: string): string[] {
+  const m = /IN \(('(?:[^'\\]|\\.)*'(?:,'(?:[^'\\]|\\.)*')*)\)/.exec(sql);
+  return m ? [...m[1]!.matchAll(/'((?:[^'\\]|\\.)*)'/g)].map((x) => x[1]!) : [];
+}
+
+interface FakeRequest {
+  sid: string;
+  ts: string;
+  bytes: number;
+  trace_id: string;
+  body: string;
+  /** Whether the request matches the cheap evidence prefilter (default true). */
+  evidence?: boolean;
+}
+
+/**
+ * Fake ClickHouse for runSkillChains: candidate sessions, session meta, evidence points, and body fetches. Bodies are
+ * returned only for the trace_ids listed in the query and only through `mapRow` (streaming), never as raw rows.
+ */
+function fakeSkillChainsCh(parentSids: string[], reqs: FakeRequest[]) {
+  const sql: string[] = [];
+  const fetched: string[][] = [];
+  const bySid = (sids: string[]) => sids.map((sid) => [sid, reqs.filter((r) => r.sid === sid)] as const).filter(([, rs]) => rs.length > 0);
+  const maxBy = <T>(xs: T[], key: (x: T) => string | number) => xs.reduce((a, b) => (key(b) > key(a) ? b : a));
+  const ch = {
+    async query(q: string, _params: unknown, opts?: { mapRow?: (r: Record<string, unknown>) => unknown }) {
+      sql.push(q);
+      if (q.includes("LIMIT {lim:UInt32}")) {
+        if (q.includes("groupArray")) throw new Error("candidate query must not list traces");
+        return parentSids.map((sid) => ({ sid, last_ts: maxBy(reqs.filter((r) => r.sid === sid), (r) => r.ts).ts }));
+      }
+      if (q.includes("richest_trace")) {
+        return bySid(quotedList(q)).map(([sid, rs]) => {
+          const richest = maxBy(rs, (r) => `${String(r.bytes).padStart(12, "0")}${r.ts}`);
+          const latest = maxBy(rs, (r) => r.ts);
+          return {
+            sid, session_client: "claude-cli", primary_model: "claude-opus",
+            first_ts: rs.map((r) => r.ts).sort()[0], last_ts: latest.ts,
+            richest_trace: richest.trace_id, richest_ts: richest.ts, latest_trace: latest.trace_id, latest_ts: latest.ts,
+          };
+        });
+      }
+      if (q.includes("evidence_points")) {
+        return bySid(quotedList(q))
+          .map(([sid, rs]) => [sid, rs.filter((r) => r.evidence !== false)] as const)
+          .filter(([, rs]) => rs.length > 0)
+          .map(([sid, rs]) => ({ sid, evidence_rows: rs.length, evidence_points: rs.map((r) => [r.ts, r.bytes, r.trace_id]) }));
+      }
+      if (q.includes("SELECT trace_id, request_body FROM proxy_requests")) {
+        if (!opts?.mapRow) throw new Error("bodies must stream through mapRow");
+        const want = quotedList(q);
+        fetched.push(want);
+        return reqs.filter((r) => want.includes(r.trace_id)).map((r) => opts.mapRow!({ trace_id: r.trace_id, request_body: r.body }));
+      }
+      throw new Error(`unexpected query: ${q}`);
+    },
+  };
+  return { ch: ch as any, sql, fetched };
 }

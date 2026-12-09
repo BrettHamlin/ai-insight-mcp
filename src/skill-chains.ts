@@ -6,8 +6,10 @@
 // ClickHouse memory discipline:
 //   1. Pre-filter on narrow time ranges with cheap position(request_body, ...)
 //      predicates; never window over bodies or retain request_body in GROUP BY.
-//   2. Resolve each candidate session's richest (max Content-Length), latest,
-//      and matched trace IDs from headers/scalars only.
+//   2. For each candidate session and each linked child session, list evidence-bearing
+//      requests (skill markers, SKILL.md reads, or a bypass pattern's required literal)
+//      as (ts, Content-Length, trace_id) scalars, and pick the first, richest, latest,
+//      and each compaction era's final trace (at most ERA_TRACE_CAP eras; reported).
 //   3. Fetch only those selected traces in small batches and parse request_body
 //      inside ClickHouse.query's streaming `mapRow`, matching bypass patterns
 //      inline and discarding raw bodies & shell command texts immediately.
@@ -52,6 +54,8 @@ export interface SessionSignals {
   /** Compact matched bypass hits evaluated inline during streaming (no raw commandText retained). */
   bypassHits: BypassHitEvent[];
   nextIndex: number;
+  /** Request timestamp of the trace this snapshot was parsed from (set by runSkillChains; ClickHouse `toString(ts)` format). */
+  ts?: string;
 }
 
 export interface AnalyzedSession {
@@ -65,6 +69,8 @@ export interface AnalyzedSession {
   snapshots: SessionSignals[];
   /** Optional signals from delegated child sessions linked via ChildSessionResolver. */
   childSignals?: SessionSignals[];
+  /** True when this session (or a linked child session) had more evidence-bearing eras than the per-session trace cap. */
+  sampling_capped?: boolean;
 }
 
 export interface ResolvedExpectedChild {
@@ -91,7 +97,13 @@ export type ChildSessionResolver = (
   ch: ClickHouse,
   parentSessionIds: string[],
   rg: Range,
-) => Promise<Map<string, string[]>>;
+) => Promise<Map<string, string[] | ChildSessionLinks>>;
+
+/** Child sessions of one parent session, plus any that are also its ancestors (a malformed A -> B -> A cycle). */
+export interface ChildSessionLinks {
+  child_session_ids: string[];
+  ancestor_session_ids?: string[];
+}
 
 /** No child linking (tests, or when ai.t3_threads is unavailable). */
 export const noChildSessionResolver: ChildSessionResolver = async () => new Map();
@@ -103,10 +115,22 @@ export const noChildSessionResolver: ChildSessionResolver = async () => new Map(
  */
 export const defaultChildSessionResolver: ChildSessionResolver = async (ch, parentSessionIds) => {
   const byParent = await resolveChildSessionsBatch(ch, parentSessionIds);
-  const out = new Map<string, string[]>();
-  for (const [sid, res] of byParent) if (res.found && res.child_session_ids.length) out.set(sid, res.child_session_ids);
+  const out = new Map<string, ChildSessionLinks>();
+  for (const [sid, res] of byParent) {
+    if (res.found && res.child_session_ids.length) {
+      out.set(sid, { child_session_ids: res.child_session_ids, ancestor_session_ids: res.ancestor_session_ids ?? [] });
+    }
+  }
   return out;
 };
+
+/** Linked child sessions that may count toward `parentSid`: never the parent itself, never one of its ancestors. */
+export function usableChildSessionIds(parentSid: string, links: string[] | ChildSessionLinks | undefined): string[] {
+  if (!links) return [];
+  const ids = Array.isArray(links) ? links : links.child_session_ids;
+  const ancestors = new Set(Array.isArray(links) ? [] : (links.ancestor_session_ids ?? []));
+  return [...new Set(ids.filter((cid) => cid && cid !== parentSid && !ancestors.has(cid)))];
+}
 
 export interface SkillChainsDeps {
   config?: SkillExpectConfig;
@@ -126,6 +150,10 @@ export interface SkillChainsArgs {
 const RANGE_WHERE = "ts >= toDateTime64({from:String}, 3, 'UTC') AND ts < toDateTime64({to:String}, 3, 'UTC')";
 const REQ_BYTES = "toUInt64OrZero(extract(headers, '(?i)(?:^|\\n)Content-Length: (\\d+)'))";
 const FETCH_BATCH_SIZE = 20;
+/** Compaction-era peaks read per session (on top of its first evidence, richest, and latest traces). */
+export const ERA_TRACE_CAP = 10;
+/** Evidence points listed per session by ClickHouse (groupArray cap). */
+const EVIDENCE_POINTS_CAP = 500;
 
 const EXEC_TOOL_NAMES = new Set([
   "bash",
@@ -151,13 +179,16 @@ const LAUNCHING_SKILL_RE = /Launching skill:\s*([A-Za-z0-9_:.-]+)/g;
 const RAW_SKILL_CALL_RE = /"name"\s*:\s*"Skill"\s*,\s*"input"\s*:\s*\{[^}]{0,250}"skill"\s*:\s*"([A-Za-z0-9_:.-]+)"/g;
 // Require SKILL.md to end at path/token boundary so SKILL.md.bak does not match; allow relative `skills/<name>/SKILL.md`.
 const SKILL_MD_PATH_RE = /(?:^|\/)skills\/([A-Za-z0-9_.-]+)\/SKILL\.md(?=$|[\s"'`),;:|&])/g;
-// Anchor shell reader commands to command start or shell operator; allow read-only options (`--`, `-n '1,20p'`) and quoted paths, excluding in-place `sed -i`.
+// Anchor shell reader commands to command start or shell operator; allow read-only options (`--`, `-n '1,20p'`) and quoted paths,
+// excluding in-place sed edits (`-i`, `-i.bak`, combined short flags like `-ni`, `--in-place`, `--in-place=SUFFIX`).
 const SHELL_READ_SKILL_MD_RE =
-  /(?:^|[;&|\n]\s*)(?:(?:cat|head|tail|nl|bat|less)\s+(?:(?:--|-n\s*(?:'[^']*'|"[^"]*"|\d+)|-[A-Za-z0-9-]+(?:\s+(?:'[^']*'|"[^"]*"|\d+))?)\s+)*|sed(?![^\n;|&]*\s-i(?:\b|[A-Za-z0-9.'"_-]))\s+(?:(?:--|-n\s*(?:'[^']*'|"[^"]*"|\d+)|-[A-Za-z0-9-]+(?:\s+(?:'[^']*'|"[^"]*"|\d+))?)\s+)*)["']?(?:[^\s"'`;&|\n]*\/)?skills\/([A-Za-z0-9_.-]+)\/SKILL\.md(?=$|[\s"'`),;:|&])/g;
+  /(?:^|[;&|\n]\s*)(?:(?:cat|head|tail|nl|bat|less)\s+(?:(?:--|-n\s*(?:'[^']*'|"[^"]*"|\d+)|-[A-Za-z0-9-]+(?:\s+(?:'[^']*'|"[^"]*"|\d+))?)\s+)*|sed(?![^\n;|&]*\s(?:-[nEersuzb]*i|--in-place\b))\s+(?:(?:--|-n\s*(?:'[^']*'|"[^"]*"|\d+)|-[A-Za-z0-9-]+(?:\s+(?:'[^']*'|"[^"]*"|\d+))?)\s+)*)["']?(?:[^\s"'`;&|\n]*\/)?skills\/([A-Za-z0-9_.-]+)\/SKILL\.md(?=$|[\s"'`),;:|&])/g;
 
 // ClickHouse RE2 patterns matching actual SKILL.md file/shell reads in both Anthropic tool_use and OpenAI JSON-encoded arguments (including double-escaped quotes `\\\"`).
-const CH_SKILL_MD_READ_RES = [
-  String.raw`(?:^|[;&|\n"]\s*)(?:cat|sed|head|tail|nl|bat|less)\s+(?:(?:--|-n\s*(?:'[^']*'|\\*"[^"\\]*\\*"|\d+)|-[A-Za-z0-9-]+)\s+)*\\*["']?(?:[^\s"'` +
+// A command may start after a JSON-escaped newline: `\n` in a JSON string is two characters (backslash, n), `\\n` when double-encoded.
+// This is a superset prefilter: the parser (SHELL_READ_SKILL_MD_RE) decides, e.g. it rejects in-place sed edits.
+export const CH_SKILL_MD_READ_RES = [
+  String.raw`(?:^|[;&|\n"]|\\+[nr])\s*(?:cat|sed|head|tail|nl|bat|less)\s+(?:(?:--|-n\s*(?:'[^']*'|\\*"[^"\\]*\\*"|\d+)|-[A-Za-z0-9-]+)\s+)*\\*["']?(?:[^\s"'` +
     "`" +
     String.raw`;\\|&\n]*\/)?skills\/[A-Za-z0-9_.-]+\/SKILL\.md(?:$|[\s"'` +
     "`" +
@@ -242,6 +273,158 @@ interface CompiledBypassRule {
   label: string;
   target: "exec" | "tool_name";
   re: RegExp;
+  /** Global copy of `re` for scanning every match position in a command string. */
+  reAll: RegExp;
+}
+
+const SHELLS = new Set(["bash", "sh", "zsh", "dash", "ksh", "fish"]);
+const INTERPRETERS = new Set(["python", "python2", "python3", "node", "bun", "bunx", "deno", "ruby", "perl", "uv", "npx", "pnpm", "tsx", "ts-node"]);
+const INTERPRETER_SUBCOMMANDS = new Set(["run", "exec", "x"]);
+const PREFIX_WORDS = new Set(["sudo", "env", "time", "nohup", "command", "exec", "nice", "xargs", "then", "do", "else", "elif", "if", "while", "until", "!", "{"]);
+
+interface ShellWord {
+  start: number;
+  end: number;
+  text: string;
+}
+
+/**
+ * Where executables sit in a shell command string: [start, end) ranges of each simple command's executable word
+ * (after `VAR=x` assignments and wrappers like sudo/env/timeout) and of an interpreter's script argument
+ * (`python3 x/scan.py`, `bash scripts/fullsend`). Simple commands are split at unquoted ; & | newline ( ) ` and `$(`.
+ * `bash -c '<script>'` scripts are returned in `nested` for a recursive check.
+ */
+function commandPositions(cmd: string): { ranges: Array<[number, number]>; nested: string[] } {
+  const ranges: Array<[number, number]> = [];
+  const nested: string[] = [];
+  let words: ShellWord[] = [];
+  let cur: ShellWord | null = null;
+
+  const endWord = (i: number) => {
+    if (cur) { cur.end = i; words.push(cur); cur = null; }
+  };
+  const endSegment = () => {
+    let k = 0;
+    while (k < words.length) {
+      const w = words[k]!.text;
+      if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(w)) { k++; continue; }
+      if (w === "timeout") {
+        k++;
+        while (k < words.length && words[k]!.text.startsWith("-")) k++;
+        k++; // duration
+        continue;
+      }
+      if (PREFIX_WORDS.has(w)) {
+        k++;
+        while (k < words.length && words[k]!.text.startsWith("-")) k++;
+        continue;
+      }
+      break;
+    }
+    let isInterpreter = true;
+    while (k < words.length && isInterpreter) {
+      const w = words[k]!;
+      ranges.push([w.start, w.end]);
+      const base = (w.text.split("/").pop() ?? "").toLowerCase();
+      isInterpreter = false;
+      if (SHELLS.has(base)) {
+        for (let j = k + 1; j < words.length; j++) {
+          const t = words[j]!.text;
+          if (/^-[A-Za-z]*c[A-Za-z]*$/.test(t)) {
+            if (words[j + 1]) nested.push(words[j + 1]!.text);
+            break;
+          }
+          if (t.startsWith("-")) continue;
+          ranges.push([words[j]!.start, words[j]!.end]); // script file
+          break;
+        }
+      } else if (INTERPRETERS.has(base) || /^python\d/.test(base)) {
+        let j = k + 1;
+        while (j < words.length && words[j]!.text.startsWith("-") && !/^-[cem]$/.test(words[j]!.text)) j++;
+        if (j < words.length && /^-[cem]$/.test(words[j]!.text)) break; // inline code or module, not a script path
+        while (j < words.length && INTERPRETER_SUBCOMMANDS.has(words[j]!.text)) j++;
+        k = j;
+        isInterpreter = j < words.length;
+      }
+    }
+    words = [];
+  };
+
+  let i = 0;
+  while (i < cmd.length) {
+    const c = cmd[i]!;
+    if (c === "'") {
+      cur ??= { start: i, end: i, text: "" };
+      const close = cmd.indexOf("'", i + 1);
+      const stop = close < 0 ? cmd.length : close;
+      cur.text += cmd.slice(i + 1, stop);
+      i = stop + 1;
+      continue;
+    }
+    if (c === '"') {
+      cur ??= { start: i, end: i, text: "" };
+      let j = i + 1;
+      while (j < cmd.length && cmd[j] !== '"') {
+        if (cmd[j] === "\\" && j + 1 < cmd.length) { cur.text += cmd[j + 1]; j += 2; continue; }
+        cur.text += cmd[j];
+        j++;
+      }
+      i = j + 1;
+      continue;
+    }
+    if (c === "\\" && i + 1 < cmd.length) {
+      cur ??= { start: i, end: i, text: "" };
+      if (cmd[i + 1] !== "\n") cur.text += cmd[i + 1];
+      i += 2;
+      continue;
+    }
+    if (c === "#" && !cur) {
+      const nl = cmd.indexOf("\n", i);
+      i = nl < 0 ? cmd.length : nl;
+      continue;
+    }
+    if (c === "$" && cmd[i + 1] === "(") {
+      endWord(i);
+      endSegment();
+      i += 2;
+      continue;
+    }
+    if (";&|\n()`".includes(c)) {
+      endWord(i);
+      endSegment();
+      i++;
+      continue;
+    }
+    if (/\s/.test(c)) {
+      endWord(i);
+      i++;
+      continue;
+    }
+    cur ??= { start: i, end: i, text: "" };
+    cur.text += c;
+    i++;
+  }
+  endWord(cmd.length);
+  endSegment();
+  return { ranges, nested };
+}
+
+/** True when `re` matches at an executable position of `cmd` (not inside another command's arguments, quotes, or comments). */
+function matchesCommandInvocation(reAll: RegExp, cmd: string, depth = 0): boolean {
+  const { ranges, nested } = commandPositions(cmd);
+  if (ranges.length) {
+    reAll.lastIndex = 0;
+    let m: RegExpExecArray | null;
+    while ((m = reAll.exec(cmd)) !== null) {
+      const at = m.index;
+      if (ranges.some(([s, e]) => at >= s && at < e)) return true;
+      reAll.lastIndex = at + 1;
+    }
+  }
+  if (depth < 2) {
+    for (const script of nested) if (matchesCommandInvocation(reAll, script, depth + 1)) return true;
+  }
+  return false;
 }
 
 function compileAllBypassRules(config: SkillExpectConfig): CompiledBypassRule[] {
@@ -253,7 +436,7 @@ function compileAllBypassRules(config: SkillExpectConfig): CompiledBypassRule[] 
     if (seen.has(key)) return;
     seen.add(key);
     try {
-      rules.push({ child, label: p.label, target, re: new RegExp(p.regex, "i") });
+      rules.push({ child, label: p.label, target, re: new RegExp(p.regex, "i"), reAll: new RegExp(p.regex, "gi") });
     } catch {
       // Skip malformed regex in user config rather than failing the whole query.
     }
@@ -381,12 +564,13 @@ function recordToolInvocation(
   const commandText = exec ? extractCommandText(parsed) : "";
 
   // Evaluate bypass rules immediately and discard `commandText` so large patches/scripts are never retained in heap.
+  // Exec rules count only when the pattern sits at an executable position: `rg 'gh pr create'` is a search, not a call.
   for (const rule of bypassRules) {
     if (rule.target === "tool_name") {
       if (rule.re.test(toolName) || (wrappedToolName && rule.re.test(wrappedToolName))) {
         bypassHits.push({ index, child: rule.child, label: rule.label, ...(callId ? { callId } : {}) });
       }
-    } else if (exec && rule.re.test(commandText)) {
+    } else if (exec && rule.re.test(commandText) && matchesCommandInvocation(rule.reAll, commandText)) {
       bypassHits.push({ index, child: rule.child, label: rule.label, ...(callId ? { callId } : {}) });
     }
   }
@@ -642,6 +826,13 @@ export interface ParentChainSummary {
     confidence: SkillConfidence;
     called_skills: string[];
   }>;
+  /** What this summary covers: sessions read under the per-session trace cap, and breakdown rows kept vs available. */
+  coverage: {
+    sessions_with_capped_sampling: number;
+    by_day: { kept: number; total: number };
+    by_model: { kept: number; total: number };
+    expected_children: { kept: number; total: number };
+  };
 }
 
 export interface SkillChainsReport {
@@ -649,11 +840,16 @@ export interface SkillChainsReport {
   sessions_scanned: number;
   filters: { skill: string | null; include_low_confidence: boolean };
   parents: ParentChainSummary[];
+  /** Parent skills found before `limit` and the 24 KB cap. */
+  parents_total: number;
+  /** What the 24 KB output cap removed, when it had to. */
+  truncated?: string[];
   unconfigured_skills_seen?: Array<{ skill: string; sessions: number }>;
   notes: {
     expectation_sources: string;
     confidence: string;
     child_threads: string;
+    sampling: string;
   };
 }
 
@@ -695,6 +891,7 @@ export function evaluateSessionChains(
     byModel: Map<string, { sessions: number; children: Map<string, ChildBucketCounts> }>;
     byDay: Map<string, { sessions: number; children: Map<string, ChildBucketCounts> }>;
     example_sessions: ParentChainSummary["example_sessions"];
+    capped_sessions: number;
   }
 
   const parents = new Map<string, ParentAcc>();
@@ -728,6 +925,7 @@ export function evaluateSessionChains(
         byModel: new Map(),
         byDay: new Map(),
         example_sessions: [],
+        capped_sessions: 0,
       };
       parents.set(skill, acc);
     }
@@ -757,6 +955,16 @@ export function evaluateSessionChains(
     }
 
     const linkedChildSignals = s.childSignals ?? [];
+    // A delegated child's event happened no later than the earliest read trace that contains it (same call id across traces).
+    const childFirstTsByCall = new Map<string, string>();
+    for (const cs of linkedChildSignals) {
+      if (!cs.ts) continue;
+      for (const ev of [...cs.skillCalls, ...cs.bypassHits]) {
+        if (!ev.callId) continue;
+        const prev = childFirstTsByCall.get(ev.callId);
+        if (!prev || cs.ts < prev) childFirstTsByCall.set(ev.callId, cs.ts);
+      }
+    }
     const distinctCalledInSession = [...new Set([
       ...snapshots.flatMap((sn) => sn.skillCalls.filter((c) => includeLow || c.confidence === "high").map((c) => c.skill)),
       ...linkedChildSignals.flatMap((cs) => cs.skillCalls.filter((c) => includeLow || c.confidence === "high").map((c) => c.skill)),
@@ -772,6 +980,7 @@ export function evaluateSessionChains(
 
       const acc = getOrInitParent(parentSkill, spec);
       acc.sessions++;
+      if (s.sampling_capped) acc.capped_sessions++;
       if (info.confidence === "high") acc.high_confidence_sessions++;
       else acc.low_confidence_sessions++;
 
@@ -802,6 +1011,14 @@ export function evaluateSessionChains(
       }
 
       const originSnap = snapshots[info.snapIdx]!;
+      // When the parent skill started: the first read trace holding it, or (if an earlier trace without it was read)
+      // that earlier trace's time, a lower bound. Child-session evidence from before this cannot belong to this run.
+      const parentStartTs = info.snapIdx > 0 ? (snapshots[info.snapIdx - 1]!.ts ?? originSnap.ts) : originSnap.ts;
+      const childAfterParent = (cs: SessionSignals, callId?: string): boolean => {
+        if (!parentStartTs) return true;
+        const t = (callId ? childFirstTsByCall.get(callId) : undefined) ?? cs.ts;
+        return !t || t >= parentStartTs;
+      };
 
       for (const ch of acc.children) {
         let mc = mBucket.children.get(ch.child);
@@ -851,7 +1068,7 @@ export function evaluateSessionChains(
         for (const cs of linkedChildSignals) {
           for (const ev of cs.skillCalls) {
             if (!includeLow && ev.confidence !== "high") continue;
-            if (ev.skill === ch.child) {
+            if (ev.skill === ch.child && childAfterParent(cs, ev.callId)) {
               if (childConfidence === null || ev.confidence === "high") childConfidence = ev.confidence;
             }
           }
@@ -909,7 +1126,7 @@ export function evaluateSessionChains(
         }
         if (!bypassVia) {
           for (const cs of linkedChildSignals) {
-            const hit = cs.bypassHits.find((bh) => bh.child === bypassKey);
+            const hit = cs.bypassHits.find((bh) => bh.child === bypassKey && childAfterParent(cs, bh.callId));
             if (hit) { bypassVia = hit.label; break; }
           }
         }
@@ -991,7 +1208,14 @@ export function evaluateSessionChains(
           children: formatBucketChildren(v.children, v.sessions),
         })),
       example_sessions: p.example_sessions,
+      coverage: {
+        sessions_with_capped_sampling: p.capped_sessions,
+        by_day: { kept: 0, total: p.byDay.size },
+        by_model: { kept: 0, total: p.byModel.size },
+        expected_children: { kept: 0, total: p.children.length },
+      },
     }));
+  for (const p of parentSummaries) syncCoverage(p);
 
   const unconfiguredList = [...unconfigured.entries()]
     .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
@@ -1003,20 +1227,37 @@ export function evaluateSessionChains(
     sessions_scanned: sessions.length,
     filters: { skill: skillFilter, include_low_confidence: includeLow },
     parents: parentSummaries,
+    parents_total: parents.size,
     ...(unconfiguredList.length ? { unconfigured_skills_seen: unconfiguredList } : {}),
     notes: {
       expectation_sources: "declared lists from skills.expect.json override auto-seeded SKILL.md mentions; skills without a declared list fall back to auto.",
       confidence: "high = Claude Skill tool call, 'Launching skill:' marker, or declared user-prompt trigger; low = Codex/T3 SKILL.md read.",
-      child_threads: "Delegated T3 child threads are linked through ai.t3_threads (thread_tree); machines whose threads are not shipped yet are not linked.",
+      child_threads: "Delegated T3 child threads are linked through ai.t3_threads (thread_tree); machines whose threads are not shipped yet are not linked. Child activity counts only from the parent skill's start on; a child that is also an ancestor (a cycle) never counts.",
+      sampling: `Each session is read from its first evidence-bearing, richest, and latest requests plus at most ${ERA_TRACE_CAP} compaction-era peaks; coverage.sessions_with_capped_sampling counts sessions that had more.`,
     },
   };
   return enforceUtf8ByteCap(report, OUTPUT_BUDGET);
 }
 
-/** Ensure serialized JSON fits within `maxBytes` UTF-8 bytes even with multibyte strings and a single parent. */
+function syncCoverage(p: ParentChainSummary): void {
+  p.coverage.by_day.kept = p.by_day.length;
+  p.coverage.by_model.kept = p.by_model.length;
+  p.coverage.expected_children.kept = p.expected_children.length;
+}
+
+/** Ensure serialized JSON fits within `maxBytes` UTF-8 bytes even with multibyte strings and a single parent; record what was cut. */
 function enforceUtf8ByteCap(report: SkillChainsReport, maxBytes: number): SkillChainsReport {
-  const utf8Size = (v: unknown) => Buffer.byteLength(JSON.stringify(v), "utf8");
-  if (utf8Size(report) <= maxBytes) return report;
+  const notes: string[] = [];
+  const utf8Size = () => {
+    for (const p of report.parents) syncCoverage(p);
+    return Buffer.byteLength(JSON.stringify({ ...report, truncated: notes }), "utf8");
+  };
+  const done = () => {
+    for (const p of report.parents) syncCoverage(p);
+    if (notes.length) report.truncated = notes;
+    return report;
+  };
+  if (utf8Size() <= maxBytes) return report;
 
   const shortenStrings = (cap: number) => {
     for (const p of report.parents) {
@@ -1035,9 +1276,13 @@ function enforceUtf8ByteCap(report: SkillChainsReport, maxBytes: number): SkillC
   };
 
   for (const cap of [64, 32, 16]) {
+    const before = utf8Size();
     shortenStrings(cap);
-    if (utf8Size(report) <= maxBytes) return report;
+    const after = utf8Size();
+    if (after < before && !notes.length) notes.push("model, session and trace ids shortened");
+    if (after <= maxBytes) return done();
   }
+  notes.push("examples cut to 1 per outcome, example_sessions to 2");
   for (const p of report.parents) {
     p.example_sessions = p.example_sessions.slice(0, 2);
     for (const ch of p.expected_children) {
@@ -1046,16 +1291,20 @@ function enforceUtf8ByteCap(report: SkillChainsReport, maxBytes: number): SkillC
       ch.examples.missing = ch.examples.missing.slice(0, 1);
     }
   }
-  if (utf8Size(report) <= maxBytes) return report;
+  if (utf8Size() <= maxBytes) return done();
+  notes.push("by_day cut to the last 7 days, by_model to the top 5 models (see coverage)");
   for (const p of report.parents) {
     p.by_day = p.by_day.slice(-7);
     p.by_model = p.by_model.slice(0, 5);
   }
-  while (report.parents.length > 1 && utf8Size(report) > maxBytes) {
+  const before = report.parents.length;
+  while (report.parents.length > 1 && utf8Size() > maxBytes) {
     report.parents.pop();
   }
-  if (utf8Size(report) <= maxBytes) return report;
+  if (report.parents.length < before) notes.push(`parents cut to ${report.parents.length} of ${report.parents_total}`);
+  if (utf8Size() <= maxBytes) return done();
   // Single-parent fallback: drop examples and shrink breakdowns until strictly <= maxBytes UTF-8 bytes.
+  notes.push("examples dropped; by_day cut to 3 days, by_model to 3 models (see coverage)");
   for (const p of report.parents) {
     p.example_sessions = [];
     for (const ch of p.expected_children) {
@@ -1064,15 +1313,16 @@ function enforceUtf8ByteCap(report: SkillChainsReport, maxBytes: number): SkillC
     p.by_day = p.by_day.slice(-3);
     p.by_model = p.by_model.slice(0, 3);
   }
-  if (utf8Size(report) <= maxBytes) return report;
+  if (utf8Size() <= maxBytes) return done();
+  notes.push("by_day and by_model dropped; expected_children cut to fit (see coverage)");
   for (const p of report.parents) {
     p.by_day = [];
     p.by_model = [];
-    while (p.expected_children.length > 1 && utf8Size(report) > maxBytes) {
+    while (p.expected_children.length > 1 && utf8Size() > maxBytes) {
       p.expected_children.pop();
     }
   }
-  return report;
+  return done();
 }
 
 /** Build the cheap pre-filter WHERE predicate for candidate skill-bearing requests. */
@@ -1129,13 +1379,93 @@ export function buildCandidateWhereSql(
   return `${baseMarker} AND ${needleCond}`;
 }
 
+/**
+ * Longest literal (>= 3 chars of [A-Za-z0-9_./:-]) that every match of `regex` must contain, or null.
+ * Only top-level literals count: group contents, alternations, and quantified characters are not required.
+ */
+export function requiredLiteral(regex: string): string | null {
+  let best = "";
+  let run = "";
+  let depth = 0;
+  const flush = () => {
+    if (run.length > best.length) best = run;
+    run = "";
+  };
+  for (let i = 0; i < regex.length; i++) {
+    const c = regex[i]!;
+    if (c === "\\") {
+      const n = regex[i + 1] ?? "";
+      i++;
+      if (depth === 0 && /[./_:-]/.test(n)) {
+        run += n;
+      } else if (depth === 0) {
+        flush();
+      }
+      continue;
+    }
+    if (c === "[") {
+      // Skip a character class (it may hold `]` right after `[` or `[^`, and escapes).
+      let j = i + 1;
+      if (regex[j] === "^") j++;
+      if (regex[j] === "]") j++;
+      while (j < regex.length && regex[j] !== "]") j += regex[j] === "\\" ? 2 : 1;
+      i = j;
+      if (depth === 0) flush();
+      continue;
+    }
+    if (c === "(") { if (depth === 0) flush(); depth++; continue; }
+    if (c === ")") { depth = Math.max(0, depth - 1); continue; }
+    if (depth > 0) continue;
+    if (c === "|") return null;
+    if (c === "?" || c === "*" || (c === "{" && /^\{0[,}]/.test(regex.slice(i)))) {
+      run = run.slice(0, -1); // the quantified character is optional
+      flush();
+      continue;
+    }
+    if (c === "+" || c === "{") { flush(); continue; }
+    if (/[A-Za-z0-9_/:-]/.test(c)) { run += c; continue; }
+    flush();
+  }
+  flush();
+  return best.length >= 3 ? best : null;
+}
+
+/**
+ * Cheap WHERE predicate for evidence-bearing requests of already-selected sessions: any skill marker or
+ * SKILL.md read (no parent-skill narrowing), or a request containing a bypass pattern's required literal.
+ */
+export function buildEvidenceWhereSql(config: SkillExpectConfig, includeLowConfidence: boolean): string {
+  const markers = buildCandidateWhereSql(config, { skillFilter: null, includeLowConfidence });
+  const needles = new Set<string>();
+  const patterns = [
+    ...Object.values(config.bypass_patterns ?? {}).flat(),
+    ...Object.values(config.declared ?? {}).flatMap((d) =>
+      d.expected.flatMap((e) => (typeof e === "string" ? [] : (e.bypass_patterns ?? []))),
+    ),
+  ];
+  for (const p of patterns) {
+    const lit1 = requiredLiteral(p.regex);
+    // A pattern without a required literal can't be prefiltered: every request of the session is evidence.
+    if (!lit1) return "1";
+    needles.add(lit1.toLowerCase());
+  }
+  if (!needles.size) return markers;
+  const needleSql = [...needles].sort().map((n) => `positionCaseInsensitive(request_body, ${lit(n)}) > 0`).join(" OR ");
+  return `(${markers} OR ${needleSql})`;
+}
+
 interface CandidateRow extends Row {
   sid: string;
   last_ts: string;
-  matched_points: Array<[string, number, string]>;
 }
 
-/** Pick compaction-era peaks plus final point from chronologically sorted `(ts, req_bytes, trace_id)` tuples (capped at 6). */
+interface EvidenceRow extends Row {
+  sid: string;
+  evidence_rows: number | string;
+  evidence_points: Array<[string, number, string]>;
+}
+
+/** Each compaction era's final point from `(ts, req_bytes, trace_id)` tuples, in time order (a Content-Length drop ends an era). */
 function pickCompactionEraTraces(points: Array<[string, number, string]>): Array<{ id: string; ts: string }> {
   if (!points.length) return [];
   const sorted = [...points].sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
@@ -1158,7 +1488,7 @@ function pickCompactionEraTraces(points: Array<[string, number, string]>): Array
   }
   const last = sorted[sorted.length - 1]!;
   add(last[0], last[2]);
-  return picked.slice(-6);
+  return picked;
 }
 
 interface SessionMetaRow extends Row {
@@ -1232,6 +1562,32 @@ async function fetchParsedSignalsByTrace(
   return out;
 }
 
+async function fetchEvidencePoints(
+  ch: ClickHouse,
+  sids: string[],
+  rg: Range,
+  evidenceWhere: string,
+): Promise<Map<string, EvidenceRow>> {
+  const out = new Map<string, EvidenceRow>();
+  if (!sids.length) return out;
+  const inList = sids.map((s) => lit(s)).join(",");
+  // Scalars only: request_body is read by position() predicates, never grouped or windowed.
+  const rows = await ch.query<EvidenceRow>(
+    `SELECT sid,
+        count() AS evidence_rows,
+        groupArray(${EVIDENCE_POINTS_CAP})((toString(ts), req_bytes, trace_id)) AS evidence_points
+      FROM (
+        SELECT ts, trace_id, ${REQ_BYTES} AS req_bytes, ${SESSION_EXPR} AS sid
+        FROM proxy_requests
+        WHERE ${RANGE_WHERE} AND client != 'google-genai-sdk' AND ${SESSION_EXPR} IN (${inList}) AND ${evidenceWhere}
+      )
+      GROUP BY sid`,
+    rg,
+  );
+  for (const r of rows) out.set(String(r.sid), r);
+  return out;
+}
+
 /** Execute `skill_chains` end-to-end against ClickHouse. */
 export async function runSkillChains(
   ch: ClickHouse,
@@ -1246,14 +1602,13 @@ export async function runSkillChains(
   const limit = args.limit ?? 10;
   const maxSessions = args.max_sessions ?? 100;
   const examples = args.examples ?? 3;
+  const evalOpts = { range: rg, skill: skillFilter ?? undefined, include_low_confidence: includeLow, limit, examples };
 
   const preWhere = buildCandidateWhereSql(config, { skillFilter, includeLowConfidence: includeLow });
   const candidates = await ch.query<CandidateRow>(
-    `SELECT sid,
-        max(ts) AS last_ts,
-        groupArray(500)((toString(ts), req_bytes, trace_id)) AS matched_points
+    `SELECT sid, max(ts) AS last_ts
       FROM (
-        SELECT ts, trace_id, ${REQ_BYTES} AS req_bytes, ${SESSION_EXPR} AS sid
+        SELECT ts, ${SESSION_EXPR} AS sid
         FROM proxy_requests
         WHERE ${RANGE_WHERE} AND client != 'google-genai-sdk' AND ${preWhere}
       )
@@ -1265,27 +1620,22 @@ export async function runSkillChains(
   );
 
   const parentSids = candidates.map((c) => String(c.sid));
-  if (!parentSids.length) {
-    return evaluateSessionChains([], config, {
-      range: rg,
-      skill: skillFilter ?? undefined,
-      include_low_confidence: includeLow,
-      limit,
-      examples,
-    });
-  }
+  if (!parentSids.length) return evaluateSessionChains([], config, evalOpts);
 
-  const candidateBySid = new Map(candidates.map((c) => [String(c.sid), c]));
   const childMap = await resolveChildSessions(ch, parentSids, rg);
-  const allChildSids = [...new Set([...childMap.values()].flat().filter(Boolean))];
+  const linkedBySid = new Map(parentSids.map((sid) => [sid, usableChildSessionIds(sid, childMap.get(sid))]));
+  const allChildSids = [...new Set([...linkedBySid.values()].flat())];
   const allSids = [...new Set([...parentSids, ...allChildSids])];
 
   const metaBySid = await fetchSessionMeta(ch, allSids, rg);
+  const evidenceBySid = await fetchEvidencePoints(ch, allSids, rg, buildEvidenceWhereSql(config, includeLow));
 
-  // Collect chronological deduplicated trace IDs per session (richest, matched, latest).
+  // Per session (parent or linked child): first evidence-bearing, richest, and latest traces plus the final trace of each
+  // evidence-bearing compaction era (an era's final request holds every event of that era), capped at ERA_TRACE_CAP eras.
+  const cappedSids = new Set<string>();
   const collectSessionTraces = (sid: string): Array<{ id: string; ts: string }> => {
     const m = metaBySid.get(sid);
-    const c = candidateBySid.get(sid);
+    const ev = evidenceBySid.get(sid);
     const seen = new Map<string, string>();
     const add = (id?: unknown, ts?: unknown) => {
       const sId = String(id ?? "");
@@ -1295,8 +1645,13 @@ export async function runSkillChains(
       add(m.richest_trace, m.richest_ts);
       add(m.latest_trace, m.latest_ts);
     }
-    if (c && Array.isArray(c.matched_points)) {
-      for (const pt of pickCompactionEraTraces(c.matched_points)) add(pt.id, pt.ts);
+    const points = ev && Array.isArray(ev.evidence_points) ? ev.evidence_points : [];
+    if (points.length) {
+      const first = points.reduce((a, b) => (b[0] < a[0] ? b : a));
+      add(first[2], first[0]);
+      const eras = pickCompactionEraTraces(points);
+      if (eras.length > ERA_TRACE_CAP || Number(ev!.evidence_rows) > points.length) cappedSids.add(sid);
+      for (const pt of eras.slice(-ERA_TRACE_CAP)) add(pt.id, pt.ts);
     }
     return [...seen.entries()]
       .map(([id, ts]) => ({ id, ts }))
@@ -1311,22 +1666,22 @@ export async function runSkillChains(
     for (const item of list) traceIdsToFetch.push(item.id);
   }
   const signalsByTrace = await fetchParsedSignalsByTrace(ch, traceIdsToFetch, rg, config);
+  const snapshotsOf = (sid: string): SessionSignals[] =>
+    (tracesBySid.get(sid) ?? []).flatMap((item) => {
+      const sig = signalsByTrace.get(item.id);
+      return sig ? [{ ...sig, ts: item.ts }] : [];
+    });
 
   const analyzed: AnalyzedSession[] = [];
   for (const sid of parentSids) {
     const m = metaBySid.get(sid);
     if (!m) continue;
-    const snapshots = (tracesBySid.get(sid) ?? [])
-      .map((item) => signalsByTrace.get(item.id))
-      .filter((sig): sig is SessionSignals => Boolean(sig));
+    const snapshots = snapshotsOf(sid);
     if (!snapshots.length) continue;
 
-    const linkedIds = childMap.get(sid) ?? [];
-    const childSignals = linkedIds.flatMap((cid) =>
-      (tracesBySid.get(cid) ?? [])
-        .map((item) => signalsByTrace.get(item.id))
-        .filter((sig): sig is SessionSignals => Boolean(sig)),
-    );
+    const linkedIds = linkedBySid.get(sid) ?? [];
+    const childSignals = linkedIds.flatMap(snapshotsOf);
+    const capped = cappedSids.has(sid) || linkedIds.some((cid) => cappedSids.has(cid));
 
     analyzed.push({
       session_id: sid,
@@ -1337,16 +1692,11 @@ export async function runSkillChains(
       last_ts: String(m.last_ts ?? ""),
       snapshots,
       ...(childSignals.length ? { childSignals } : {}),
+      ...(capped ? { sampling_capped: true } : {}),
     });
   }
 
-  return evaluateSessionChains(analyzed, config, {
-    range: rg,
-    skill: skillFilter ?? undefined,
-    include_low_confidence: includeLow,
-    limit,
-    examples,
-  });
+  return evaluateSessionChains(analyzed, config, evalOpts);
 }
 
 export const skillChains: ToolDef = {
