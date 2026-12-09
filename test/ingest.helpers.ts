@@ -43,6 +43,9 @@ function fakeClickHouseHttp() {
     hangFailureHeartbeats: false,
     hung: [] as (() => void)[],
     insertQueryIds: [] as string[],
+    /** How many newest-snapshot (max(snapshot_at)) queries ran; failSnapshotQuery makes them fail. */
+    snapshotQueries: 0,
+    failSnapshotQuery: false,
     /** Optional hook awaited before a SELECT is answered: "snapshot" (newest accepted) or "lookup" (stored rows). */
     stall: null as ((kind: "snapshot" | "lookup") => Promise<void> | undefined) | null,
   };
@@ -90,9 +93,13 @@ function fakeClickHouseHttp() {
       return new Response("", { status: 200 });
     }
     if (body === "SELECT max(snapshot_at) AS s FROM t3_ingest_heartbeats WHERE machine = {m:String}") {
-      await state.stall?.("snapshot");
+      state.snapshotQueries++;
+      if (state.failSnapshotQuery) return new Response("Code: 241. DB::Exception: Memory limit exceeded", { status: 500 });
+      // The value is read when the query runs; a stalled response delivers it late (possibly stale).
       const snaps = state.heartbeats.filter((h) => h.machine === u.searchParams.get("param_m")).map((h) => String(h.snapshot_at));
-      return new Response(JSON.stringify({ s: snaps.length ? snaps.sort().at(-1) : EPOCH }) + "\n", { status: 200 });
+      const answer = JSON.stringify({ s: snaps.length ? snaps.sort().at(-1) : EPOCH }) + "\n";
+      await state.stall?.("snapshot");
+      return new Response(answer, { status: 200 });
     }
     await state.stall?.("lookup");
     const m = /FROM t3_threads FINAL WHERE machine = \{m:String\} AND thread_id IN \(([^)]*)\)$/.exec(body);
@@ -399,11 +406,54 @@ export async function assertIngest(): Promise<void> {
   res = await postTo(h8, r3("n", "2026-12-09 13:03:00.000"));
   expect([res.status, await res.json()]).toEqual([502, { error: "clickhouse write failed; retry later" }]);
   ch.commitRunning(); // N's heartbeat, with snapshot 13:03, lands after all
+  let snapQ = ch.state.snapshotQueries;
   res = await postTo(h8, r3("o", "2026-12-09 13:02:00.000"));
   expect([res.status, await res.json()]).toEqual([409, { stale_snapshot: true }]);
+  expect(ch.state.snapshotQueries - snapQ).toBe(1); // the drained heartbeat insert forced one reload
   expect(ch.state.threads.filter((r) => r.thread_id === "t-r3").map((r) => [r.status, r.updated_at])).toEqual([
     ["p", "2026-12-09 12:20:00.000"], ["n", "2026-12-09 12:20:00.001"],
   ]);
+
+  // A drained uncertain *rows* insert can't change the newest snapshot: the cache stays, so the next
+  // request runs no max(snapshot_at) query, and a failing one couldn't turn a valid upload into a 502.
+  const h9 = handlerFor({ ...fresh(), drainPollMs: 5, drainGraceMs: 0, drainZeroGapMs: 10 });
+  const r4 = (status: string, snapshot_at: string) => ({ rows: [{ ...back, thread_id: "t-r4", status, updated_at: "2026-12-09 12:30:00.000" }], snapshot_at, sender });
+  res = await postTo(h9, r4("p", "2026-12-09 13:10:00.000"));
+  expect([res.status, await res.json()]).toEqual([200, { ok: true, machine: "mac-mini", received: 1, written: 1, bumped: 0 }]);
+  ch.state.dropNext = "t3_threads";
+  res = await postTo(h9, r4("dropped", "2026-12-09 13:11:00.000"));
+  expect(res.status).toBe(502);
+  ch.commitRunning();
+  snapQ = ch.state.snapshotQueries;
+  ch.state.failSnapshotQuery = true;
+  res = await postTo(h9, r4("q", "2026-12-09 13:12:00.000"));
+  expect([res.status, await res.json(), ch.state.snapshotQueries - snapQ]).toEqual([200, { ok: true, machine: "mac-mini", received: 1, written: 1, bumped: 1 }, 0]);
+  ch.state.failSnapshotQuery = false;
+
+  // The gen fence: a newest-snapshot load that started before an invalidation must not store its
+  // (stale) value. A's load reads the max, then stalls; N's heartbeat insert drops, commits, and the
+  // drain invalidates the cache; then A's load returns. A must reload under the lock and get 409.
+  const h10 = handlerFor({ ...fresh(), drainPollMs: 5, drainGraceMs: 0, drainZeroGapMs: 10 });
+  const r5 = (status: string, snapshot_at: string) => ({ rows: [{ ...back, thread_id: "t-r5", status, updated_at: "2026-12-09 12:40:00.000" }], snapshot_at, sender });
+  let releaseLoad: (() => void) | null = null;
+  ch.state.stall = (kind) => (kind === "snapshot" && !releaseLoad ? new Promise<void>((r) => (releaseLoad = r)) : undefined);
+  const pendingA5 = postTo(h10, r5("a", "2026-12-09 14:02:00.000")); // its load reads 13:12, then waits
+  while (!releaseLoad) await Bun.sleep(1);
+  ch.state.dropNext = "t3_ingest_heartbeats";
+  res = await postTo(h10, r5("n", "2026-12-09 14:03:00.000"));
+  expect([res.status, await res.json()]).toEqual([502, { error: "clickhouse write failed; retry later" }]);
+  ch.commitRunning(); // N's heartbeat (14:03) lands
+  res = await postTo(h10, { rows: [], sender }); // passes through the lock: the drain has finished
+  expect(res.status).toBe(200);
+  snapQ = ch.state.snapshotQueries;
+  (releaseLoad as () => void)();
+  res = await pendingA5;
+  expect([res.status, await res.json(), ch.state.snapshotQueries - snapQ]).toEqual([409, { stale_snapshot: true }, 1]);
+  ch.state.stall = null;
+  // The reloaded value (14:03) is cached: an older request is rejected without another read.
+  res = await postTo(h10, r5("b", "2026-12-09 14:01:00.000"));
+  expect([res.status, await res.json(), ch.state.snapshotQueries - snapQ]).toEqual([409, { stale_snapshot: true }, 1]);
+  expect(ch.state.threads.filter((r) => r.thread_id === "t-r5").map((r) => r.status)).toEqual(["n"]);
 
   // The sender's timeout is above the server's whole-request deadline.
   expect([FETCH_TIMEOUT_MS, INGEST_DEADLINE_MS]).toEqual([60_000, 40_000]);

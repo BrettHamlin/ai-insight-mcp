@@ -334,12 +334,15 @@ export async function handleIngest(req: Request, cfg: IngestConfig): Promise<Res
     // Newest accepted snapshot, read once per machine per process (durable in the heartbeats table),
     // and again under the lock if a drained uncertain insert invalidated it.
     const loadNewest = async () => {
+      const gen = st.gen.get(machine) ?? 0;
       const got = await ch.query(
         `SELECT max(snapshot_at) AS s FROM t3_ingest_heartbeats WHERE machine = {m:String}`,
         { m: machine },
         { timeoutMs: left() },
       );
       const ms = parseChTime(String(got[0]?.s ?? EPOCH));
+      // An invalidation since this read started means its value may predate a drained insert: drop it.
+      if ((st.gen.get(machine) ?? 0) !== gen) return;
       st.newest.set(machine, Math.max(ms, st.newest.get(machine) ?? -Infinity));
     };
     if (rows.length && !st.newest.has(machine)) await loadNewest();
@@ -353,19 +356,29 @@ export async function handleIngest(req: Request, cfg: IngestConfig): Promise<Res
         stale = true;
         return;
       }
+      let heartbeatInsert = false;
       try {
         if (rows.length) {
           const stored = await storedLatest(ch, machine, rows.map((r) => r.thread_id), left);
           plan = planWrites(rows, stored);
           if (plan.write.length) await chInsert(cfg.writer, "t3_threads", plan.write, fetchFn, left());
         }
+        heartbeatInsert = true;
         await chInsert(cfg.writer, "t3_ingest_heartbeats", [heartbeat(plan.write.length, true)], fetchFn, left());
       } catch (e) {
         // The insert may still commit: keep this machine locked until ClickHouse no longer runs it,
         // so the next request's lookup sees whatever landed. The 502 goes out now regardless.
-        // Its heartbeat (with a newer snapshot_at) may have committed too: forget the cached newest
-        // snapshot, so the next request reloads it under the lock.
-        if (e instanceof UncertainInsert) hold(drainQuery(ch, e.queryId, machine, cfg, log).then(() => { st.newest.delete(machine); }));
+        // If it was the heartbeat insert (which records snapshot_at), it may have advanced the newest
+        // accepted snapshot: forget the cached value (and fence earlier loads), so the next request
+        // reloads it under the lock. A drained rows insert can't change it, so the cache stays.
+        if (e instanceof UncertainInsert) {
+          const invalidate = heartbeatInsert;
+          hold(drainQuery(ch, e.queryId, machine, cfg, log).then(() => {
+            if (!invalidate) return;
+            st.gen.set(machine, (st.gen.get(machine) ?? 0) + 1);
+            st.newest.delete(machine);
+          }));
+        }
         throw e;
       }
       if (rows.length) st.newest.set(machine, Math.max(snapMs, st.newest.get(machine) ?? -Infinity));
@@ -390,11 +403,13 @@ export async function handleIngest(req: Request, cfg: IngestConfig): Promise<Res
 interface IngestState {
   locks: Map<string, Promise<void>>;
   newest: Map<string, number>;
+  /** Bumped when a machine's cached newest snapshot is invalidated; a load started earlier must not store. */
+  gen: Map<string, number>;
 }
 const states = new WeakMap<IngestConfig, IngestState>();
 function stateOf(cfg: IngestConfig): IngestState {
   let st = states.get(cfg);
-  if (!st) states.set(cfg, (st = { locks: new Map(), newest: new Map() }));
+  if (!st) states.set(cfg, (st = { locks: new Map(), newest: new Map(), gen: new Map() }));
   return st;
 }
 
