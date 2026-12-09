@@ -71,6 +71,8 @@ export interface AnalyzedSession {
   childSignals?: SessionSignals[];
   /** True when this session (or a linked child session) had more evidence-bearing eras than the per-session trace cap. */
   sampling_capped?: boolean;
+  /** Per parent skill: when its first call happened in this session (from fetchParentStarts). Child evidence before it does not count. */
+  parent_start_ts?: Record<string, string>;
 }
 
 export interface ResolvedExpectedChild {
@@ -1011,9 +1013,9 @@ export function evaluateSessionChains(
       }
 
       const originSnap = snapshots[info.snapIdx]!;
-      // When the parent skill started: the first read trace holding it, or (if an earlier trace without it was read)
-      // that earlier trace's time, a lower bound. Child-session evidence from before this cannot belong to this run.
-      const parentStartTs = info.snapIdx > 0 ? (snapshots[info.snapIdx - 1]!.ts ?? originSnap.ts) : originSnap.ts;
+      // When the parent skill was first called in this session (runSkillChains looks it up per session); without that,
+      // the first read trace holding it. Child-session evidence from before this cannot belong to this run.
+      const parentStartTs = s.parent_start_ts?.[parentSkill] ?? originSnap.ts;
       const childAfterParent = (cs: SessionSignals, callId?: string): boolean => {
         if (!parentStartTs) return true;
         const t = (callId ? childFirstTsByCall.get(callId) : undefined) ?? cs.ts;
@@ -1588,6 +1590,95 @@ async function fetchEvidencePoints(
   return out;
 }
 
+/** One parent-start marker: a cheap position() needle that must be present, then an RE2/JS regex (matched case-insensitively). */
+export interface ParentStartPattern {
+  needle: string;
+  re: string;
+}
+
+/**
+ * Markers of a call to `skill`, mirroring what the parser recognizes: a Skill tool call naming it (also JSON-escaped, as in
+ * streamed `partial_json`), and — in requests only — a `Launching skill: <name>` result, a declared trigger or `/<name>` at
+ * the start of a user prompt, and (low confidence) a shell/file read of its SKILL.md.
+ * `response` markers find the response that made the call; `request` markers find the first request carrying it.
+ */
+export function parentStartPatterns(
+  skill: string,
+  config: SkillExpectConfig,
+  includeLowConfidence: boolean,
+): { response: ParentStartPattern[]; request: ParentStartPattern[] } {
+  const name = escapeRegExp(skill);
+  const nameTok = `(?:[A-Za-z0-9_.-]+:)?${name}`;
+  const skillTool = { needle: skill, re: String.raw`\\*"skill\\*"\s*:\s*\\*"${nameTok}\\*"` };
+  const launching = { needle: skill, re: String.raw`Launching skill:\s*${nameTok}(?:[^A-Za-z0-9_-]|$)` };
+  const promptStart = String.raw`"(?:content|text)"\s*:\s*"(?:\[T3 Code:[^\]]*\]|\\[nrt]|\s|<system-reminder>.*?</system-reminder>)*`;
+  const promptEnd = String.raw`(?:[\s,.:;!?()/"\\-]|$)`;
+  const triggers = (config.declared?.[skill]?.triggers ?? []).map((t) => t.trim()).filter(Boolean);
+  const triggerPatterns = triggers.length
+    ? [
+        ...triggers.map((t) => ({ needle: t, re: `${promptStart}/?${escapeRegExp(t)}${promptEnd}` })),
+        { needle: `/${skill}`, re: `${promptStart}/${name}${promptEnd}` },
+      ]
+    : [];
+  const reads = includeLowConfidence
+    ? CH_SKILL_MD_READ_RES.map((re) => ({ needle: skill, re: re.replace(String.raw`skills\/[A-Za-z0-9_.-]+\/SKILL\.md`, String.raw`skills\/${name}\/SKILL\.md`) }))
+    : [];
+  return { response: [skillTool, ...reads], request: [skillTool, launching, ...triggerPatterns, ...reads] };
+}
+
+function parentStartCondSql(column: string, patterns: ParentStartPattern[]): string {
+  if (!patterns.length) return "0";
+  return patterns
+    .map((p) => `(positionCaseInsensitive(${column}, ${lit(p.needle)}) > 0 AND match(${column}, ${lit(`(?i)${p.re}`)}))`)
+    .join(" OR ");
+}
+
+/**
+ * For each session, when each of `skills` was first called: the earliest row whose response_body makes the call, else the
+ * earliest row whose request_body carries it. One query over the listed sessions' rows only; bodies are only tested with
+ * position()/match() per row, and only min(ts) per (session, skill) comes back.
+ */
+async function fetchParentStarts(
+  ch: ClickHouse,
+  sids: string[],
+  skills: string[],
+  rg: Range,
+  config: SkillExpectConfig,
+  includeLowConfidence: boolean,
+): Promise<Map<string, Record<string, string>>> {
+  const out = new Map<string, Record<string, string>>();
+  if (!sids.length || !skills.length) return out;
+  const inner: string[] = [];
+  const outer: string[] = [];
+  for (const sk of skills) {
+    const pats = parentStartPatterns(sk, config, includeLowConfidence);
+    inner.push(`${parentStartCondSql("response_body", pats.response)} AS \`m_resp:${sk}\``);
+    inner.push(`${parentStartCondSql("request_body", pats.request)} AS \`m_req:${sk}\``);
+    outer.push(`minIfOrNull(ts, \`m_resp:${sk}\`) AS \`resp:${sk}\``);
+    outer.push(`minIfOrNull(ts, \`m_req:${sk}\`) AS \`req:${sk}\``);
+  }
+  const inList = sids.map((x) => lit(x)).join(",");
+  const rows = await ch.query<Row>(
+    `SELECT sid, ${outer.join(", ")}
+      FROM (
+        SELECT ts, ${SESSION_EXPR} AS sid, ${inner.join(", ")}
+        FROM proxy_requests
+        WHERE ${RANGE_WHERE} AND client != 'google-genai-sdk' AND ${SESSION_EXPR} IN (${inList})
+      )
+      GROUP BY sid`,
+    rg,
+  );
+  for (const r of rows) {
+    const starts: Record<string, string> = {};
+    for (const sk of skills) {
+      const t = r[`resp:${sk}`] ?? r[`req:${sk}`];
+      if (t != null && String(t) !== "") starts[sk] = String(t);
+    }
+    out.set(String(r.sid), starts);
+  }
+  return out;
+}
+
 /** Execute `skill_chains` end-to-end against ClickHouse. */
 export async function runSkillChains(
   ch: ClickHouse,
@@ -1672,6 +1763,29 @@ export async function runSkillChains(
       return sig ? [{ ...sig, ts: item.ts }] : [];
     });
 
+  // Parent sessions with delegated child evidence need each parent skill's real start time to place that evidence.
+  const startSkillsBySid = new Map<string, string[]>();
+  for (const sid of parentSids) {
+    if (!(linkedBySid.get(sid) ?? []).some((cid) => snapshotsOf(cid).length)) continue;
+    const skills = new Set<string>();
+    for (const snap of snapshotsOf(sid)) {
+      for (const c of snap.skillCalls) {
+        if (!includeLow && c.confidence !== "high") continue;
+        if (skillFilter && c.skill !== skillFilter) continue;
+        if (resolveExpectations(c.skill, config)) skills.add(c.skill);
+      }
+    }
+    if (skills.size) startSkillsBySid.set(sid, [...skills]);
+  }
+  const parentStarts = await fetchParentStarts(
+    ch,
+    [...startSkillsBySid.keys()],
+    [...new Set([...startSkillsBySid.values()].flat())].sort(),
+    rg,
+    config,
+    includeLow,
+  );
+
   const analyzed: AnalyzedSession[] = [];
   for (const sid of parentSids) {
     const m = metaBySid.get(sid);
@@ -1682,6 +1796,7 @@ export async function runSkillChains(
     const linkedIds = linkedBySid.get(sid) ?? [];
     const childSignals = linkedIds.flatMap(snapshotsOf);
     const capped = cappedSids.has(sid) || linkedIds.some((cid) => cappedSids.has(cid));
+    const starts = parentStarts.get(sid);
 
     analyzed.push({
       session_id: sid,
@@ -1693,6 +1808,7 @@ export async function runSkillChains(
       snapshots,
       ...(childSignals.length ? { childSignals } : {}),
       ...(capped ? { sampling_capped: true } : {}),
+      ...(starts && Object.keys(starts).length ? { parent_start_ts: starts } : {}),
     });
   }
 

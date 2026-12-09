@@ -15,10 +15,12 @@ import {
   extractSessionSignals,
   noChildSessionResolver,
   normalizeSkillName,
+  parentStartPatterns,
   resolveExpectations,
   runSkillChains,
   usableChildSessionIds,
 } from "../src/skill-chains.ts";
+import { lit } from "../src/sql.ts";
 import { fit } from "../src/util.ts";
 
 const TEST_CONFIG: SkillExpectConfig = {
@@ -524,7 +526,8 @@ export async function assertSkillChains(): Promise<void> {
       resolveChildSessions: async (_ch, parentIds) => new Map(parentIds.map((p) => [p, ["child-1"]])),
     },
   );
-  expect(p1.sql.length).toBe(4);
+  expect(p1.sql.length).toBe(5);
+  expect(p1.sql.filter((q) => q.includes("minIfOrNull")).length).toBe(1);
   expect(p1.fetched).toEqual([["tr-p0", "tr-p1", "tr-p2", "tr-c1"]]);
   expect(wired.parents[0]!.sessions).toBe(1);
   expect(wired.parents[0]!.expected_children[0]!.called).toBe(1);
@@ -566,6 +569,11 @@ export async function assertSkillChains(): Promise<void> {
       ]),
     },
   );
+  expect(d1.starts).toEqual([{
+    "p-time": { "resp:full-send": null, "req:full-send": "2026-12-08 12:00:00.000" },
+    "p-ok": { "resp:full-send": null, "req:full-send": "2026-12-08 12:00:00.000" },
+    "p-del": { "resp:full-send": null, "req:full-send": "2026-12-08 10:00:00.000" },
+  }]);
   expect(d1.fetched.flat().sort()).toEqual(["t-cyc", "t-del", "t-del-big", "t-del-gh", "t-del-last", "t-early", "t-late", "t-ok", "t-time"]);
   expect(delegated.parents[0]!.expected_children[0]).toEqual({
     child: "file-pr",
@@ -607,6 +615,54 @@ export async function assertSkillChains(): Promise<void> {
     new Map([["sA", { child_session_ids: ["sB"], ancestor_session_ids: ["sB"] }]]),
   );
 
+  // 10a'. The cutoff is the parent skill's first call, not an earlier sampled trace: each parent has an evidence trace at
+  //   11:00 without full-send, makes the Skill full-send call in its 12:00 response, and carries it in requests from 12:05.
+  //   A child `gh pr create` at 11:30 is missing; one at 12:30 is bypassed.
+  const sseSkillCall = (id: string, skill: string) =>
+    `event: content_block_start\ndata: {"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"${id}","name":"Skill","input":{}}}\n\n` +
+    `event: content_block_delta\ndata: {"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":${JSON.stringify(JSON.stringify({ skill }))}}}\n\n`;
+  const arbParent = (sid: string): FakeRequest[] => [
+    { sid, ts: "2026-12-08 11:00:00.000", bytes: 100_000, trace_id: `${sid}-1100`, body: skillUse(`${sid}-tk`, "takeover") },
+    { sid, ts: "2026-12-08 12:00:00.000", bytes: 120_000, trace_id: `${sid}-1200`, evidence: false, body: JSON.stringify({ messages: [{ role: "user", content: "ship it" }] }), response: sseSkillCall(`${sid}-fs`, "full-send") },
+    {
+      sid, ts: "2026-12-08 12:05:00.000", bytes: 140_000, trace_id: `${sid}-1205`,
+      body: JSON.stringify({ messages: [
+        { role: "assistant", content: [{ type: "tool_use", id: `${sid}-tk`, name: "Skill", input: { skill: "takeover" } }] },
+        { role: "assistant", content: [{ type: "tool_use", id: `${sid}-fs`, name: "Skill", input: { skill: "full-send" } }] },
+      ] }),
+    },
+  ];
+  const a1 = fakeSkillChainsCh(["p-arb-early", "p-arb-late"], [
+    ...arbParent("p-arb-early"),
+    ghAt("c-arb-early", "2026-12-08 11:30:00.000", "t-arb-early"),
+    ...arbParent("p-arb-late"),
+    ghAt("c-arb-late", "2026-12-08 12:30:00.000", "t-arb-late"),
+  ]);
+  const arbiter = await runSkillChains(
+    a1.ch,
+    { from: "2026-12-01T00:00:00Z", to: "2026-12-09T00:00:00Z", skill: "full-send" },
+    { config: TEST_CONFIG, resolveChildSessions: async () => new Map([["p-arb-early", ["c-arb-early"]], ["p-arb-late", ["c-arb-late"]]]) },
+  );
+  // The parent's sampled traces are 11:00 (no full-send) and 12:05; the 12:00 body itself is never fetched.
+  expect(a1.fetched.flat().sort()).toEqual(["p-arb-early-1100", "p-arb-early-1205", "p-arb-late-1100", "p-arb-late-1205", "t-arb-early", "t-arb-late"]);
+  expect(a1.starts).toEqual([{ "p-arb-early": { "resp:full-send": "2026-12-08 12:00:00.000", "req:full-send": "2026-12-08 12:05:00.000" }, "p-arb-late": { "resp:full-send": "2026-12-08 12:00:00.000", "req:full-send": "2026-12-08 12:05:00.000" } }]);
+  expect(arbiter.parents[0]!.expected_children[0]!.called).toBe(0);
+  expect(arbiter.parents[0]!.expected_children[0]!.bypassed).toBe(1);
+  expect(arbiter.parents[0]!.expected_children[0]!.missing).toBe(1);
+  expect(arbiter.parents[0]!.expected_children[0]!.examples.bypassed.map((e) => e.session_id)).toEqual(["p-arb-late"]);
+  expect(arbiter.parents[0]!.expected_children[0]!.examples.missing.map((e) => e.session_id)).toEqual(["p-arb-early"]);
+  // Request-side markers: a declared trigger at the start of a user prompt (after a T3 banner) and a Launching marker.
+  const fsStart = parentStartPatterns("full-send", TEST_CONFIG, false);
+  const anyMatch = (pats: { needle: string; re: string }[], body: string) =>
+    pats.some((pt) => body.toLowerCase().includes(pt.needle.toLowerCase()) && new RegExp(pt.re, "i").test(body));
+  expect([
+    anyMatch(fsStart.request, JSON.stringify({ messages: [{ role: "user", content: "[T3 Code: dispatched]\n\nFull send, ship it" }] })),
+    anyMatch(fsStart.request, JSON.stringify({ messages: [{ role: "user", content: [{ type: "tool_result", content: "Launching skill: full-send" }] }] })),
+    anyMatch(fsStart.request, JSON.stringify({ messages: [{ role: "user", content: "what does full send mean?" }] })),
+    anyMatch(fsStart.request, JSON.stringify({ messages: [{ role: "user", content: "/full-sendoff" }] })),
+    anyMatch(fsStart.response, sseSkillCall("x", "full-send-extra")),
+  ]).toEqual([true, true, false, false, false]);
+
   // 10b. Sampling: eight matched snapshots of descending size with full-send only in the second are all read
   //      (file-pr is then called in the fourth); twelve eras exceed ERA_TRACE_CAP and the report says so.
   const desc = (sid: string, n: number, bodyAt: (i: number) => string) =>
@@ -628,6 +684,7 @@ export async function assertSkillChains(): Promise<void> {
   );
   expect(s1.fetched.flat().filter((t) => t.startsWith("p-desc")).sort()).toEqual(Array.from({ length: 8 }, (_, i) => `p-desc-${i}`));
   expect(s1.fetched.flat().filter((t) => t.startsWith("p-cap")).sort()).toEqual(["p-cap-0", "p-cap-10", "p-cap-11", "p-cap-2", "p-cap-3", "p-cap-4", "p-cap-5", "p-cap-6", "p-cap-7", "p-cap-8", "p-cap-9"]);
+  expect(s1.sql.filter((q) => q.includes("minIfOrNull")).length).toBe(0); // no delegated children, no parent-start lookup
   expect(sampled.parents[0]!.sessions).toBe(2);
   expect(sampled.parents[0]!.expected_children.map((c) => [c.child, c.called, c.bypassed, c.missing])).toEqual([
     ["file-pr", 1, 0, 1],
@@ -698,6 +755,8 @@ interface FakeRequest {
   body: string;
   /** Whether the request matches the cheap evidence prefilter (default true). */
   evidence?: boolean;
+  /** response_body (default empty). */
+  response?: string;
 }
 
 /**
@@ -707,6 +766,7 @@ interface FakeRequest {
 function fakeSkillChainsCh(parentSids: string[], reqs: FakeRequest[]) {
   const sql: string[] = [];
   const fetched: string[][] = [];
+  const starts: Array<Record<string, Record<string, string | null>>> = [];
   const bySid = (sids: string[]) => sids.map((sid) => [sid, reqs.filter((r) => r.sid === sid)] as const).filter(([, rs]) => rs.length > 0);
   const maxBy = <T>(xs: T[], key: (x: T) => string | number) => xs.reduce((a, b) => (key(b) > key(a) ? b : a));
   const ch = {
@@ -733,6 +793,28 @@ function fakeSkillChainsCh(parentSids: string[], reqs: FakeRequest[]) {
           .filter(([, rs]) => rs.length > 0)
           .map(([sid, rs]) => ({ sid, evidence_rows: rs.length, evidence_points: rs.map((r) => [r.ts, r.bytes, r.trace_id]) }));
       }
+      if (q.includes("minIfOrNull")) {
+        // Parent-start lookup: evaluate the same markers the SQL embeds against fixture rows; return min(ts) only.
+        if (/request_body\s*,|response_body\s*,|GROUP BY[^\n]*body/.test(q.replace(/position[A-Za-z]*\((?:request|response)_body|match\((?:request|response)_body/g, ""))) {
+          throw new Error("parent-start query must not select or group bodies");
+        }
+        const aliases = [...q.matchAll(/AS `(resp|req):([^`]+)`/g)].map((m) => [m[1]!, m[2]!] as const);
+        const out = bySid(quotedList(q)).map(([sid, rs]) => {
+          const row: Record<string, string | null> = {};
+          for (const [kind, skill] of aliases) {
+            const pats = parentStartPatterns(skill, TEST_CONFIG, true)[kind === "resp" ? "response" : "request"];
+            for (const pt of pats) if (!q.includes(lit(`(?i)${pt.re}`))) throw new Error(`SQL lacks marker ${pt.re}`);
+            const hits = rs.filter((r) => {
+              const text = kind === "resp" ? (r.response ?? "") : r.body;
+              return pats.some((pt) => text.toLowerCase().includes(pt.needle.toLowerCase()) && new RegExp(pt.re, "i").test(text));
+            });
+            row[`${kind}:${skill}`] = hits.length ? hits.map((r) => r.ts).sort()[0]! : null;
+          }
+          return [sid, row] as const;
+        });
+        starts.push(Object.fromEntries(out));
+        return out.map(([sid, row]) => ({ sid, ...row }));
+      }
       if (q.includes("SELECT trace_id, request_body FROM proxy_requests")) {
         if (!opts?.mapRow) throw new Error("bodies must stream through mapRow");
         const want = quotedList(q);
@@ -742,5 +824,5 @@ function fakeSkillChainsCh(parentSids: string[], reqs: FakeRequest[]) {
       throw new Error(`unexpected query: ${q}`);
     },
   };
-  return { ch: ch as any, sql, fetched };
+  return { ch: ch as any, sql, fetched, starts };
 }
