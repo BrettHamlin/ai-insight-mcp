@@ -428,6 +428,13 @@ export async function assertIngest(): Promise<void> {
     expect(sent).toEqual([{ rows: [], sender: { version: "t3-thread-sender/1", rows_scanned: 0, error: "environment id unavailable" } }]);
     expect(JSON.parse(senderLogs.at(-1)!)).toEqual({ event: "sync", full: false, ok: false, scanned: 0, changed: 0, sent: 0, written: 0, bumped: 0, batches: 0, error: "environment id unavailable", ms: 0 });
     expect([ch.state.heartbeats.at(-1)!.error, ch.latest("macbook-air", "t-root")!.environment_id, ch.latest("macbook-air", "t-root")!.title]).toEqual(["environment id unavailable", "env-fixture", "After 409"]);
+    // While the outage lasts, polls inside the heartbeat interval send nothing; the next interval sends one heartbeat.
+    sent.length = 0;
+    for (let i = 0; i < 5; i++) { now += 10_000; await s7.tick(); }
+    expect(sent.length).toBe(0);
+    now += 300_000;
+    await s7.tick();
+    expect(sent).toEqual([{ rows: [], sender: { version: "t3-thread-sender/1", rows_scanned: 0, error: "environment id unavailable" } }]);
     writeFileSync(join(dir, "environment-id"), "env-fixture\n");
     sent.length = 0;
     now += 10_000;

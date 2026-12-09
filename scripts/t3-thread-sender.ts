@@ -290,8 +290,11 @@ export class T3Sender {
     const environmentId = this.environmentId();
     if (!environmentId) {
       const out: SyncResult = { ok: false, scanned: 0, changed: 0, sent: 0, written: 0, bumped: 0, batches: 0, error: ENV_ID_UNAVAILABLE };
+      // Report the outage once when it starts, then at the normal heartbeat interval, so a long
+      // outage doesn't write a heartbeat row on every 10 s poll.
+      const newOutage = this.lastError !== ENV_ID_UNAVAILABLE;
       this.lastError = ENV_ID_UNAVAILABLE;
-      await this.heartbeat();
+      if (newOutage || this.now() - this.lastRequestAt >= this.cfg.heartbeatSeconds * 1000) await this.heartbeat();
       this.lastError = ENV_ID_UNAVAILABLE;
       this.log(JSON.stringify({ event: "sync", full: Boolean(opts.full), ...out, ms: this.now() - started }));
       return out;
