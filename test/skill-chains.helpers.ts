@@ -1,5 +1,5 @@
-// One feature test (the budget with no answer key) covering skill_chains and seed-skill-expect.
-import { expect, test } from "bun:test";
+// skill_chains and seed-skill-expect assertions, awaited from the single feature test in unit.test.ts.
+import { expect } from "bun:test";
 import {
   type SkillExpectConfig,
   deriveAutoExpectations,
@@ -57,7 +57,8 @@ const TEST_CONFIG: SkillExpectConfig = {
   },
 };
 
-test("skill_chains: extraction, declared/auto precedence, called/bypassed/missing, confidence, child hook, and aggregation", async () => {
+/** skill_chains: extraction, declared/auto precedence, called/bypassed/missing, confidence, child hook, and aggregation. */
+export async function assertSkillChains(): Promise<void> {
   // 1. Expectation precedence: declared overrides auto (including explicit expected: [] suppressing auto).
   expect(resolveExpectations("full-send", TEST_CONFIG)).toEqual({
     skill: "full-send",
@@ -466,4 +467,4 @@ test("skill_chains: extraction, declared/auto precedence, called/bypassed/missin
       "full-send": ["file-pr", "test-integrity"],
     },
   });
-});
+}

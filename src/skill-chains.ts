@@ -25,6 +25,7 @@ import type { ClickHouse, Row } from "./ch.ts";
 import { SESSION_EXPR, lit } from "./sql.ts";
 import type { ToolDef } from "./tools.ts";
 import { OUTPUT_BUDGET, type Range, cut, range } from "./util.ts";
+import { resolveChildSessionsBatch } from "./thread-tree.ts";
 
 export type SkillConfidence = "high" | "low";
 export type SkillSource = "declared" | "auto";
@@ -92,7 +93,20 @@ export type ChildSessionResolver = (
   rg: Range,
 ) => Promise<Map<string, string[]>>;
 
-export const defaultChildSessionResolver: ChildSessionResolver = async () => new Map();
+/** No child linking (tests, or when ai.t3_threads is unavailable). */
+export const noChildSessionResolver: ChildSessionResolver = async () => new Map();
+
+/**
+ * Default: delegated child threads from ai.t3_threads (thread_tree). Each parent session id maps to the
+ * provider session ids of every thread below it, across machines, so a child skill called or bypassed
+ * in a delegated thread counts toward the parent's chain.
+ */
+export const defaultChildSessionResolver: ChildSessionResolver = async (ch, parentSessionIds) => {
+  const byParent = await resolveChildSessionsBatch(ch, parentSessionIds);
+  const out = new Map<string, string[]>();
+  for (const [sid, res] of byParent) if (res.found && res.child_session_ids.length) out.set(sid, res.child_session_ids);
+  return out;
+};
 
 export interface SkillChainsDeps {
   config?: SkillExpectConfig;
@@ -639,7 +653,7 @@ export interface SkillChainsReport {
   notes: {
     expectation_sources: string;
     confidence: string;
-    known_gap: string;
+    child_threads: string;
   };
 }
 
@@ -993,7 +1007,7 @@ export function evaluateSessionChains(
     notes: {
       expectation_sources: "declared lists from skills.expect.json override auto-seeded SKILL.md mentions; skills without a declared list fall back to auto.",
       confidence: "high = Claude Skill tool call, 'Launching skill:' marker, or declared user-prompt trigger; low = Codex/T3 SKILL.md read.",
-      known_gap: "Child skills invoked in delegated T3 child threads run as separate sessions and are not linked until ChildSessionResolver is wired to thread-linking.",
+      child_threads: "Delegated T3 child threads are linked through ai.t3_threads (thread_tree); machines whose threads are not shipped yet are not linked.",
     },
   };
   return enforceUtf8ByteCap(report, OUTPUT_BUDGET);
