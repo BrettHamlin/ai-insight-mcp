@@ -11,7 +11,7 @@
  *     T3_MACHINE=macbook-air bun scripts/ship-t3-threads.ts
  */
 import { Database } from "bun:sqlite";
-import { closeSync, existsSync, fstatSync, openSync, readFileSync } from "node:fs";
+import { closeSync, existsSync, fstatSync, openSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 import { hostname, homedir } from "node:os";
 import { dirname, join } from "node:path";
@@ -139,14 +139,27 @@ function extractInSnapshot(
   const environmentId = (opts.environmentId ?? "").trim();
   const sinceMs = opts.since ? Date.parse(opts.since) : NaN;
 
-  // Map project_id -> title (no scripts_json or secrets).
+  // Newest change to any projection that feeds a thread's row (thread, project, runs, provider
+  // threads, subagents, v1 sessions): it advances the row's version (updated_at) and drives --since.
+  const lastChange = new Map<string, number>();
+  const bump = (threadId: string, ts: string | null | undefined) => {
+    const ms = ts ? Date.parse(ts) : NaN;
+    if (!Number.isNaN(ms) && ms > (lastChange.get(threadId) ?? -Infinity)) lastChange.set(threadId, ms);
+  };
+
+  // Map project_id -> title (no scripts_json or secrets), plus when the project last changed.
   const projects = new Map<string, string>();
+  const projectChangedAt = new Map<string, string>();
   if (tableExists(db, "projection_projects")) {
-    const pRows = db.query("SELECT project_id, title FROM projection_projects").all() as {
+    const pRows = db.query("SELECT project_id, title, updated_at FROM projection_projects").all() as {
       project_id: string;
       title: string;
+      updated_at: string | null;
     }[];
-    for (const p of pRows) projects.set(p.project_id, str(p.title).slice(0, TITLE_CAP));
+    for (const p of pRows) {
+      projects.set(p.project_id, str(p.title).slice(0, TITLE_CAP));
+      if (p.updated_at) projectChangedAt.set(p.project_id, p.updated_at);
+    }
   }
 
   const hasV2 = tableExists(db, "orchestration_v2_projection_threads");
@@ -199,13 +212,6 @@ function extractInSnapshot(
 
     // 2. Latest run status per thread (metadata only — never reads payload_json).
     const latestRunStatus = new Map<string, string>();
-    // Newest change to any joined projection, per thread: a run or provider-thread update changes the
-    // shipped row, so it must also advance the row's version (updated_at) and pass --since.
-    const lastChange = new Map<string, number>();
-    const bump = (threadId: string, ts: string | null | undefined) => {
-      const ms = ts ? Date.parse(ts) : NaN;
-      if (!Number.isNaN(ms) && ms > (lastChange.get(threadId) ?? -Infinity)) lastChange.set(threadId, ms);
-    };
     for (const [threadId, list] of ptsByThread) for (const pt of list) bump(threadId, pt.updatedAt);
     if (tableExists(db, "orchestration_v2_projection_runs")) {
       const runRows = db
@@ -281,6 +287,7 @@ function extractInSnapshot(
       // Mark v2 thread seen before --since filtering so a skipped v2 row cannot fall back to stale v1 data.
       seenThreadIds.add(t.thread_id);
       bump(t.thread_id, t.updated_at);
+      bump(t.thread_id, projectChangedAt.get(t.project_id));
       const effectiveMs = lastChange.get(t.thread_id);
       if (!Number.isNaN(sinceMs) && effectiveMs !== undefined && effectiveMs < sinceMs) continue;
       const p = safeJson(t.payload_json);
@@ -360,7 +367,7 @@ function extractInSnapshot(
     if (tableExists(db, "projection_thread_sessions")) {
       const sRows = db
         .query(
-          `SELECT thread_id, status, provider_name, provider_session_id, provider_thread_id, provider_instance_id
+          `SELECT thread_id, status, provider_name, provider_session_id, provider_thread_id, provider_instance_id, updated_at
            FROM projection_thread_sessions`,
         )
         .all() as {
@@ -370,8 +377,10 @@ function extractInSnapshot(
         provider_session_id: string | null;
         provider_thread_id: string | null;
         provider_instance_id: string | null;
+        updated_at: string | null;
       }[];
       for (const s of sRows) {
+        bump(s.thread_id, s.updated_at);
         v1Sessions.set(s.thread_id, {
           status: str(s.status),
           provider: str(s.provider_name),
@@ -405,10 +414,10 @@ function extractInSnapshot(
 
     for (const t of v1Rows) {
       if (seenThreadIds.has(t.thread_id)) continue;
-      if (!Number.isNaN(sinceMs)) {
-        const uMs = Date.parse(t.updated_at);
-        if (!Number.isNaN(uMs) && uMs < sinceMs) continue;
-      }
+      bump(t.thread_id, t.updated_at);
+      bump(t.thread_id, projectChangedAt.get(t.project_id));
+      const v1EffectiveMs = lastChange.get(t.thread_id);
+      if (!Number.isNaN(sinceMs) && v1EffectiveMs !== undefined && v1EffectiveMs < sinceMs) continue;
       const sess = v1Sessions.get(t.thread_id);
       const ms = safeJson(t.model_selection_json);
       const rawSid = sess?.providerThreadId || sess?.providerSessionId || "";
@@ -441,7 +450,7 @@ function extractInSnapshot(
         provider_session_id: primarySid,
         provider_session_ids: primarySid ? [primarySid] : [],
         created_at: toChDateTime(t.created_at),
-        updated_at: toChDateTime(t.updated_at, toChDateTime(t.created_at)),
+        updated_at: v1EffectiveMs !== undefined ? toChDateTime(new Date(v1EffectiveMs).toISOString()) : toChDateTime(t.updated_at, toChDateTime(t.created_at)),
         archived_at: toNullableChDateTime(t.archived_at),
         deleted_at: toNullableChDateTime(t.deleted_at),
       });
@@ -527,7 +536,8 @@ export function formatDryRunReport(stats: ShipStats): string {
 
 /** Load a KEY=VALUE env file (owner-only 0600 required unless skipped). Never prints values. */
 export function loadEnvFile(filePath: string, opts: { checkPermissions?: boolean } = {}): Record<string, string> {
-  const resolved = filePath.replace(/^~/, homedir());
+  // Follow symlinks first: permissions and ACLs are checked on the file actually read.
+  const resolved = realpathSync(filePath.replace(/^~/, homedir()));
   // Check and read through one file descriptor so the file can't be swapped between the two.
   const fd = openSync(resolved, "r");
   let text: string;
@@ -537,6 +547,9 @@ export function loadEnvFile(filePath: string, opts: { checkPermissions?: boolean
       if ((st.mode & 0o077) !== 0) {
         throw new Error(`env file ${resolved} is readable by group/others; run chmod 600 on it first`);
       }
+      // The ACL check goes by path; make sure that path is still the file the descriptor has open.
+      const byPath = statSync(resolved);
+      if (byPath.ino !== st.ino || byPath.dev !== st.dev) throw new Error(`env file ${resolved} changed while being checked`);
       if (process.platform === "darwin" && hasMacAcl(resolved)) {
         throw new Error(`env file ${resolved} has an ACL that can grant access; remove it with chmod -N first`);
       }

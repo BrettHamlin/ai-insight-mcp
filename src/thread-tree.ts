@@ -944,10 +944,18 @@ function trimTreeToBudget(res: ThreadTreeResult, budget = OUTPUT_BUDGET - 400): 
     visit(nodes);
     return best;
   };
+  // Nodes that are, or lead to, a matched seed (the thread the caller asked for) are kept first when
+  // a child list is cut, so trimming never drops the requested thread.
+  const leadsToSeed = (n: ThreadTreeNode): boolean => Boolean(n.matched_seed) || n.children.some(leadsToSeed);
   for (let guard = 0; guard < 100 && size() > budget; guard++) {
     const arr = findLargestChildren(res.roots);
     if (!arr) break;
-    arr.length = Math.max(1, Math.floor(arr.length * 0.7));
+    const keep = Math.max(1, Math.floor(arr.length * 0.7));
+    const seedFirst = [...arr.filter(leadsToSeed), ...arr.filter((n) => !leadsToSeed(n))].slice(0, keep);
+    const kept = new Set(seedFirst);
+    const ordered = arr.filter((n) => kept.has(n)); // keep the original (sorted) order
+    arr.length = 0;
+    arr.push(...ordered);
     res.truncated = true;
   }
   if (size() > budget) {

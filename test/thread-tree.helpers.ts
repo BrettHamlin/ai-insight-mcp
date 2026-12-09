@@ -1,7 +1,7 @@
 import { expect } from "bun:test";
 import { Database } from "bun:sqlite";
 import { spawnSync } from "node:child_process";
-import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ClickHouse, Row } from "../src/ch.ts";
@@ -24,7 +24,7 @@ import { fit } from "../src/util.ts";
 function buildFixtureSqlite(): Database {
   const db = new Database(":memory:");
   db.exec(`
-    CREATE TABLE projection_projects (project_id TEXT PRIMARY KEY, title TEXT NOT NULL);
+    CREATE TABLE projection_projects (project_id TEXT PRIMARY KEY, title TEXT NOT NULL, updated_at TEXT);
     CREATE TABLE orchestration_v2_projection_threads (
       thread_id TEXT PRIMARY KEY,
       project_id TEXT NOT NULL,
@@ -92,11 +92,12 @@ function buildFixtureSqlite(): Database {
       provider_name TEXT,
       provider_session_id TEXT,
       provider_thread_id TEXT,
-      provider_instance_id TEXT
+      provider_instance_id TEXT,
+      updated_at TEXT
     );
   `);
 
-  db.query("INSERT INTO projection_projects VALUES (?, ?)").run("proj-1", "ai-insight-mcp");
+  db.query("INSERT INTO projection_projects (project_id, title) VALUES (?, ?)").run("proj-1", "ai-insight-mcp");
 
   // Message text & secret that must NEVER appear in extracted rows or dry-run output.
   db.query("INSERT INTO orchestration_v2_projection_messages VALUES (?, ?, ?)").run(
@@ -262,7 +263,7 @@ function buildFixtureSqlite(): Database {
     "2026-11-02T00:00:00.000Z",
     null,
   );
-  db.query("INSERT INTO projection_thread_sessions VALUES (?,?,?,?,?,?)").run(
+  db.query("INSERT INTO projection_thread_sessions (thread_id, status, provider_name, provider_session_id, provider_thread_id, provider_instance_id) VALUES (?,?,?,?,?,?)").run(
     "t-v1-legacy",
     "completed",
     "codex",
@@ -445,6 +446,21 @@ export async function assertShipT3Threads(): Promise<void> {
     expect(lateRes.rows.map((r) => [r.thread_id, r.status, r.updated_at])).toEqual([["t-root", "failed", "2026-12-08 11:05:00.000"]]);
     db.query("DELETE FROM orchestration_v2_projection_runs WHERE run_id = 'run-late'").run();
 
+    // A legacy (v1) session change advances that thread under --since, with the change as its version.
+    db.query("UPDATE projection_thread_sessions SET status = 'error', updated_at = '2026-12-08T11:05:00.000Z' WHERE thread_id = 't-v1-legacy'").run();
+    const v1Changed = extractThreadsFromDb(db, { machine: "mac-mini", environmentId: "env-mini", since: "2026-12-08T11:00:00.000Z" }).rows;
+    expect(v1Changed.map((r) => [r.thread_id, r.status, r.updated_at])).toEqual([["t-v1-legacy", "error", "2026-12-08 11:05:00.000"]]);
+    db.query("UPDATE projection_thread_sessions SET status = 'completed', updated_at = NULL WHERE thread_id = 't-v1-legacy'").run();
+
+    // A project rename advances every thread of that project, with the rename as their version.
+    db.query("UPDATE projection_projects SET title = 'renamed', updated_at = '2026-12-08T11:06:00.000Z' WHERE project_id = 'proj-1'").run();
+    const projIds = extractThreadsFromDb(db, { machine: "mac-mini", environmentId: "env-mini" }).rows
+      .filter((r) => r.project_id === "proj-1").map((r) => r.thread_id);
+    const renamed = extractThreadsFromDb(db, { machine: "mac-mini", environmentId: "env-mini", since: "2026-12-08T11:00:00.000Z" }).rows;
+    expect(renamed.map((r) => [r.thread_id, r.project_title, r.updated_at])).toEqual(projIds.map((id) => [id, "renamed", "2026-12-08 11:06:00.000"]));
+    expect(projIds.length).toBe(4);
+    db.query("UPDATE projection_projects SET title = 'ai-insight-mcp', updated_at = NULL WHERE project_id = 'proj-1'").run();
+
     // Primary + all session ids on root (active pt wins primary, pending:* filtered out on deleg).
     const root = rows.find((r) => r.thread_id === "t-root")!;
     expect(root.provider_session_id).toBe("sess-root-new");
@@ -493,7 +509,12 @@ export async function assertShipT3Threads(): Promise<void> {
       if (process.platform === "darwin") {
         const acl = spawnSync("/bin/chmod", ["+a", "everyone allow read", envPath]);
         expect(acl.status).toBe(0);
-        expect(() => loadEnvFile(envPath)).toThrow(`env file ${envPath} has an ACL that can grant access; remove it with chmod -N first`);
+        const real = realpathSync(envPath);
+        expect(() => loadEnvFile(envPath)).toThrow(`env file ${real} has an ACL that can grant access; remove it with chmod -N first`);
+        // Through a symlink, the check applies to the file the link points to.
+        const link = join(dir, "link.env");
+        symlinkSync(envPath, link);
+        expect(() => loadEnvFile(link)).toThrow(`env file ${real} has an ACL that can grant access; remove it with chmod -N first`);
       }
     } finally {
       rmSync(dir, { recursive: true, force: true });
@@ -826,6 +847,19 @@ export async function assertThreadTree(): Promise<void> {
   const cjk = JSON.parse(cjkOut);
   expect(cjk.found).toBe(true);
   expect(cjk.roots[0].thread_id).toBe("c-root");
+
+  // Looking up the last-sorted of 49 wide siblings: trimming keeps the requested thread.
+  const sibRows: Row[] = [mkRow({ thread_id: "s-root", title: "根" })];
+  for (let i = 0; i < 49; i++) {
+    sibRows.push(mkRow({ thread_id: `s-child-${String(i).padStart(2, "0")}`, parent_thread_id: "s-root", title: "子线程".repeat(150), project_title: "项目".repeat(100) }));
+  }
+  const sibOut = JSON.parse(fit(await threadTreeTool.run(fakeClickHouse(sibRows, []).ch, { thread_id: "s-child-48" })));
+  const seeds: string[] = [];
+  const walk = (ns: { thread_id: string; matched_seed?: boolean; children: unknown[] }[]) => {
+    for (const n of ns) { if (n.matched_seed) seeds.push(n.thread_id); walk(n.children as typeof ns); }
+  };
+  walk(sibOut.roots);
+  expect([sibOut.found, seeds]).toEqual([true, ["s-child-48"]]);
 
   // A single root with 650 historical session ids is trimmed, not turned into an error preview.
   const manyIds = Array.from({ length: 650 }, (_, i) => `sess-hist-${String(i).padStart(4, "0")}-${"z".repeat(30)}`);
