@@ -136,6 +136,27 @@ function fixtureRows(): T3ThreadRow[] {
 }
 
 export async function assertIngest(): Promise<void> {
+  // Nit 3: extraction COMMITs only on success; on error it tries ROLLBACK and rethrows the
+  // original error, even if COMMIT would fail because SQLite already rolled back.
+  const mdb = buildFixtureSqlite();
+  mdb.exec("ALTER TABLE orchestration_v2_projection_runs RENAME COLUMN completed_at TO done_at");
+  const execs: string[] = [];
+  const realExec = mdb.exec.bind(mdb);
+  let commitFails = true;
+  (mdb as unknown as { exec: (sql: string) => unknown }).exec = (sql: string) => {
+    execs.push(sql);
+    if (sql === "COMMIT" && commitFails) throw new Error("cannot commit - no transaction is active");
+    return realExec(sql);
+  };
+  expect(() => extractThreadsFromDb(mdb, { machine: "x" })).toThrow("no such column: completed_at");
+  expect(execs).toEqual(["BEGIN", "ROLLBACK"]);
+  realExec("ALTER TABLE orchestration_v2_projection_runs RENAME COLUMN done_at TO completed_at");
+  commitFails = false;
+  execs.length = 0;
+  expect(extractThreadsFromDb(mdb, { machine: "x" }).rows.length).toBe(4);
+  expect(execs).toEqual(["BEGIN", "COMMIT"]);
+  mdb.close();
+
   const ch = fakeClickHouseHttp();
   let now = T0;
   const logs: string[] = [];
@@ -911,6 +932,72 @@ export async function assertIngest(): Promise<void> {
     expect(airBeats().slice(beatsH).map((h) => [h.ok, h.error, h.rows_received])).toEqual([[1, "", 1]]);
     expect(ch.latest("macbook-air", "t-root")!.title).toBe("Restored backup edit");
     s14.close();
+
+    // Nit 1: an empty or invalid state file (unclean shutdown) is read as empty with one warning,
+    // instead of crash-looping; the next sync resends everything and rewrites it as valid JSON.
+    const corruptPath = join(dir, "corrupt-state.json");
+    writeFileSync(corruptPath, "");
+    const warns: string[] = [];
+    expect(readState(corruptPath, (m) => warns.push(m))).toEqual({ hashes: new Map(), pending: new Set(), corrupt: true });
+    expect(warns).toEqual(["state file unreadable (invalid JSON); starting from an empty state"]);
+    writeFileSync(corruptPath, '{"hashes": {"t-root": "ab');
+    const logs15: string[] = [];
+    const s15 = new T3Sender({ ...cfg2, statePath: corruptPath }, { fetchFn: toHandler, now: () => now, log: (l) => logs15.push(l) });
+    expect(logs15.map((l) => JSON.parse(l))).toEqual([{ event: "warning", error: "state file unreadable (invalid JSON); starting from an empty state" }]);
+    now += 10_000;
+    expect(await s15.tick()).toBe("sync");
+    expect(Object.keys(JSON.parse(readFileSync(corruptPath, "utf8")).hashes).length).toBe(4);
+    // Nit 2: a sync that changes nothing doesn't rewrite the state file; one that does, does.
+    const writer3 = new Database(cfg2.dbPath);
+    const inoBefore = statSync(corruptPath).ino;
+    writer3.query("INSERT INTO orchestration_v2_projection_messages VALUES ('nit-2', 't-root', '{}')").run();
+    now += 10_000;
+    expect(await s15.tick()).toBe("sync");
+    expect(statSync(corruptPath).ino).toBe(inoBefore);
+    writer3.query("UPDATE orchestration_v2_projection_threads SET title = 'Nit 2 edit' WHERE thread_id = 't-root'").run();
+    now += 10_000;
+    expect(await s15.tick()).toBe("sync");
+    expect(statSync(corruptPath).ino === inoBefore).toBe(false);
+    writer3.close();
+    s15.close();
+
+    // Nit 4: open() assigns the connection only once it is set up, and closes it if that fails.
+    const s16 = new T3Sender(cfg2, { fetchFn: toHandler, now: () => now, log: () => {} });
+    const proto = Database.prototype as unknown as { exec: (sql: string) => unknown; close: () => void };
+    const protoExec = proto.exec;
+    const protoClose = proto.close;
+    let closedConns = 0;
+    proto.exec = function (this: unknown, sql: string) {
+      if (sql.startsWith("PRAGMA busy_timeout")) throw new Error("pragma failed");
+      return protoExec.call(this, sql);
+    };
+    proto.close = function (this: unknown) {
+      closedConns++;
+      return protoClose.call(this);
+    };
+    try {
+      expect(() => s16.open()).toThrow("pragma failed");
+    } finally {
+      proto.exec = protoExec;
+      proto.close = protoClose;
+    }
+    expect([(s16 as unknown as { db: unknown }).db, closedConns]).toEqual([null, 1]);
+    s16.close();
+
+    // Nit 5: a state-file write error is recorded without directories, also when the state path is
+    // under a directory with spaces.
+    const lockedDir = join(dir, "Locked State Dir");
+    mkdirSync(lockedDir);
+    chmodSync(lockedDir, 0o500);
+    const logs17: string[] = [];
+    const s17 = new T3Sender({ ...cfg2, statePath: join(lockedDir, "state.json") }, { fetchFn: toHandler, now: () => now, log: (l) => logs17.push(l) });
+    try {
+      expect(await s17.sync()).toEqual({ ok: false, scanned: 4, changed: 4, sent: 0, written: 0, bumped: 0, batches: 0, error: `EACCES: permission denied, open 'state.json.tmp-${process.pid}'` });
+      expect(logs17.some((l) => l.includes("Locked State Dir") || l.includes(dir))).toBe(false);
+    } finally {
+      chmodSync(lockedDir, 0o700);
+      s17.close();
+    }
     writer.close();
 
     // (g) single-instance lock.

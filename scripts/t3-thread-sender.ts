@@ -19,7 +19,7 @@
 import { Database } from "bun:sqlite";
 import { createHash } from "node:crypto";
 import { spawnSync } from "node:child_process";
-import { closeSync, existsSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, statSync, writeSync } from "node:fs";
+import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, statSync, writeSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { extractThreadsFromDb, loadEnvFile, resolveEnvironmentId } from "./ship-t3-threads.ts";
@@ -101,10 +101,20 @@ export interface SenderState {
   pending: Set<string>;
 }
 
-export function readState(path: string): SenderState {
+/**
+ * Read the state file. An empty or invalid one (e.g. after an unclean shutdown) is reported via
+ * `warn` and read as empty: resending every row is safe, the server drops identical rows.
+ */
+export function readState(path: string, warn: (msg: string) => void = () => {}): SenderState & { corrupt?: true } {
   if (!existsSync(path)) return { hashes: new Map(), pending: new Set() };
-  const parsed = JSON.parse(readFileSync(path, "utf8")) as { hashes?: Record<string, string>; pending?: string[] };
-  return { hashes: new Map(Object.entries(parsed.hashes ?? {})), pending: new Set(parsed.pending ?? []) };
+  try {
+    const parsed = JSON.parse(readFileSync(path, "utf8")) as { hashes?: Record<string, string>; pending?: string[] };
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error("not an object");
+    return { hashes: new Map(Object.entries(parsed.hashes ?? {})), pending: new Set(parsed.pending ?? []) };
+  } catch {
+    warn("state file unreadable (invalid JSON); starting from an empty state");
+    return { hashes: new Map(), pending: new Set(), corrupt: true };
+  }
 }
 
 /** Write the state atomically: a 0600 temp file in the same directory, then rename over the old one. */
@@ -114,6 +124,7 @@ export function writeStateAtomic(path: string, state: SenderState): void {
   const fd = openSync(tmp, "w", 0o600);
   try {
     writeSync(fd, JSON.stringify({ version: 1, hashes: Object.fromEntries(state.hashes), pending: [...state.pending] }));
+    fsyncSync(fd); // durable before it replaces the old state
   } finally {
     closeSync(fd);
   }
@@ -187,6 +198,8 @@ export interface SyncResult {
 export class T3Sender {
   private db: Database | null = null;
   private readonly state: SenderState;
+  /** The in-memory state differs from the state file. */
+  private stateDirty = false;
   private lastSyncedDataVersion: number | null = null;
   private lastFullSyncAt = -Infinity;
   private lastRequestAt = -Infinity;
@@ -218,7 +231,8 @@ export class T3Sender {
     this.now = deps.now ?? Date.now;
     this.log = deps.log ?? ((line) => console.log(line));
     this.batchRows = deps.batchRows ?? BATCH_ROWS;
-    this.state = readState(cfg.statePath);
+    this.state = readState(cfg.statePath, (msg) => this.log(JSON.stringify({ event: "warning", error: msg })));
+    this.stateDirty = Boolean((this.state as { corrupt?: true }).corrupt); // rewrite a corrupt file
     this.lastHeartbeatAt = this.now();
   }
 
@@ -227,9 +241,17 @@ export class T3Sender {
     if (this.db) return;
     this.dbMissing = !existsSync(this.cfg.dbPath);
     if (this.dbMissing) throw new Error(`T3 SQLite database not found: ${this.cfg.dbPath}`);
-    this.dbIdent = fileIdent(this.cfg.dbPath);
-    this.db = new Database(this.cfg.dbPath, { readonly: true });
-    this.db.exec("PRAGMA busy_timeout = 5000");
+    const ident = fileIdent(this.cfg.dbPath);
+    // Assign the connection only once it is fully set up; close it if that fails.
+    const db = new Database(this.cfg.dbPath, { readonly: true });
+    try {
+      db.exec("PRAGMA busy_timeout = 5000");
+    } catch (e) {
+      db.close();
+      throw e;
+    }
+    this.db = db;
+    this.dbIdent = ident;
   }
 
   /** Close the connection. The next open is a new connection, so the next poll syncs. */
@@ -267,7 +289,7 @@ export class T3Sender {
     this.open();
     const { rows } = extractThreadsFromDb(this.db!, { machine: SERVER_ASSIGNED_MACHINE, environmentId });
     const present = new Set(rows.map((r) => r.thread_id));
-    for (const id of this.state.pending) if (!present.has(id)) this.state.pending.delete(id); // deleted from T3
+    for (const id of this.state.pending) if (!present.has(id) && this.state.pending.delete(id)) this.stateDirty = true; // deleted from T3
     return {
       scanned: rows.length,
       changed: full ? rows : rows.filter((r) => this.state.pending.has(r.thread_id) || this.state.hashes.get(r.thread_id) !== rowHash(r)),
@@ -304,8 +326,27 @@ export class T3Sender {
     return { written: Number(body.written ?? 0), bumped: Number(body.bumped ?? 0) };
   }
 
+  /** Write the state file only if it changed (while T3 streams, most syncs change nothing). */
+  private saveState(): void {
+    if (!this.stateDirty) return;
+    writeStateAtomic(this.cfg.statePath, this.state);
+    this.stateDirty = false;
+  }
+
+  /**
+   * An error as recorded in syncError, logs and heartbeats: the database and state paths (which
+   * may contain spaces) and their directories reduced to their last component, then any other
+   * space-free path to its file name.
+   */
+  private sanitize(msg: string): string {
+    for (const p of [this.cfg.dbPath, this.cfg.statePath]) {
+      msg = msg.split(p).join(basename(p)).split(dirname(p) + "/").join("").split(dirname(p)).join(basename(dirname(p)));
+    }
+    return msg.replace(/(?:[A-Za-z]:)?(?:[\\/][^\s\\/:]+)*[\\/]([^\s\\/]+)/g, "$1");
+  }
+
   private failed(msg: string): void {
-    this.syncError = msg.replace(/[\u0000-\u001f]+/g, " ").slice(0, 300);
+    this.syncError = this.sanitize(msg).replace(/[\u0000-\u001f]+/g, " ").slice(0, 300);
     this.backoffMs = this.backoffMs ? Math.min(this.backoffMs * 2, BACKOFF_MAX_MS) : BACKOFF_MIN_MS;
     this.backoffUntil = this.now() + this.backoffMs;
   }
@@ -341,12 +382,7 @@ export class T3Sender {
   private async localFailure(e: unknown, full: boolean, started: number, poll = false): Promise<SyncResult> {
     if (poll) this.pollFailed = true;
     this.close(); // the next attempt uses a fresh connection
-    // The database path may contain spaces: reduce it (and its directory) to the file name first,
-    // then any other space-free path.
-    const msg = (e instanceof Error ? e.message : String(e))
-      .split(this.cfg.dbPath).join(basename(this.cfg.dbPath))
-      .split(dirname(this.cfg.dbPath) + "/").join("")
-      .replace(/(?:[A-Za-z]:)?(?:[\\/][^\s\\/:]+)*[\\/]([^\s\\/]+)/g, "$1");
+    const msg = e instanceof Error ? e.message : String(e); // failed() strips paths
     const previous = this.syncError;
     this.failed(msg);
     if (this.syncError !== previous) await this.errorHeartbeatIfDue(true);
@@ -392,19 +428,26 @@ export class T3Sender {
     const out: SyncResult = { ok: true, scanned, changed: changed.length, sent: 0, written: 0, bumped: 0, batches: 0 };
     try {
       for (const batch of batches(changed, this.batchRows, BATCH_BYTES)) {
-        for (const row of batch) this.state.pending.add(row.thread_id);
-        writeStateAtomic(this.cfg.statePath, this.state);
+        for (const row of batch) {
+          if (!this.state.pending.has(row.thread_id)) {
+            this.state.pending.add(row.thread_id);
+            this.stateDirty = true;
+          }
+        }
+        this.saveState();
         const r = await this.post(batch, snapshotAt);
         for (const row of batch) {
-          this.state.hashes.set(row.thread_id, rowHash(row));
+          const h = rowHash(row);
+          if (this.state.hashes.get(row.thread_id) !== h) this.state.hashes.set(row.thread_id, h);
           this.state.pending.delete(row.thread_id);
+          this.stateDirty = true;
         }
         out.sent += batch.length;
         out.written += r.written;
         out.bumped += r.bumped;
         out.batches++;
       }
-      writeStateAtomic(this.cfg.statePath, this.state);
+      this.saveState();
       this.lastSyncedDataVersion = dv;
       if (opts.full) this.lastFullSyncAt = started;
       this.succeeded(); // clears syncError
@@ -413,8 +456,8 @@ export class T3Sender {
     } catch (e) {
       if (e instanceof StaleSnapshot && retryStale) throw e;
       out.ok = false;
-      out.error = e instanceof Error ? e.message : String(e);
-      this.failed(out.error);
+      this.failed(e instanceof Error ? e.message : String(e));
+      out.error = this.syncError;
     }
     this.log(JSON.stringify({ event: "sync", full: Boolean(opts.full), ...out, ms: this.now() - started }));
     return out;

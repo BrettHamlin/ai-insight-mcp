@@ -98,11 +98,18 @@ export function extractThreadsFromDb(
 ): { rows: T3ThreadRow[]; stats: ShipStats } {
   // Read every projection inside one read transaction, so all joined tables come from one snapshot.
   db.exec("BEGIN");
+  let out: { rows: T3ThreadRow[]; stats: ShipStats };
   try {
-    return extractInSnapshot(db, opts);
-  } finally {
-    db.exec("COMMIT");
+    out = extractInSnapshot(db, opts);
+  } catch (e) {
+    // SQLite may already have rolled back; never let that mask the real error.
+    try {
+      db.exec("ROLLBACK");
+    } catch {}
+    throw e;
   }
+  db.exec("COMMIT");
+  return out;
 }
 
 function extractInSnapshot(
