@@ -500,7 +500,7 @@ export async function assertShipT3Threads(): Promise<void> {
     }
 
     // Batched JSONEachRow shipping.
-    const sent: { url: string; user: string | null; lines: number }[] = [];
+    const sent: { url: string; user: string | null; lines: number; payload: unknown[] }[] = [];
     const mockFetch = (async (input: string | URL | Request, init?: RequestInit) => {
       const headers = new Headers(init?.headers);
       const body = String(init?.body ?? "");
@@ -508,6 +508,7 @@ export async function assertShipT3Threads(): Promise<void> {
         url: String(input),
         user: headers.get("X-ClickHouse-User"),
         lines: body.trim().split("\n").length,
+        payload: body.trim().split("\n").map((l) => JSON.parse(l)),
       });
       return new Response("", { status: 200 });
     }) as typeof fetch;
@@ -519,8 +520,12 @@ export async function assertShipT3Threads(): Promise<void> {
     expect(shipped).toEqual({ inserted: 4, batches: 2 });
     expect(sent.map((s) => s.lines)).toEqual([2, 2]);
     expect(sent[0]!.user).toBe("t3_thread_shipper");
-    expect(sent[0]!.url).toContain("INSERT+INTO+t3_threads+FORMAT+JSONEachRow");
-    expect(new URL(sent[0]!.url).searchParams.get("wait_end_of_query")).toBe("1");
+    for (const b of sent) {
+      const q = new URL(b.url).searchParams;
+      expect([q.get("query"), q.get("database"), q.get("wait_end_of_query")]).toEqual(["INSERT INTO t3_threads FORMAT JSONEachRow", "ai", "1"]);
+    }
+    // Each batch carries exactly its slice of the extracted rows, in order, with no duplicates.
+    expect(sent.map((b) => b.payload)).toEqual([JSON.parse(JSON.stringify(rows.slice(0, 2))), JSON.parse(JSON.stringify(rows.slice(2, 4)))]);
 
     // A 200 that carries a ClickHouse exception is a failure; the error names the batch and code,
     // reports what was confirmed, and never echoes the response body (it can quote row data).
