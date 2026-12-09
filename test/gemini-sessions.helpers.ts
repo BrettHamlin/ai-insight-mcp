@@ -70,7 +70,7 @@ export function assertGeminiSessions(): void {
 
   // 5. Exact SHA-256 golden check (guarantees parity with ClickHouse SHA256 SQL expression).
   const sha = (s: string) => createHash("sha256").update(s, "utf8").digest("hex");
-  const expectedSimple = `gemini:${sha(`${sha("hello\nworld")}:${sha("be concise")}`).slice(0, 16)}`;
+  const expectedSimple = `gemini:${sha(`${sha(`text:${sha("hello\nworld")}`)}:${sha("be concise")}`).slice(0, 16)}`;
   const multiPart = JSON.stringify({
     systemInstruction: { parts: [{ text: "be concise" }] },
     contents: [{ role: "user", parts: [{ text: "hello" }, { text: "world" }] }],
@@ -89,7 +89,17 @@ export function assertGeminiSessions(): void {
   expect(geminiSessionId(imgC)).not.toBe(geminiSessionId(imgD));
   // A text first turn that is literally "{}" or "null" is still a conversation.
   const braces = JSON.stringify({ contents: [{ role: "user", parts: [{ text: "{}" }] }] });
-  expect(geminiSessionId(braces)).toBe(`gemini:${sha(`${sha("{}")}:${sha("")}`).slice(0, 16)}`);
+  expect(geminiSessionId(braces)).toBe(`gemini:${sha(`${sha(`text:${sha("{}")}`)}:${sha("")}`).slice(0, 16)}`);
+  // Raw items are hashed as sent: whitespace inside JSON strings matters, and a raw item never
+  // collides with a text turn whose text looks like the raw item.
+  const fnA = JSON.stringify({ contents: [{ role: "user", parts: [{ functionResponse: { name: "f", response: { value: "a b" } } }] }] });
+  const fnB = JSON.stringify({ contents: [{ role: "user", parts: [{ functionResponse: { name: "f", response: { value: "ab" } } }] }] });
+  expect(geminiSessionId(fnA)).not.toBe(geminiSessionId(fnB));
+  const rawItem = { role: "user", parts: [{ functionResponse: { name: "f", response: { value: "ab" } } }] };
+  const lookalike = JSON.stringify({ contents: [{ role: "user", parts: [{ text: `raw:${JSON.stringify(rawItem)}` }] }] });
+  expect(geminiSessionId(lookalike)).not.toBe(geminiSessionId(fnB));
+  // contents that is not an array never gets a fingerprint.
+  expect(geminiSessionId(JSON.stringify({ contents: { unexpected: { parts: [{ text: "hello" }] } } }))).toBe("");
 
   // 7. Missing/empty/malformed contents return "" so callers fall back to gap:* rather than colliding.
   expect(geminiSessionId("{}")).toBe("");

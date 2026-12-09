@@ -23,7 +23,7 @@ export function isGeminiSessionId(sid: string): boolean {
 
 /** Extract the raw JSON of `contents[0]` only when `"contents"` appears in the body. */
 export function geminiFirstRawExpr(bodyCol = "request_body"): string {
-  return `if(position(${bodyCol}, '"contents"') > 0, JSONExtractRaw(${bodyCol}, 'contents', 1), '')`;
+  return `if(position(${bodyCol}, '"contents"') > 0 AND JSONType(${bodyCol}, 'contents') = 'Array', JSONExtractRaw(${bodyCol}, 'contents', 1), '')`;
 }
 
 /**
@@ -50,7 +50,9 @@ export function geminiSessionFromPartsExpr(firstRawExpr: string, sysRawExpr: str
   const firstText = `trimBoth(arrayStringConcat(arrayMap(p -> JSONExtractString(p, 'text'), JSONExtractArrayRaw(${firstRawExpr}, 'parts')), '\\n'), ' \\t\\n\\r')`;
   // Text first turns hash their text; other first turns (images, function responses) hash the
   // full raw JSON item with ASCII whitespace removed. No truncation: computed once per row at insert.
-  const firstKey = `if(${firstText} != '', ${firstText}, 'raw:' || replaceRegexpAll(${firstRawExpr}, '[ \\t\\n\\r]+', ''))`;
+  // Domain-separated: 'text:' + sha(text) or 'raw:' + sha(raw item as sent). Both are fixed-format
+  // hex, so a text turn can never collide with a raw item.
+  const firstKey = `if(${firstText} != '', 'text:' || lower(hex(SHA256(${firstText}))), 'raw:' || lower(hex(SHA256(${firstRawExpr}))))`;
   const sysText = `trimBoth(multiIf(
     ${sysRawExpr} = '', '',
     startsWith(${sysRawExpr}, '"'), JSONExtractString('{"v":' || ${sysRawExpr} || '}', 'v'),
@@ -104,7 +106,7 @@ export function geminiConversationStatsSql(): string {
       argMax(trace_id, (NOT is_error, JSONLength(request_body, 'contents'), ts)) AS richest,
       argMax(ts, (NOT is_error, JSONLength(request_body, 'contents'), ts)) AS richest_ts,
       argMax(trace_id, (NOT is_error, ts)) AS latest_trace
-    FROM proxy_requests PREWHERE ${GEMINI_SID_COL} = {sid:String} WHERE client = '${GEMINI_CLIENT}'`;
+    FROM proxy_requests PREWHERE ${GEMINI_SID_COL} = {sid:String} WHERE client = '${GEMINI_CLIENT}' AND ${SESSION_EXPR} = ''`;
 }
 
 /** Merge top session rows from the non-Gemini and Gemini queries in `context_waste`. */
@@ -145,10 +147,10 @@ export function geminiSessionId(requestBody: string): string {
   const first = j.contents[0];
   if (first === null || (typeof first === "object" && !Array.isArray(first) && Object.keys(first).length === 0)) return "";
   let firstKey = trimAscii(partsText(first));
-  // Non-text first turns: SQL hashes the source JSON with whitespace removed. JSON.stringify
-  // matches it when the source used minimal escaping (true for SDK-built requests); production
-  // reads the stored gemini_sid column, so this mirror only needs to be exact for text turns.
-  if (!firstKey) firstKey = `raw:${(JSON.stringify(first) ?? "").replace(/[ \t\n\r]+/g, "")}`;
+  // Non-text first turns: SQL hashes the raw item exactly as sent. JSON.stringify matches it for
+  // SDK-built (minified) requests; production reads the stored gemini_sid column, so this mirror
+  // only needs to be exact for text turns.
+  firstKey = firstKey ? `text:${sha256Hex(firstKey)}` : `raw:${sha256Hex(JSON.stringify(first) ?? "")}`;
 
   const sys = j.systemInstruction !== undefined ? j.systemInstruction : j.system_instruction;
   let sysText = "";
