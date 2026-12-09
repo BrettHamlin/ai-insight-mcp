@@ -10,7 +10,7 @@ export function cut(s: string, cap = STRING_CAP): string {
   return `${s.slice(0, cap)}…[truncated ${s.length - cap} chars]`;
 }
 
-function capStrings(v: unknown, cap: number): unknown {
+export function capStrings(v: unknown, cap: number): unknown {
   if (typeof v === "string") return cut(v, cap);
   if (Array.isArray(v)) return v.map((x) => capStrings(x, cap));
   if (v && typeof v === "object") {
@@ -83,7 +83,7 @@ export function stripSqlNoise(sql: string): string {
   while (i < sql.length) {
     const c = sql[i]!;
     const two = sql.slice(i, i + 2);
-    if (two === "--" || c === "#") {
+    if (two === "--" || two === "//" || c === "#") {
       const j = sql.indexOf("\n", i);
       i = j < 0 ? sql.length : j;
       out += " ";
@@ -91,6 +91,12 @@ export function stripSqlNoise(sql: string): string {
       const j = sql.indexOf("*/", i + 2);
       i = j < 0 ? sql.length : j + 2;
       out += " ";
+    } else if (two === "$$") {
+      // ClickHouse heredoc string: $$ ... $$
+      const j = sql.indexOf("$$", i + 2);
+      if (j < 0) throw new Error("unterminated $$ string in SQL");
+      out += "''";
+      i = j + 2;
     } else if (c === "'" || c === '"' || c === "`") {
       let j = i + 1;
       while (j < sql.length) {

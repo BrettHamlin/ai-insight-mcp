@@ -6,7 +6,7 @@ A read-only MCP server over the `ai` ClickHouse database on omarchy (LLM proxy
 traffic in `proxy_requests`, T3 Code telemetry in `t3_events`, historical
 usage in `cliproxy_usage`). Every tool returns small JSON (≤ ~24 KB, strings
 cut at ~2 KB with a `…[truncated N chars]` marker); callers turn it into
-reports. Bodies are never returned raw.
+reports. The fixed tools never return bodies; `query` returns whatever you select, cut at ~2 KB per string.
 
 ## Tools
 

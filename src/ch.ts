@@ -33,17 +33,20 @@ export class ClickHouse {
    * ({name:Type} in SQL). The response is read incrementally and the request
    * is aborted once it exceeds `maxBytes`, so one query can't exhaust memory.
    */
-  async query<T extends Row = Row>(sql: string, params: Record<string, string | number> = {}, opts: { timeoutMs?: number; maxBytes?: number } = {}): Promise<T[]> {
-    const { timeoutMs = 35_000, maxBytes = 64 * 1024 * 1024 } = opts;
+  async query<T extends Row = Row>(
+    sql: string,
+    params: Record<string, string | number> = {},
+    opts: { timeoutMs?: number; maxBytes?: number; mapRow?: (r: Row) => Row } = {},
+  ): Promise<T[]> {
+    const { timeoutMs = 35_000, maxBytes = 64 * 1024 * 1024, mapRow } = opts;
     const u = new URL(this.cfg.url);
     u.searchParams.set("database", this.cfg.database);
     for (const [k, v] of Object.entries(params)) u.searchParams.set(`param_${k}`, typeof v === "string" ? escapeParam(v) : String(v));
     const ctrl = new AbortController();
     const timer = setTimeout(() => ctrl.abort(new Error(`query timed out after ${timeoutMs} ms`)), timeoutMs);
-    let text: string;
-    let res: Response;
+    const rows: T[] = [];
     try {
-      res = await fetch(u, {
+      const res = await fetch(u, {
         method: "POST",
         headers: {
           "X-ClickHouse-User": this.cfg.user,
@@ -54,20 +57,43 @@ export class ClickHouse {
         body: sql,
         signal: ctrl.signal,
       });
-      text = await readCapped(res, maxBytes, ctrl);
+      if (!res.ok) throw new ChError(cleanChError((await res.text()).slice(0, 4000)), res.status);
+      // Parse JSONEachRow line by line so only one raw row is held at a time;
+      // `mapRow` (e.g. string cutting) shrinks each row before it is kept.
+      const onLine = (line: string) => {
+        if (!line.trim()) return;
+        let row: Row;
+        try {
+          row = JSON.parse(line) as Row;
+        } catch {
+          // ClickHouse can append an exception mid-stream after a 200; it is not a JSON record.
+          throw new ChError(cleanChError(line), 500);
+        }
+        rows.push((mapRow ? mapRow(row) : row) as T);
+      };
+      if (!res.body) return rows;
+      const reader = res.body.getReader();
+      const dec = new TextDecoder();
+      let buf = "";
+      let total = 0;
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        total += value.byteLength;
+        if (total > maxBytes) {
+          ctrl.abort();
+          throw new ChError(`result exceeded ${Math.round(maxBytes / 1048576)} MB; select fewer/narrower columns (e.g. substring(request_body, 1, 2000))`, 413);
+        }
+        buf += dec.decode(value, { stream: true });
+        let nl: number;
+        while ((nl = buf.indexOf("\n")) >= 0) {
+          onLine(buf.slice(0, nl));
+          buf = buf.slice(nl + 1);
+        }
+      }
+      onLine(buf + dec.decode());
     } finally {
       clearTimeout(timer);
-    }
-    if (!res.ok) throw new ChError(cleanChError(text), res.status);
-    const rows: T[] = [];
-    for (const line of text.split("\n")) {
-      if (!line.trim()) continue;
-      try {
-        rows.push(JSON.parse(line) as T);
-      } catch {
-        // ClickHouse can append an exception mid-stream after a 200; it is not a JSON record.
-        throw new ChError(cleanChError(line), 500);
-      }
     }
     return rows;
   }
@@ -81,22 +107,4 @@ function cleanChError(text: string): string {
 /** ClickHouse parses HTTP query parameters as escaped text: escape backslash, tab, newline, CR. */
 export function escapeParam(v: string): string {
   return v.replace(/\\/g, "\\\\").replace(/\t/g, "\\t").replace(/\n/g, "\\n").replace(/\r/g, "\\r");
-}
-
-async function readCapped(res: Response, maxBytes: number, ctrl: AbortController): Promise<string> {
-  if (!res.body) return "";
-  const reader = res.body.getReader();
-  const chunks: Uint8Array[] = [];
-  let total = 0;
-  for (;;) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    total += value.byteLength;
-    if (total > maxBytes) {
-      ctrl.abort();
-      throw new ChError(`result exceeded ${Math.round(maxBytes / 1048576)} MB; select fewer/narrower columns (e.g. substring(request_body, 1, 2000))`, 413);
-    }
-    chunks.push(value);
-  }
-  return Buffer.concat(chunks).toString("utf8");
 }

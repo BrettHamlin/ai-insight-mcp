@@ -57,3 +57,13 @@ test("review regressions: quoted literals, param escaping, mixed tool_result pro
   const nasty = Object.fromEntries(Array.from({ length: 250 }, (_, i) => [`c${i}`, "\\".repeat(3000)]));
   expect(fit({ rows: [nasty] }, 24_000).length).toBeLessThanOrEqual(24_000);
 });
+
+test("review round 2: heredoc and // comments, marker merge keeps new text", () => {
+  expect(validateReadOnlySql("SELECT $$a;--b$$ AS value")).toBe("SELECT $$a;--b$$ AS value");
+  expect(validateReadOnlySql("SELECT 1 // it's fine")).toBe("SELECT 1 // it's fine");
+  const body = JSON.stringify({ messages: [
+    { role: "user", content: [{ type: "tool_result", content: "r" }, { type: "text", text: "x".repeat(320) }] },
+    { role: "user", content: [{ type: "tool_result", content: "r" }, { type: "text", text: "new question" }] },
+  ] });
+  expect(latestUserText(body)).toBe("new question");
+});

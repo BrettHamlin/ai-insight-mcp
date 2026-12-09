@@ -50,13 +50,18 @@ export function conversation(body: string): Turn[] {
     if (!text) continue;
     const prev = out[out.length - 1];
     // Merge consecutive tool-only markers to keep pages compact.
-    if (prev && prev.role === role && /^\[tool (call|result)/.test(text) && /^\[tool (call|result)/.test(prev.text)) {
+    if (prev && prev.role === role && markerOnly(text) && markerOnly(prev.text)) {
       prev.text = mergeMarkers(prev.text, text);
       continue;
     }
     out.push({ role, text });
   }
   return out;
+}
+
+/** True when the text is nothing but collapsed tool markers (safe to merge). */
+function markerOnly(t: string): boolean {
+  return /^(\[tool (call|result)[^\]\n]*\]( ×\d+)?(; )?)+$/.test(t);
 }
 
 function mergeMarkers(a: string, b: string): string {
