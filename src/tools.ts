@@ -337,8 +337,8 @@ function turnStarts(extra = ""): string {
   return `SELECT ts, trace_id, model, client,
       if(sid0 != '', sid0, ${GEMINI_SID_COL}) AS sid,
       u ${extra}
-    FROM (SELECT ts, trace_id, model, client, sid0, ${GEMINI_SID_COL}, ${msgText("last")} AS u, request_body
-      FROM (SELECT ts, trace_id, model, client, ${SESSION_EXPR} AS sid0, ${GEMINI_SID_COL}, ${LAST_MSG} AS last, request_body
+    FROM (SELECT ts, trace_id, model, client, sid0, ${GEMINI_SID_COL}, ${msgText("last")} AS u
+      FROM (SELECT ts, trace_id, model, client, ${SESSION_EXPR} AS sid0, ${GEMINI_SID_COL}, ${LAST_MSG} AS last
         FROM proxy_requests WHERE ${RANGE_WHERE} AND NOT is_error)
       WHERE ${msgRole("last")} = 'user')
     WHERE u != ''`;
