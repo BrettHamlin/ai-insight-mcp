@@ -4,7 +4,7 @@ import { expect } from "bun:test";
 import { Database } from "bun:sqlite";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync, chmodSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, writeFileSync, chmodSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ClickHouse, type Row } from "../src/ch.ts";
@@ -14,7 +14,7 @@ import { KNOWN_MACHINES, formatChTime, type T3ThreadRow } from "../src/t3-thread
 import { threadTreeTool } from "../src/thread-tree.ts";
 import { TOOLS } from "../src/tools.ts";
 import { KNOWN_MACHINES as SHIP_KNOWN_MACHINES, extractThreadsFromDb, resolveEnvironmentId, shipMachine } from "../scripts/ship-t3-threads.ts";
-import { FETCH_TIMEOUT_MS, SERVER_ASSIGNED_MACHINE, T3Sender, acquireLock, readState, rowHash, type SenderConfig } from "../scripts/t3-thread-sender.ts";
+import { FETCH_TIMEOUT_MS, SERVER_ASSIGNED_MACHINE, T3Sender, acquireLock, processStart, readState, rowHash, type SenderConfig } from "../scripts/t3-thread-sender.ts";
 import { buildFixtureSqlite } from "./thread-tree.helpers.ts";
 
 const sha = (s: string) => createHash("sha256").update(s).digest("hex");
@@ -842,10 +842,14 @@ export async function assertIngest(): Promise<void> {
       s12.dataVersion = realDataVersion;
       throw Object.assign(new Error("database is locked"), { code: "SQLITE_BUSY" });
     };
+    const conn = () => (s12 as unknown as { db: Database | null }).db;
+    const dbBefore = conn();
     now += 10_000;
     expect(await s12.tick()).toBe("sync");
+    expect(conn()).toBe(null); // R6-01: a poll error drops the connection
     now += 10_000;
     expect(await s12.tick()).toBe("sync");
+    expect([conn() === null, conn() === dbBefore]).toEqual([false, false]); // ...and the retry uses a new one
     expect(airBeats().slice(beatsE).map((h) => [h.ok, h.error])).toEqual([[0, "database is locked"], [1, ""]]);
     now += 10_000;
     expect(await s12.tick()).toBe("idle");
@@ -880,6 +884,33 @@ export async function assertIngest(): Promise<void> {
     } finally {
       server.stop(true);
     }
+
+    // R6-01: T3 restores a backup over statev2.sqlite (a new file renamed over the path). The
+    // sender's old connection still reads the old file; the next poll sees the new dev:ino,
+    // reopens, syncs on the new connection, uploads the restored file's edit, and records ok=1.
+    const s14 = new T3Sender(cfg2, { fetchFn: toHandler, now: () => now, log: () => {} });
+    now += 10_000;
+    expect(await s14.tick()).toBe("sync");
+    now += 10_000;
+    expect(await s14.tick()).toBe("idle");
+    const replacement = join(dir2, "restored.sqlite");
+    const restored = buildFixtureSqlite(replacement);
+    restored.query("UPDATE orchestration_v2_projection_threads SET title = 'Restored backup edit' WHERE thread_id = 't-root'").run();
+    restored.close();
+    renameSync(replacement, cfg2.dbPath);
+    const beatsH = airBeats().length;
+    const reqH: string[][] = [];
+    const recordH = ((input: string | URL | Request, init?: RequestInit) => {
+      reqH.push((JSON.parse(String(init?.body)).rows as T3ThreadRow[]).map((r) => `${r.thread_id}=${r.title}`));
+      return toHandler(input, init);
+    }) as typeof fetch;
+    (s14 as unknown as { fetchFn: typeof fetch }).fetchFn = recordH;
+    now += 10_000;
+    expect(await s14.tick()).toBe("sync");
+    expect(reqH).toEqual([["t-root=Restored backup edit"]]);
+    expect(airBeats().slice(beatsH).map((h) => [h.ok, h.error, h.rows_received])).toEqual([[1, "", 1]]);
+    expect(ch.latest("macbook-air", "t-root")!.title).toBe("Restored backup edit");
+    s14.close();
     writer.close();
 
     // (g) single-instance lock.
@@ -893,12 +924,24 @@ export async function assertIngest(): Promise<void> {
     expect([second.status, second.stderr]).toEqual([1, `another t3-thread-sender is running (pid ${process.pid}, lock ${lockPath})\n`]);
     release();
     expect(existsSync(lockPath)).toBe(false);
-    // A lock left by a dead process is taken over.
+    // A lock left by a dead process is taken over; the lock records our pid and start time.
+    const myStart = processStart(process.pid);
+    expect(/^\w{3} \w{3} \d{1,2} \d{2}:\d{2}:\d{2} \d{4}$/.test(myStart)).toBe(true);
     const dead = spawnSync("/usr/bin/true");
-    writeFileSync(lockPath, String(dead.pid));
+    writeFileSync(lockPath, `${dead.pid} ${myStart}`);
     const release2 = acquireLock(lockPath);
-    expect(readFileSync(lockPath, "utf8")).toBe(String(process.pid));
+    expect(readFileSync(lockPath, "utf8")).toBe(`${process.pid} ${myStart}`);
     release2();
+    // R6-02: after a reboot the recorded pid can belong to an unrelated live process. A live pid
+    // with a different start time is taken over; a live pid with the matching start time is held.
+    writeFileSync(lockPath, `${process.pid} Thu Jan 1 00:00:00 1970`);
+    const release3 = acquireLock(lockPath);
+    expect(readFileSync(lockPath, "utf8")).toBe(`${process.pid} ${myStart}`);
+    expect(() => acquireLock(lockPath)).toThrow(`another t3-thread-sender is running (pid ${process.pid}, lock ${lockPath})`);
+    release3();
+    writeFileSync(lockPath, String(process.pid)); // an old-format lock without a start time
+    const release4 = acquireLock(lockPath);
+    release4();
 
     // (h) the backfill shipper refuses a real ship without an explicit known machine.
     const known = "macbook-air, mac-mini, omarchy, karens-mac";

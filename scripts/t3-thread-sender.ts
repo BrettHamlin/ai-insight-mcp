@@ -18,7 +18,8 @@
  */
 import { Database } from "bun:sqlite";
 import { createHash } from "node:crypto";
-import { closeSync, existsSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, writeSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { closeSync, existsSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, statSync, writeSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { extractThreadsFromDb, loadEnvFile, resolveEnvironmentId } from "./ship-t3-threads.ts";
@@ -120,27 +121,37 @@ export function writeStateAtomic(path: string, state: SenderState): void {
 }
 
 /**
- * Single-instance lock: create `<state>.lock` exclusively and write our pid. A lock left by a
- * process that no longer exists is taken over; a live one makes this throw.
+ * Single-instance lock: create `<state>.lock` exclusively and write our pid and its start time.
+ * The lock is held only while that pid is alive AND started at the recorded time; otherwise (the
+ * process is gone, or after a reboot the pid now belongs to another process) it is taken over.
  */
 export function acquireLock(lockPath: string): () => void {
   mkdirSync(dirname(lockPath), { recursive: true, mode: 0o700 });
   for (let attempt = 0; attempt < 2; attempt++) {
     try {
       const fd = openSync(lockPath, "wx", 0o600);
-      writeSync(fd, String(process.pid));
+      writeSync(fd, `${process.pid} ${processStart(process.pid)}`);
       closeSync(fd);
       return () => rmSync(lockPath, { force: true });
     } catch (e) {
       if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e;
-      const pid = Number(readFileSync(lockPath, "utf8").trim());
-      if (Number.isInteger(pid) && pid > 0 && pidAlive(pid)) {
+      const text = readFileSync(lockPath, "utf8").trim();
+      const sp = text.indexOf(" ");
+      const pid = Number(sp < 0 ? text : text.slice(0, sp));
+      const started = sp < 0 ? "" : text.slice(sp + 1);
+      if (Number.isInteger(pid) && pid > 0 && pidAlive(pid) && started !== "" && processStart(pid) === started) {
         throw new Error(`another t3-thread-sender is running (pid ${pid}, lock ${lockPath})`);
       }
-      rmSync(lockPath, { force: true }); // stale: its process is gone
+      rmSync(lockPath, { force: true }); // stale: its process is gone (or the pid was reused)
     }
   }
   throw new Error(`could not take lock ${lockPath}`);
+}
+
+/** A process's start time as `ps -o lstart=` prints it (macOS and Linux), or "" if unknown. */
+export function processStart(pid: number): string {
+  const r = spawnSync("ps", ["-o", "lstart=", "-p", String(pid)], { encoding: "utf8" });
+  return r.status === 0 ? String(r.stdout).trim().replace(/\s+/g, " ") : "";
 }
 
 function pidAlive(pid: number): boolean {
@@ -149,6 +160,16 @@ function pidAlive(pid: number): boolean {
     return true;
   } catch (e) {
     return (e as NodeJS.ErrnoException).code === "EPERM";
+  }
+}
+
+/** "dev:ino" of the file at `path`, or null if there is none. */
+function fileIdent(path: string): string | null {
+  try {
+    const st = statSync(path);
+    return `${st.dev}:${st.ino}`;
+  } catch {
+    return null;
   }
 }
 
@@ -180,6 +201,8 @@ export class T3Sender {
   private pollFailed = false;
   /** The last open attempt found no file at the database path (it may appear later). */
   private dbMissing = false;
+  /** dev:ino of the file the open connection was opened on. */
+  private dbIdent: string | null = null;
   /** Heartbeats the server accepted in this run (`--once` skips its own if one went out). */
   heartbeatsSent = 0;
   private lastScanned = 0;
@@ -199,18 +222,30 @@ export class T3Sender {
     this.lastHeartbeatAt = this.now();
   }
 
-  /** Open the T3 database read-only once and keep the connection. */
+  /** Open the T3 database read-only once and keep the connection (and the file's dev:ino). */
   open(): void {
     if (this.db) return;
     this.dbMissing = !existsSync(this.cfg.dbPath);
     if (this.dbMissing) throw new Error(`T3 SQLite database not found: ${this.cfg.dbPath}`);
+    this.dbIdent = fileIdent(this.cfg.dbPath);
     this.db = new Database(this.cfg.dbPath, { readonly: true });
     this.db.exec("PRAGMA busy_timeout = 5000");
   }
 
+  /** Close the connection. The next open is a new connection, so the next poll syncs. */
   close(): void {
     this.db?.close();
     this.db = null;
+    this.dbIdent = null;
+    this.lastSyncedDataVersion = null;
+  }
+
+  /**
+   * T3 can replace statev2.sqlite (restoring a backup after a failed update copies or clones a
+   * file over it): if the path now names a different file, or none, drop the old connection.
+   */
+  private reopenIfReplaced(): void {
+    if (this.db && fileIdent(this.cfg.dbPath) !== this.dbIdent) this.close();
   }
 
   /** PRAGMA data_version: changes whenever another connection commits to the database. */
@@ -305,6 +340,7 @@ export class T3Sender {
    */
   private async localFailure(e: unknown, full: boolean, started: number, poll = false): Promise<SyncResult> {
     if (poll) this.pollFailed = true;
+    this.close(); // the next attempt uses a fresh connection
     // The database path may contain spaces: reduce it (and its directory) to the file name first,
     // then any other space-free path.
     const msg = (e instanceof Error ? e.message : String(e))
@@ -324,6 +360,7 @@ export class T3Sender {
     const hadError = this.syncError !== "";
     let dv: number;
     try {
+      this.reopenIfReplaced();
       this.open();
       dv = this.dataVersion();
     } catch (e) {
@@ -429,6 +466,7 @@ export class T3Sender {
     if (now < this.backoffUntil && !dbAppeared) return (await this.errorHeartbeatIfDue()) ? "heartbeat" : "backoff";
     let dv: number;
     try {
+      this.reopenIfReplaced();
       this.open();
       dv = this.dataVersion();
     } catch (e) {
