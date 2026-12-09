@@ -25,6 +25,7 @@ reports. The fixed tools never return bodies; `query` returns whatever you selec
 | `context_waste` | Cache hit rate (`cached_tokens / input_tokens`) per model and per session; largest sessions by request size. |
 | `skill_outcomes` | Skills loaded (from proxy bodies) and how those sessions end: finished / ended in a question / error; T3 turn terminal statuses. |
 | `thread_tree` | Parent/child tree of T3 threads (across machines, delegations, and subagents) for a `thread_id`, `session_id`, or `trace_id`, with linked proxy session ids. |
+| `skill_chains` | When a parent skill runs, counts and rates of expected child skills (`called` / `bypassed` / `missing`) split by model and day, with example session and trace IDs. |
 
 Time ranges: `from` / `to` take ISO times or relative values like `7d`, `24h`
 (default: last 7 days).
@@ -51,6 +52,23 @@ Time ranges: `from` / `to` take ISO times or relative values like `7d`, `24h`
 - **skill_outcomes limits:** outcome is how the session's last proxied response ended.
   `t3_events` has no thread or skill ids, so true per-thread outcomes (PR merged, stopped for
   owner) need each machine's T3 thread SQLite ingested — follow-up.
+- **skill_chains config (`skills.expect.json`):** combines `declared` expected child lists (hand-trimmed,
+  higher precedence, plus user-text triggers such as `"full send"` and equivalent-step `bypass_patterns`
+  such as `gh pr create` for `file-pr`) with `auto` lists derived by scanning local `SKILL.md` files for
+  mentions of other installed skills. Because skill files live on each workstation rather than omarchy,
+  refresh the `auto` entries locally and commit the updated file:
+
+  ```sh
+  bun scripts/seed-skill-expect.ts
+  # Optionally include additional skill repos:
+  bun scripts/seed-skill-expect.ts --dir ~/Code/tstack/skills --dir ~/Code/b-stack/skills
+  ```
+
+  By default the seed script scans `~/.claude/skills`, `~/.agents/skills`, and `~/.codex/skills` and
+  leaves `declared` and `bypass_patterns` untouched. Codex/T3 `SKILL.md` reads are flagged as lower
+  confidence than Claude Code `Skill` tool calls / `"Launching skill:"` markers / declared user triggers.
+  Child skills executed in delegated T3 child threads run as separate sessions until `ChildSessionResolver`
+  in `src/skill-chains.ts` is wired to parent-to-child thread linking.
 
 ## Run locally
 

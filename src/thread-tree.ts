@@ -118,6 +118,9 @@ export interface ChildSessionsResult {
   child_session_ids: string[];
   all_session_ids: string[];
   nodes: FlatThreadRef[];
+  /** Batch resolver only: session ids of threads above the seed (walking parent links among fetched threads). In a
+   * malformed cycle (A -> B -> A) a descendant is also an ancestor; callers can exclude those. */
+  ancestor_session_ids?: string[];
 }
 
 const DEFAULT_MAX_DEPTH = 10;
@@ -888,6 +891,22 @@ export async function resolveChildSessionsBatch(
     }
     nodes.sort((a, b) => a.depth - b.depth || (a.created_at < b.created_at ? -1 : a.created_at > b.created_at ? 1 : a.thread_id.localeCompare(b.thread_id)));
 
+    // Ancestors among the fetched threads (only descendants and seeds are fetched, so this finds cycle members).
+    const ancestorSessionSet = new Set<string>();
+    for (const sk of sKeys) {
+      const visited = new Set<string>([sk]);
+      let cur = all.get(sk);
+      while (cur) {
+        const pk = findParentKey(cur, all);
+        if (!pk || visited.has(pk)) break;
+        visited.add(pk);
+        cur = all.get(pk);
+        if (cur && !seedKeySet.has(pk)) {
+          for (const x of sessionIdsOf(cur)) if (!seedSessionSet.has(x)) ancestorSessionSet.add(x);
+        }
+      }
+    }
+
     const seedThreadIds = sKeys.map((k) => all.get(k)!.thread_id);
     out.set(sid, {
       found: true,
@@ -898,6 +917,7 @@ export async function resolveChildSessionsBatch(
       child_session_ids: [...childSessionSet],
       all_session_ids: [...allSessionSet],
       nodes,
+      ancestor_session_ids: [...ancestorSessionSet],
     });
   }
 

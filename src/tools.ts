@@ -16,6 +16,7 @@ import {
 } from "./gemini-sessions.ts";
 import { MAX_QUERY_ROWS, OUTPUT_BUDGET, STRING_CAP, capStrings, cut, range, validateReadOnlySql } from "./util.ts";
 import { threadTreeTool } from "./thread-tree.ts";
+import { skillChains } from "./skill-chains.ts";
 
 export interface ToolDef {
   name: string;
@@ -100,6 +101,7 @@ const describeData: ToolDef = {
         "How often do I correct each model, and what did it do wrong? (find_corrections)",
         "Which sessions waste the most context / have poor cache hit rates? (context_waste)",
         "Do Full Send threads finish or end in a question? (skill_outcomes)",
+        "After full-send runs, how often is file-pr called, bypassed via gh pr create, or missing? (skill_chains)",
       ],
     };
   },
@@ -500,4 +502,4 @@ const skillOutcomes: ToolDef = {
   },
 };
 
-export const TOOLS: ToolDef[] = [describeData, query, getRequest, searchPrompts, getConversation, usageSummary, errors, t3Activity, findCorrections, compareModels, contextWaste, skillOutcomes, threadTreeTool];
+export const TOOLS: ToolDef[] = [describeData, query, getRequest, searchPrompts, getConversation, usageSummary, errors, t3Activity, findCorrections, compareModels, contextWaste, skillOutcomes, threadTreeTool, skillChains];

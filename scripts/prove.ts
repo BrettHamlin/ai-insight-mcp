@@ -107,6 +107,24 @@ else {
   if (!seed || seed.matched_seed !== true) failures.push(`thread_tree(session ${psid}): ${pMachine}/${parent} is not the matched seed`);
 }
 await call("skill_outcomes", { limit: 15 });
+const chains = await call("skill_chains", { limit: 10 });
+if (!Array.isArray(chains.parents)) failures.push("skill_chains: missing parents array");
+const sc = await call("skill_chains", { skill: "full-send" });
+// Every full-send session lands in exactly one outcome per expected child. called_low_confidence is a subset of
+// called (a called session whose strongest evidence was a SKILL.md read), so it is not added to the total.
+const fs = (sc.parents ?? []).find((p: any) => p.skill === "full-send");
+if (!fs || !(fs.sessions > 0)) failures.push("skill_chains(full-send): no full-send sessions found");
+for (const e of fs?.expected_children ?? []) {
+  const total = e.called + e.bypassed + e.missing;
+  if (total !== fs.sessions) failures.push(`skill_chains(full-send) ${e.child}: outcomes ${total} != sessions ${fs.sessions}`);
+  if (!(e.called_low_confidence <= e.called)) failures.push(`skill_chains(full-send) ${e.child}: called_low_confidence ${e.called_low_confidence} > called ${e.called}`);
+}
+// Every configured expected child of full-send is reported.
+const expectCfg = JSON.parse(await Bun.file(new URL("../skills.expect.json", import.meta.url)).text());
+const wantChildren: string[] = (expectCfg.declared?.["full-send"]?.expected ?? expectCfg.auto?.["full-send"] ?? []).map((e: any) => (typeof e === "string" ? e : e.skill));
+const gotChildren = new Set((fs?.expected_children ?? []).map((e: any) => e.child));
+for (const c of wantChildren) if (!gotChildren.has(c)) failures.push(`skill_chains(full-send): expected child ${c} missing from expected_children`);
+if (!wantChildren.length) failures.push("skill_chains(full-send): no expected children configured in skills.expect.json");
 if (!(q.rows?.length <= 200 && String(q.rows?.[0]?.request_body ?? "").includes("…[truncated"))) failures.push("query: rows > 200 or body not cut");
 const bad = await fetch(url, { method: "POST", headers: { "content-type": "application/json", accept: "application/json, text/event-stream" }, body: "{}" });
 console.log(`no-token request -> HTTP ${bad.status}`);
