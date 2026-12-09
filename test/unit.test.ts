@@ -1,0 +1,46 @@
+import { expect, test } from "bun:test";
+import { answerText, conversation, latestUserText } from "../src/bodies.ts";
+import { lit } from "../src/sql.ts";
+import { cut, fit, validateReadOnlySql } from "../src/util.ts";
+
+test("query validator accepts one SELECT and rejects writes, multi-statements, SETTINGS, FORMAT", () => {
+  expect(validateReadOnlySql("SELECT 1;")).toBe("SELECT 1");
+  expect(validateReadOnlySql("with x as (select 1) select * from x")).toContain("with");
+  expect(() => validateReadOnlySql("DROP TABLE ai.t3_events")).toThrow();
+  expect(() => validateReadOnlySql("SELECT 1; DROP TABLE x")).toThrow();
+  expect(() => validateReadOnlySql("SELECT 1 SETTINGS readonly=0")).toThrow();
+  expect(() => validateReadOnlySql("SELECT 1 FORMAT CSV")).toThrow();
+  // A semicolon inside a string literal is fine.
+  expect(validateReadOnlySql("SELECT ';' AS s")).toBe("SELECT ';' AS s");
+});
+
+test("cut marks truncated strings and fit keeps output under budget", () => {
+  expect(cut("a".repeat(3000))).toMatch(/…\[truncated 952 chars\]$/);
+  const big = { rows: Array.from({ length: 500 }, (_, i) => ({ i, s: "x".repeat(5000) })) };
+  const out = fit(big, 24_000);
+  expect(out.length).toBeLessThanOrEqual(24_000);
+  expect(JSON.parse(out)._truncated).toBeDefined();
+});
+
+test("lit escapes quotes and backslashes for ClickHouse", () => {
+  expect(lit(String.raw`it's \b`)).toBe(String.raw`'it\'s \\b'`);
+});
+
+test("conversation parsing: Anthropic latest user prompt skips tool results and reminders", () => {
+  const body = JSON.stringify({ messages: [
+    { role: "user", content: "fix the bug" },
+    { role: "assistant", content: [{ type: "text", text: "on it" }, { type: "tool_use", name: "Bash" }] },
+    { role: "user", content: [{ type: "tool_result", content: "ok" }] },
+    { role: "user", content: [{ type: "text", text: "<system-reminder>x</system-reminder>no, the other one" }] },
+  ] });
+  expect(latestUserText(body)).toBe("no, the other one");
+  expect(conversation(body).map((t) => t.role)).toEqual(["user", "assistant", "user", "user"]);
+});
+
+test("answerText reads Anthropic SSE, Responses SSE and Gemini JSON", () => {
+  const anth = 'event: x\ndata: {"type":"content_block_delta","delta":{"type":"text_delta","text":"Hel"}}\ndata: {"type":"content_block_delta","delta":{"type":"text_delta","text":"lo?"}}\n';
+  expect(answerText(anth)).toBe("Hello?");
+  const resp = 'data: {"type":"response.output_text.delta","delta":"Done."}\n';
+  expect(answerText(resp)).toBe("Done.");
+  expect(answerText(JSON.stringify({ candidates: [{ content: { parts: [{ text: "hi" }] } }] }))).toBe("hi");
+});
