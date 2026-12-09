@@ -4,7 +4,8 @@
 // for downstream tools such as `skill_chains` and `skill_outcomes`.
 import { z } from "zod";
 import type { ClickHouse, Row } from "./ch.ts";
-import { SESSION_EXPR, lit } from "./sql.ts";
+import { lit } from "./sql.ts";
+import { SESSION_WITH_GEMINI_EXPR } from "./gemini-sessions.ts";
 import type { ToolDef } from "./tools.ts";
 import { OUTPUT_BUDGET, cut } from "./util.ts";
 
@@ -520,7 +521,7 @@ export async function resolveThreadTree(ch: ClickHouse, input: ThreadTreeLookup)
   // 1. Resolve trace_id -> session_id via proxy_requests headers only (never reads request_body).
   if (!threadId && !sessionId && traceId) {
     const reqs = await ch.query(
-      `SELECT ${SESSION_EXPR} AS session_id FROM proxy_requests WHERE trace_id = {t:String} ORDER BY ts DESC LIMIT 1`,
+      `SELECT ${SESSION_WITH_GEMINI_EXPR} AS session_id FROM proxy_requests WHERE trace_id = {t:String} ORDER BY ts DESC LIMIT 1`,
       { t: traceId },
     );
     if (!reqs[0]) throw new Error(`no request with trace_id ${traceId}`);

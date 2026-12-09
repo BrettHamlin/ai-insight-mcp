@@ -76,6 +76,26 @@ else {
     if (gc.rebuilt_from_trace !== gTrace) failures.push(`get_conversation(gemini ${label}): rebuilt_from_trace ${gc.rebuilt_from_trace}, want ${gTrace}`);
   }
 }
+// thread_tree on real shipped T3 metadata: pick a shipped thread with 2-15 direct children and check
+// the tool returns exactly those children, then look the same thread up by its provider session id.
+const tq = await call("query", { sql: "SELECT p AS parent, count() AS n, groupArray(thread_id) AS kids FROM (SELECT thread_id, multiIf(parent_thread_id != '', parent_thread_id, delegated_from_thread_id != '', delegated_from_thread_id, handoff_source_thread_id) AS p FROM t3_threads FINAL) WHERE p != '' AND p IN (SELECT thread_id FROM t3_threads) GROUP BY p HAVING n BETWEEN 2 AND 15 ORDER BY n DESC, p LIMIT 1" });
+const parent = String(tq.rows?.[0]?.parent ?? "");
+if (!parent) failures.push("thread_tree: no shipped thread with 2-15 children in ai.t3_threads");
+else {
+  const wantKids = [...(tq.rows[0].kids as string[])].sort();
+  const findNode = (nodes: any[]): any => { for (const n of nodes ?? []) { if (n.thread_id === parent) return n; const f = findNode(n.children); if (f) return f; } return null; };
+  const tt = await call("thread_tree", { thread_id: parent, max_depth: 1 });
+  const node = tt.found ? findNode(tt.roots) : null;
+  const gotKids = (node?.children ?? []).map((c: any) => c.thread_id).sort();
+  if (!node) failures.push(`thread_tree(${parent}): thread not in returned tree`);
+  else if (JSON.stringify(gotKids) !== JSON.stringify(wantKids)) failures.push(`thread_tree(${parent}): children ${gotKids.length} != independent ${wantKids.length}`);
+  const sq = await call("query", { sql: `SELECT provider_session_id FROM t3_threads FINAL WHERE thread_id = '${parent.replaceAll("'", "''")}' AND provider_session_id != '' LIMIT 1` });
+  const psid = String(sq.rows?.[0]?.provider_session_id ?? "");
+  if (psid) {
+    const bySid = await call("thread_tree", { session_id: psid, max_depth: 1 });
+    if (!bySid.found || !findNode(bySid.roots)) failures.push(`thread_tree(session ${psid}): did not resolve to ${parent}`);
+  }
+}
 await call("skill_outcomes", { limit: 15 });
 if (!(q.rows?.length <= 200 && String(q.rows?.[0]?.request_body ?? "").includes("…[truncated"))) failures.push("query: rows > 200 or body not cut");
 const bad = await fetch(url, { method: "POST", headers: { "content-type": "application/json", accept: "application/json, text/event-stream" }, body: "{}" });

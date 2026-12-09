@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { expect } from "bun:test";
 import { Database } from "bun:sqlite";
 import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -404,7 +404,8 @@ function fakeClickHouse(
   return { ch, queries };
 }
 
-test("ship-t3-threads: metadata-only extraction, dry-run coverage, --since v1 dedupe, env permissions, batch insert", async () => {
+/** ship-t3-threads: metadata-only extraction, dry-run coverage, --since v1 dedupe, env permissions, batch insert. */
+export async function assertShipT3Threads(): Promise<void> {
   const db = buildFixtureSqlite();
   try {
     const { rows, stats } = extractThreadsFromDb(db, { machine: "mac-mini", environmentId: "env-mini" });
@@ -503,9 +504,10 @@ test("ship-t3-threads: metadata-only extraction, dry-run coverage, --since v1 de
   } finally {
     db.close();
   }
-});
+}
 
-test("thread_tree & child-session resolvers: multi-machine lineage, env disambiguation, trace headers, cycles, truncation, 24 KB budget", async () => {
+/** thread_tree & child-session resolvers: multi-machine lineage, env disambiguation, trace headers, cycles, truncation, 24 KB budget. */
+export async function assertThreadTree(): Promise<void> {
   const mkRow = (overrides: Partial<Row>): Row => ({
     machine: "macbook-air",
     environment_id: "env-air",
@@ -749,4 +751,4 @@ test("thread_tree & child-session resolvers: multi-machine lineage, env disambig
   expect(parsed.roots[0].thread_id).toBe("w-root");
   expect(parsed.roots[0].children.length).toBeGreaterThan(0);
   expect(parsed.roots[0].children.length).toBeLessThan(120);
-});
+}

@@ -96,7 +96,7 @@ Each T3 Code machine stores its thread lineage and provider session bindings loc
 
 1. **Create table and insert-only user (once, on omarchy as ClickHouse admin):**
    - Apply the table + read grant verbatim: `clickhouse-client --multiquery < sql/t3_threads.sql`.
-   - Follow the commented `CREATE USER t3_thread_shipper` + `GRANT INSERT ON ai.t3_threads` block at the bottom of `sql/t3_threads.sql` with a freshly generated password (`openssl rand -base64 32`); never commit or print it.
+   - Create one insert-only user per machine with the commented block at the bottom of `sql/t3_threads.sql`. Deployed today: `t3_ship_omarchy`, `t3_ship_macbook_air`, `t3_ship_mac_mini` (each `GRANT INSERT ON ai.t3_threads` only, hosts 127.0.0.1/::1/100.64.0.0/10). Generate each password **on that machine** and send only its sha256 to omarchy (`IDENTIFIED WITH sha256_hash BY '<hex>'`), so no password ever leaves the machine that uses it.
 2. **Dry-run locally (counts + field coverage only):**
    ```sh
    bun scripts/ship-t3-threads.ts --dry-run
@@ -105,15 +105,15 @@ Each T3 Code machine stores its thread lineage and provider session bindings loc
    Create an owner-only env file (`chmod 600 ~/.config/ai-insight-mcp/ship-t3-threads.env`):
    ```sh
    CH_URL=http://omarchy:8123
-   CH_USER=t3_thread_shipper
+   CH_USER=t3_ship_<machine>
    CH_PASSWORD=...
    CH_DATABASE=ai
-   T3_MACHINE=macbook-air
    ```
-   Then run (idempotent; safe to re-run anytime):
+   Then run (idempotent; safe to re-run anytime). Pass `--machine` with the same names `t3_events` uses (`macbook-air`, `mac-mini`, `omarchy`):
    ```sh
-   bun scripts/ship-t3-threads.ts --env-file ~/.config/ai-insight-mcp/ship-t3-threads.env
+   bun scripts/ship-t3-threads.ts --machine macbook-air --env-file ~/.config/ai-insight-mcp/ship-t3-threads.env
    ```
+   First ship (2026-12-09): omarchy 18 threads, macbook-air 626, mac-mini 4,722. Karen's Mac isn't linked to omarchy, so it isn't shipped.
 4. **Schedule periodic shipping (optional, e.g. every 5 minutes):**
    - **macOS (`launchd`):** add a LaunchAgent plist in `~/Library/LaunchAgents/com.ai-insight.ship-t3-threads.plist` with `StartInterval` `300` invoking `bun <repo>/scripts/ship-t3-threads.ts --env-file ~/.config/ai-insight-mcp/ship-t3-threads.env`, then `launchctl load -w <plist>`.
    - **Linux (`systemd` user timer on omarchy):** create `~/.config/systemd/user/ship-t3-threads.{service,timer}` (`OnUnitActiveSec=5m`, `ExecStart=/usr/bin/env bun /srv/stack/mcp/app/scripts/ship-t3-threads.ts --env-file %h/.config/ai-insight-mcp/ship-t3-threads.env`), then `systemctl --user enable --now ship-t3-threads.timer`.
