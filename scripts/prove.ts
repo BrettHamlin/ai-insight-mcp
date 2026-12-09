@@ -109,7 +109,14 @@ else {
 await call("skill_outcomes", { limit: 15 });
 const chains = await call("skill_chains", { limit: 10 });
 if (!Array.isArray(chains.parents)) failures.push("skill_chains: missing parents array");
-await call("skill_chains", { skill: "full-send" });
+const sc = await call("skill_chains", { skill: "full-send" });
+// Every full-send session lands in exactly one outcome per expected child.
+const fs = (sc.parents ?? []).find((p: any) => p.skill === "full-send");
+if (!fs || !(fs.sessions > 0)) failures.push("skill_chains(full-send): no full-send sessions found");
+for (const e of fs?.expected_children ?? []) {
+  const total = e.called + e.called_low_confidence + e.bypassed + e.missing;
+  if (total !== fs.sessions) failures.push(`skill_chains(full-send) ${e.child}: outcomes ${total} != sessions ${fs.sessions}`);
+}
 if (!(q.rows?.length <= 200 && String(q.rows?.[0]?.request_body ?? "").includes("…[truncated"))) failures.push("query: rows > 200 or body not cut");
 const bad = await fetch(url, { method: "POST", headers: { "content-type": "application/json", accept: "application/json, text/event-stream" }, body: "{}" });
 console.log(`no-token request -> HTTP ${bad.status}`);
