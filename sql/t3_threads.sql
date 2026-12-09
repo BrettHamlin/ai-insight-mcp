@@ -52,17 +52,22 @@ SETTINGS index_granularity = 8192;
 -- Ensure read-only MCP user can query ai.t3_threads (already covered by SELECT ON ai.*).
 GRANT SELECT ON ai.t3_threads TO insight_mcp;
 
--- Dedicated insert-only shipper user (commented out on purpose so running this file
--- verbatim can never create a user with a placeholder password).
--- Generate a strong password and apply interactively on omarchy as ClickHouse admin:
+-- Temporary insert-only backfill user for ONE machine (commented out on purpose so running this
+-- file verbatim can never create a user with a placeholder password). Continuous ingest doesn't
+-- use it (see sql/t3_ingest.sql); create it only for a scripts/ship-t3-threads.ts backfill, and
+-- drop it when the backfill is done. <machine> uses underscores, e.g. t3_ship_mac_mini. The machine
+-- needs tailnet access to omarchy:8123 (today the Air and the mini; Karen's Mac only has 8317/8687).
 --
---   PW=$(openssl rand -base64 32)
---   HASH=$(printf %s "$PW" | sha256sum | cut -d' ' -f1)
---   clickhouse-client --multiquery <<SQL
---   CREATE USER IF NOT EXISTS t3_thread_shipper
---       IDENTIFIED WITH sha256_hash BY '$HASH'
---       HOST IP '127.0.0.1', IP '::1', IP '100.64.0.0/10';
---   GRANT INSERT ON ai.t3_threads TO t3_thread_shipper;
---   SQL
+-- 1. On the machine being backfilled (the password never leaves it):
+--      PW=$(openssl rand -base64 32)
+--      printf 'CH_URL=http://omarchy:8123\nCH_USER=t3_ship_<machine>\nCH_PASSWORD=%s\nCH_DATABASE=ai\n' "$PW" \
+--        > ~/.config/ai-insight-mcp/ship-t3-threads.env && chmod 600 ~/.config/ai-insight-mcp/ship-t3-threads.env
+--      printf %s "$PW" | shasum -a 256 | cut -d' ' -f1     # send only this hash to omarchy
 --
--- Store PW only in an owner-only (chmod 600) env file on each shipping machine; never print or commit it.
+-- 2. On omarchy as ClickHouse admin, with that hash:
+--      CREATE USER IF NOT EXISTS t3_ship_<machine>
+--          IDENTIFIED WITH sha256_hash BY '<hash>'
+--          HOST IP '127.0.0.1', IP '::1', IP '100.64.0.0/10';
+--      GRANT INSERT ON ai.t3_threads TO t3_ship_<machine>;
+--
+-- 3. After the backfill: DROP USER t3_ship_<machine>; and move the env file aside.

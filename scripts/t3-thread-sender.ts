@@ -19,7 +19,7 @@
 import { Database } from "bun:sqlite";
 import { createHash } from "node:crypto";
 import { dlopen, FFIType } from "bun:ffi";
-import { closeSync, existsSync, fsyncSync, ftruncateSync, mkdirSync, openSync, readFileSync, renameSync, statSync, writeSync } from "node:fs";
+import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, statSync, writeFileSync, writeSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { extractThreadsFromDb, loadEnvFile, resolveEnvironmentId } from "./ship-t3-threads.ts";
@@ -216,8 +216,13 @@ export const syncStats = { fullFsyncs: 0 };
  * Single-instance lock: an exclusive flock(2) on `<state>.lock`, held on an open descriptor for the
  * sender's lifetime. The kernel drops it when the process exits however it exits (crash, kill,
  * reboot), so there is no stale lock to detect or take over, and two senders starting together
- * can't both win. The file holds the owner's pid for the error message only; it is never unlinked,
- * since unlinking a locked path would let a third sender lock a new file at the same path.
+ * can't both win. The lock file's content is never read; it is never unlinked, since unlinking a
+ * locked path would let a third sender lock a new file at the same path.
+ *
+ * The holder's pid, for the refusal message only, is published in `<state>.lock.pid` by writing a
+ * temp file and renaming it over: a reader sees a whole old or whole new pid. (Rewriting a file in
+ * place can't give that: on APFS a concurrent read can observe a half-applied truncate-and-write or
+ * overwrite, e.g. a stale "9999" and a new "26849" read back as "99999".)
  */
 export function acquireLock(lockPath: string): (() => void) & { fd: number } {
   mkdirSync(dirname(lockPath), { recursive: true, mode: 0o700 });
@@ -228,12 +233,13 @@ export function acquireLock(lockPath: string): (() => void) & { fd: number } {
     if (flock(fd, LOCK_EX | LOCK_NB) !== 0) {
       let owner = "";
       try {
-        owner = readFileSync(lockPath, "utf8").trim();
+        owner = readFileSync(`${lockPath}.pid`, "utf8").trim();
       } catch {}
       throw new Error(`another t3-thread-sender is running (pid ${owner || "unknown"}, lock ${lockPath})`);
     }
-    ftruncateSync(fd, 0);
-    writeSync(fd, String(process.pid));
+    const tmp = `${lockPath}.pid.${process.pid}.tmp`;
+    writeFileSync(tmp, String(process.pid), { mode: 0o600 });
+    renameSync(tmp, `${lockPath}.pid`);
   } catch (e) {
     closeSync(fd);
     throw e;
