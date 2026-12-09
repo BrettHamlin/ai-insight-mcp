@@ -140,7 +140,7 @@ Each T3 Code machine stores its thread lineage and provider session bindings loc
    `~/.t3/usage-host-id` is `atlas.local`) and a drifted label duplicates every thread.
 
 The per-machine `t3_ship_*` ClickHouse users were retired on 2026-12-09 (`DROP USER`), and their env
-files were removed. Every machine now writes through the ingest route below, with no ClickHouse
+files were moved aside as `ship-t3-threads.env.retired-20261209` (the passwords no longer work). Every machine now writes through the ingest route below, with no ClickHouse
 credentials on the clients.
 
 ## Continuous T3 thread ingest
