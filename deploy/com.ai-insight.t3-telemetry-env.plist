@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  LaunchAgent that sets T3CODE_TELEMETRY_HOST for GUI apps (T3 Code) at login on macOS,
+  so T3 Code sends telemetry events to the local t3-receiver (which writes ai.t3_events and
+  forwards to ingest.t3.codes).
+-->
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.ai-insight.t3-telemetry-env</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/bin/launchctl</string>
+    <string>setenv</string>
+    <string>T3CODE_TELEMETRY_HOST</string>
+    <string>http://127.0.0.1:8686</string>
+  </array>
+  <key>RunAtLoad</key>
+  <true/>
+</dict>
+</plist>

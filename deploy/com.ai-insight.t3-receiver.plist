@@ -1,0 +1,34 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  LaunchAgent for the local T3 Code telemetry receiver (scripts/t3-receiver.ts -> ai.t3_events).
+  Template: replace every placeholder with an ABSOLUTE path before installing:
+    __BUN__   output of `command -v bun`, e.g. /Users/you/.bun/bin/bun
+    __REPO__  checkout of ai-insight-mcp, e.g. /Users/you/Code/ai-insight-mcp
+    __HOME__  your home directory, e.g. /Users/you
+-->
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.ai-insight.t3-receiver</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>__BUN__</string>
+    <string>--env-file=__HOME__/.config/ai-insight-mcp/server.env</string>
+    <string>run</string>
+    <string>__REPO__/scripts/t3-receiver.ts</string>
+  </array>
+  <key>WorkingDirectory</key>
+  <string>__REPO__</string>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+  <key>ThrottleInterval</key>
+  <integer>10</integer>
+  <key>StandardOutPath</key>
+  <string>__HOME__/Library/Logs/t3-receiver.log</string>
+  <key>StandardErrorPath</key>
+  <string>__HOME__/Library/Logs/t3-receiver.err.log</string>
+</dict>
+</plist>

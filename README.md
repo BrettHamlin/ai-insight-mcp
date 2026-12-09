@@ -340,10 +340,10 @@ Use this when standing up `ai-insight` on an isolated machine (for example, a wo
 a shared network). Everything runs natively with ClickHouse + Bun + `launchd` (macOS) or `systemd`
 (glibc Linux, since `t3-thread-sender.ts` calls `flock` via `libc.so.6`) — no Docker required.
 
-> **Scope:** This standalone setup creates all `ai.*` tables and runs continuous T3 thread metadata
-> ingest (`ai.t3_threads` and `ai.t3_ingest_heartbeats`), so `describe_data`, `thread_tree`, and
-> read-only SQL queries over threads work immediately. `proxy_requests`, `t3_events`, and
-> `cliproxy_usage` remain empty unless you also run a local LLM proxy / telemetry collector.
+> **Scope:** This standalone setup creates all `ai.*` tables and runs:
+> - **T3 thread metadata ingest** (`scripts/t3-thread-sender.ts` → `ai.t3_threads`, `ai.t3_ingest_heartbeats`), powering `describe_data` and `thread_tree`.
+> - **T3 telemetry receiver** (`scripts/t3-receiver.ts` → `ai.t3_events`), powering `t3_activity` (turns, tokens, MCP tool calls, delegations — works out of the box with no proxy).
+> - **Optional proxy request shipper** (`scripts/proxy-shipper.ts` → `ai.proxy_requests`), powering `usage_summary`, `compare_models`, `search_prompts`, `get_conversation`, `find_corrections`, `context_waste`, `skill_outcomes`, and `skill_chains` if you run CLIProxyAPI locally with request logging enabled. `cliproxy_usage` is only for historical backfills.
 >
 > **Model Routing & Evals:** `t3_resolve_models` and `t3-eval-ledger` are 100% Git-backed and do not
 > require ClickHouse; see `t3-patcher/README.md` for Model Routing setup.
@@ -418,7 +418,7 @@ machine, do the following:
      ```sh
      "${CH_CLIENT[@]}" --multiquery < sql/t3_threads.sql
      "${CH_CLIENT[@]}" --multiquery < sql/t3_ingest.sql
-     "${CH_CLIENT[@]}" --query "GRANT INSERT, SELECT ON ai.t3_threads TO t3_ingest; GRANT INSERT, SELECT ON ai.t3_ingest_heartbeats TO t3_ingest;"
+     "${CH_CLIENT[@]}" --query "GRANT INSERT, SELECT ON ai.t3_threads TO t3_ingest; GRANT INSERT, SELECT ON ai.t3_ingest_heartbeats TO t3_ingest; GRANT INSERT ON ai.t3_events TO t3_ingest; GRANT INSERT ON ai.proxy_requests TO t3_ingest;"
      ```
 
 5. **Create `~/.config/ai-insight-mcp/server.env` (mode `0600`)**
@@ -443,6 +443,11 @@ machine, do the following:
      INGEST_TOKENS_SHA256={"<INGEST_HASH>":"<machine-label>"}
      INGEST_CH_USER=t3_ingest
      INGEST_CH_PASSWORD=<WR_PW>
+     DEFAULT_MACHINE=<machine-label>
+     # Optional (only if running proxy-shipper with a local CLIProxyAPI):
+     # LOG_DIR=/path/to/cliproxy/logs
+     # SHIPPED_DIR=/path/to/cliproxy/shipped
+     # PROXY_HOST=<machine-label>
      ```
 
 6. **Install and start the `ai-insight-mcp` service**
@@ -471,12 +476,36 @@ machine, do the following:
      - **macOS (`launchd`):** `mkdir -p ~/Library/LaunchAgents`, copy `deploy/com.ai-insight.t3-thread-sender.plist` to `~/Library/LaunchAgents/`, replace `__BUN__`, `__REPO__`, and `__HOME__` with absolute paths, then `launchctl bootstrap` and `launchctl enable` as shown under **Install: macOS (launchd)** above.
      - **Linux (`systemd`):** adapt `deploy/t3-thread-sender.service` (replace `__USER__`, `__REPO__`, `__BUN__`, and `__CONFIG__` with your local user and absolute paths) before installing to `/etc/systemd/system/` and enabling with `systemctl`.
 
-8. **Register `ai-insight` in T3 Code and verify end-to-end**
-   - Register the MCP server via `t3_mcp_server_update` (never edit `settings.json` directly):
-     - Name: `ai-insight`
-     - Transport: HTTP, URL `http://127.0.0.1:8687/mcp`
-     - Header: `Authorization: Bearer <MCP_TOKEN>`
-   - Verify ClickHouse auth, ingest freshness, and actual thread rows:
-     1. Call `describe_data` on `ai-insight` and confirm `t3_thread_ingest` shows `<machine-label>` with `ok: true` and `stale: false`.
-     2. Call `query` on `ai-insight` with `SELECT count() AS n FROM ai.t3_threads FINAL WHERE machine = '<machine-label>'` and confirm `n > 0` (matching local T3 threads, or call `thread_tree` on a known local thread id).
+8. **Start the local T3 telemetry receiver (`ai.t3_events`)**
+   - `scripts/t3-receiver.ts` reads `CH_URL`, `INGEST_CH_USER`, `INGEST_CH_PASSWORD`, and `DEFAULT_MACHINE` from `~/.config/ai-insight-mcp/server.env`, listens on `127.0.0.1:8686`, writes events to `ai.t3_events`, and forwards them to `https://ingest.t3.codes` (set `FORWARD_URL=off` in `server.env` to keep events local-only).
+   - **macOS (`launchd`):**
+     ```sh
+     mkdir -p ~/Library/LaunchAgents
+     cp deploy/com.ai-insight.t3-receiver.plist ~/Library/LaunchAgents/
+     # Replace __BUN__, __REPO__, and __HOME__ with absolute paths.
+     launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.ai-insight.t3-receiver.plist
+     launchctl enable gui/$(id -u)/com.ai-insight.t3-receiver
+
+     # Point T3 Code at the local receiver (for future logins + current session):
+     cp deploy/com.ai-insight.t3-telemetry-env.plist ~/Library/LaunchAgents/
+     launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.ai-insight.t3-telemetry-env.plist
+     launchctl setenv T3CODE_TELEMETRY_HOST http://127.0.0.1:8686
+     ```
+     Restart T3 Code once so it picks up `T3CODE_TELEMETRY_HOST`.
+   - **Linux:** run `bun --env-file=~/.config/ai-insight-mcp/server.env run scripts/t3-receiver.ts` as a `systemd` service and export `T3CODE_TELEMETRY_HOST=http://127.0.0.1:8686` in the environment that launches T3 Code.
+   - Verify: `curl -sf http://127.0.0.1:8686/healthz` returns `ok`.
+
+9. **(Optional) Start the CLIProxyAPI log shipper (`ai.proxy_requests`)**
+   - Only needed if you run CLIProxyAPI locally with `request-log: true` and want full prompt/response analytics (`search_prompts`, `compare_models`, `context_waste`, `find_corrections`, `skill_outcomes`, `skill_chains`).
+   - Set `LOG_DIR`, `SHIPPED_DIR`, and `PROXY_HOST=<machine-label>` in `~/.config/ai-insight-mcp/server.env`, then install `deploy/com.ai-insight.proxy-shipper.plist` on macOS (replacing `__BUN__`, `__REPO__`, `__HOME__`) or run `scripts/proxy-shipper.ts` under `systemd` on Linux.
+
+10. **Register `ai-insight` in T3 Code and verify end-to-end**
+    - Register the MCP server via `t3_mcp_server_update` (never edit `settings.json` directly):
+      - Name: `ai-insight`
+      - Transport: HTTP, URL `http://127.0.0.1:8687/mcp`
+      - Header: `Authorization: Bearer <MCP_TOKEN>`
+    - Verify ClickHouse auth, ingest freshness, and actual rows:
+      1. Call `describe_data` on `ai-insight` and confirm `t3_thread_ingest` shows `<machine-label>` with `ok: true` and `stale: false`.
+      2. Call `query` on `ai-insight` with `SELECT count() AS n FROM ai.t3_threads FINAL WHERE machine = '<machine-label>'` and confirm `n > 0` (matching local T3 threads, or call `thread_tree` on a known local thread id).
+      3. After restarting T3 Code and sending a turn, confirm `t3_activity` reports rows for `<machine-label>`.
 
