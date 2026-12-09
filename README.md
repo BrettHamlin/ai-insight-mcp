@@ -113,7 +113,7 @@ Each T3 Code machine stores its thread lineage and provider session bindings loc
    ```sh
    bun scripts/ship-t3-threads.ts --machine macbook-air --env-file ~/.config/ai-insight-mcp/ship-t3-threads.env
    ```
-   First ship (2026-12-09): omarchy 18 threads, macbook-air 626, mac-mini 4,722. Karen's Mac isn't linked to omarchy, so it isn't shipped.
+   First ship (2026-12-09): omarchy 18 threads, macbook-air 626. mac-mini (4,722 threads in its dry run) has its user and env file ready; its first ship is waiting on Brett's confirmation on the mini. Karen's Mac isn't linked to omarchy, so it isn't shipped.
 4. **Schedule periodic shipping (optional, e.g. every 5 minutes):**
    - **macOS (`launchd`):** add a LaunchAgent plist in `~/Library/LaunchAgents/com.ai-insight.ship-t3-threads.plist` with `StartInterval` `300` invoking `bun <repo>/scripts/ship-t3-threads.ts --env-file ~/.config/ai-insight-mcp/ship-t3-threads.env`, then `launchctl load -w <plist>`.
    - **Linux (`systemd` user timer on omarchy):** create `~/.config/systemd/user/ship-t3-threads.{service,timer}` (`OnUnitActiveSec=5m`, `ExecStart=/usr/bin/env bun /srv/stack/mcp/app/scripts/ship-t3-threads.ts --env-file %h/.config/ai-insight-mcp/ship-t3-threads.env`), then `systemctl --user enable --now ship-t3-threads.timer`.
