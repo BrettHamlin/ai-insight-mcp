@@ -137,18 +137,18 @@ const LAUNCHING_SKILL_RE = /Launching skill:\s*([A-Za-z0-9_:.-]+)/g;
 const RAW_SKILL_CALL_RE = /"name"\s*:\s*"Skill"\s*,\s*"input"\s*:\s*\{[^}]{0,250}"skill"\s*:\s*"([A-Za-z0-9_:.-]+)"/g;
 // Require SKILL.md to end at path/token boundary so SKILL.md.bak does not match; allow relative `skills/<name>/SKILL.md`.
 const SKILL_MD_PATH_RE = /(?:^|\/)skills\/([A-Za-z0-9_.-]+)\/SKILL\.md(?=$|[\s"'`),;:|&])/g;
-// Anchor shell reader commands to command start or shell operator; allow options (`--`, `-n '1,20p'`) and quoted paths.
+// Anchor shell reader commands to command start or shell operator; allow read-only options (`--`, `-n '1,20p'`) and quoted paths, excluding in-place `sed -i`.
 const SHELL_READ_SKILL_MD_RE =
-  /(?:^|[;&|\n]\s*)(?:cat|sed|head|tail|nl|bat|less)\s+(?:(?:--|-n\s*(?:'[^']*'|"[^"]*"|\d+)|-[A-Za-z0-9-]+(?:\s+(?:'[^']*'|"[^"]*"|\d+))?)\s+)*["']?(?:[^\s"'`;&|\n]*\/)?skills\/([A-Za-z0-9_.-]+)\/SKILL\.md(?=$|[\s"'`),;:|&])/g;
+  /(?:^|[;&|\n]\s*)(?:(?:cat|head|tail|nl|bat|less)\s+(?:(?:--|-n\s*(?:'[^']*'|"[^"]*"|\d+)|-[A-Za-z0-9-]+(?:\s+(?:'[^']*'|"[^"]*"|\d+))?)\s+)*|sed(?![^\n;|&]*\s-i(?:\b|[A-Za-z0-9.'"_-]))\s+(?:(?:--|-n\s*(?:'[^']*'|"[^"]*"|\d+)|-[A-Za-z0-9-]+(?:\s+(?:'[^']*'|"[^"]*"|\d+))?)\s+)*)["']?(?:[^\s"'`;&|\n]*\/)?skills\/([A-Za-z0-9_.-]+)\/SKILL\.md(?=$|[\s"'`),;:|&])/g;
 
-// ClickHouse RE2 patterns matching actual SKILL.md file/shell reads in both Anthropic tool_use and OpenAI JSON-encoded arguments.
+// ClickHouse RE2 patterns matching actual SKILL.md file/shell reads in both Anthropic tool_use and OpenAI JSON-encoded arguments (including double-escaped quotes `\\\"`).
 const CH_SKILL_MD_READ_RES = [
-  String.raw`(?:^|[;&|\n"]\s*)(?:cat|sed|head|tail|nl|bat|less)\s+(?:(?:--|-n\s*(?:'[^']*'|\\?"[^"\\]*\\?"|\d+)|-[A-Za-z0-9-]+)\s+)*\\?["']?(?:[^\s"'` +
+  String.raw`(?:^|[;&|\n"]\s*)(?:cat|sed|head|tail|nl|bat|less)\s+(?:(?:--|-n\s*(?:'[^']*'|\\*"[^"\\]*\\*"|\d+)|-[A-Za-z0-9-]+)\s+)*\\*["']?(?:[^\s"'` +
     "`" +
     String.raw`;\\|&\n]*\/)?skills\/[A-Za-z0-9_.-]+\/SKILL\.md(?:$|[\s"'` +
     "`" +
     String.raw`);|&\\])`,
-  String.raw`\\?"(?:file_path|path|Path|file|target_file)\\?"\s*:\s*\\?"[^"\\]*skills\/[A-Za-z0-9_.-]+\/SKILL\.md\\?"`,
+  String.raw`\\*"(?:file_path|path|Path|file|target_file)\\*"\s*:\s*\\*"[^"\\]*skills\/[A-Za-z0-9_.-]+\/SKILL\.md\\*"`,
 ];
 
 const DEFAULT_CONFIG_PATH = resolve(dirname(import.meta.dir), "skills.expect.json");
@@ -795,11 +795,18 @@ export function evaluateSessionChains(
         let dc = dBucket.children.get(ch.child);
         if (!dc) { dc = { called: 0, bypassed: 0, missing: 0 }; dBucket.children.set(ch.child, dc); }
 
-        // Check origin snapshot at index >= parentFirstIndex, plus strictly later non-prefix snapshots
-        // (guarding against pre-parent carry-over if parent was dropped in a branch/retry snapshot).
-        const preParentOriginCalls = originSnap.skillCalls.filter(
-          (ev) => (includeLow || ev.confidence === "high") && ev.skill === ch.child && ev.index < info.firstIndex,
-        );
+        // Collect pre-parent calls from ALL earlier snapshots (0..info.snapIdx-1) plus pre-parent calls in originSnap.
+        const preParentOriginCalls: SkillCallEvent[] = [];
+        for (let si = 0; si < info.snapIdx; si++) {
+          for (const ev of snapshots[si]!.skillCalls) {
+            if ((includeLow || ev.confidence === "high") && ev.skill === ch.child) preParentOriginCalls.push(ev);
+          }
+        }
+        for (const ev of originSnap.skillCalls) {
+          if ((includeLow || ev.confidence === "high") && ev.skill === ch.child && ev.index < info.firstIndex) {
+            preParentOriginCalls.push(ev);
+          }
+        }
 
         let childConfidence: SkillConfidence | null = null;
         for (const ev of originSnap.skillCalls) {
@@ -854,9 +861,15 @@ export function evaluateSessionChains(
         }
 
         const bypassKey = ch.customBypassKey ?? ch.child;
-        const preParentOriginBypasses = originSnap.bypassHits.filter(
-          (bh) => bh.child === bypassKey && bh.index < info.firstIndex,
-        );
+        const preParentOriginBypasses: BypassHitEvent[] = [];
+        for (let si = 0; si < info.snapIdx; si++) {
+          for (const bh of snapshots[si]!.bypassHits) {
+            if (bh.child === bypassKey) preParentOriginBypasses.push(bh);
+          }
+        }
+        for (const bh of originSnap.bypassHits) {
+          if (bh.child === bypassKey && bh.index < info.firstIndex) preParentOriginBypasses.push(bh);
+        }
 
         let bypassVia: string | null =
           originSnap.bypassHits.find((bh) => bh.child === bypassKey && bh.index >= info.firstIndex)?.label ?? null;
@@ -986,7 +999,7 @@ export function evaluateSessionChains(
   return enforceUtf8ByteCap(report, OUTPUT_BUDGET);
 }
 
-/** Ensure serialized JSON fits within `maxBytes` UTF-8 bytes even with multibyte model/session strings. */
+/** Ensure serialized JSON fits within `maxBytes` UTF-8 bytes even with multibyte strings and a single parent. */
 function enforceUtf8ByteCap(report: SkillChainsReport, maxBytes: number): SkillChainsReport {
   const utf8Size = (v: unknown) => Buffer.byteLength(JSON.stringify(v), "utf8");
   if (utf8Size(report) <= maxBytes) return report;
@@ -994,11 +1007,15 @@ function enforceUtf8ByteCap(report: SkillChainsReport, maxBytes: number): SkillC
   const shortenStrings = (cap: number) => {
     for (const p of report.parents) {
       for (const m of p.by_model) m.model = cut(m.model, cap);
-      for (const ex of p.example_sessions) ex.model = cut(ex.model, cap);
+      for (const ex of p.example_sessions) {
+        ex.model = cut(ex.model, cap);
+        ex.session_id = cut(ex.session_id, cap);
+        ex.trace_id = cut(ex.trace_id, cap);
+      }
       for (const ch of p.expected_children) {
-        for (const e of ch.examples.called) e.model = cut(e.model, cap);
-        for (const e of ch.examples.bypassed) e.model = cut(e.model, cap);
-        for (const e of ch.examples.missing) e.model = cut(e.model, cap);
+        for (const e of ch.examples.called) { e.model = cut(e.model, cap); e.session_id = cut(e.session_id, cap); e.trace_id = cut(e.trace_id, cap); }
+        for (const e of ch.examples.bypassed) { e.model = cut(e.model, cap); e.session_id = cut(e.session_id, cap); e.trace_id = cut(e.trace_id, cap); }
+        for (const e of ch.examples.missing) { e.model = cut(e.model, cap); e.session_id = cut(e.session_id, cap); e.trace_id = cut(e.trace_id, cap); }
       }
     }
   };
@@ -1022,6 +1039,24 @@ function enforceUtf8ByteCap(report: SkillChainsReport, maxBytes: number): SkillC
   }
   while (report.parents.length > 1 && utf8Size(report) > maxBytes) {
     report.parents.pop();
+  }
+  if (utf8Size(report) <= maxBytes) return report;
+  // Single-parent fallback: drop examples and shrink breakdowns until strictly <= maxBytes UTF-8 bytes.
+  for (const p of report.parents) {
+    p.example_sessions = [];
+    for (const ch of p.expected_children) {
+      ch.examples = { called: [], bypassed: [], missing: [] };
+    }
+    p.by_day = p.by_day.slice(-3);
+    p.by_model = p.by_model.slice(0, 3);
+  }
+  if (utf8Size(report) <= maxBytes) return report;
+  for (const p of report.parents) {
+    p.by_day = [];
+    p.by_model = [];
+    while (p.expected_children.length > 1 && utf8Size(report) > maxBytes) {
+      p.expected_children.pop();
+    }
   }
   return report;
 }
@@ -1067,8 +1102,8 @@ export function buildCandidateWhereSql(
     markers.push(`positionCaseInsensitive(request_body, ${lit(phrase)}) > 0`);
   }
   for (const sk of slashSkills) {
-    // Require quote/whitespace before `/<skill>` and non-path boundary after so `/skills/<skill>/SKILL.md` catalogs do not match.
-    const slashRe = `(?i)["\\s\\n\\r]/${escapeRegExp(sk)}(?:$|[\\s,.:;!?()"\\\\])`;
+    // Require quote, whitespace, or JSON-escaped `\n`/`\r` before `/<skill>` and non-path boundary after so `/skills/<skill>/SKILL.md` catalogs do not match.
+    const slashRe = `(?i)(?:["\\s\\n\\r]|\\\\[nr])/${escapeRegExp(sk)}(?:$|[\\s,.:;!?()"\\\\])`;
     markers.push(`(positionCaseInsensitive(request_body, ${lit(`/${sk}`)}) > 0 AND match(request_body, ${lit(slashRe)}))`);
   }
 
@@ -1083,12 +1118,33 @@ export function buildCandidateWhereSql(
 interface CandidateRow extends Row {
   sid: string;
   last_ts: string;
-  matched_earliest_trace: string;
-  matched_earliest_ts: string;
-  matched_richest_trace: string;
-  matched_richest_ts: string;
-  matched_latest_trace: string;
-  matched_latest_ts: string;
+  matched_points: Array<[string, number, string]>;
+}
+
+/** Pick compaction-era peaks plus final point from chronologically sorted `(ts, req_bytes, trace_id)` tuples (capped at 6). */
+function pickCompactionEraTraces(points: Array<[string, number, string]>): Array<{ id: string; ts: string }> {
+  if (!points.length) return [];
+  const sorted = [...points].sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
+  const picked: Array<{ id: string; ts: string }> = [];
+  const seen = new Set<string>();
+  const add = (ts: string, id: string) => {
+    if (id && !seen.has(id)) { seen.add(id); picked.push({ id, ts }); }
+  };
+
+  let peakBytes = Number(sorted[0]![1]);
+  for (let i = 1; i < sorted.length; i++) {
+    const curBytes = Number(sorted[i]![1]);
+    // Significant drop in Content-Length indicates compaction/branch: preserve the previous era's final trace.
+    if (curBytes < peakBytes) {
+      add(sorted[i - 1]![0], sorted[i - 1]![2]);
+      peakBytes = curBytes;
+    } else if (curBytes > peakBytes) {
+      peakBytes = curBytes;
+    }
+  }
+  const last = sorted[sorted.length - 1]!;
+  add(last[0], last[2]);
+  return picked.slice(-6);
 }
 
 interface SessionMetaRow extends Row {
@@ -1181,14 +1237,9 @@ export async function runSkillChains(
   const candidates = await ch.query<CandidateRow>(
     `SELECT sid,
         max(ts) AS last_ts,
-        argMin(trace_id, ts) AS matched_earliest_trace,
-        min(ts) AS matched_earliest_ts,
-        argMax(trace_id, (NOT is_error, req_bytes, ts)) AS matched_richest_trace,
-        argMax(ts, (NOT is_error, req_bytes, ts)) AS matched_richest_ts,
-        argMax(trace_id, (NOT is_error, ts)) AS matched_latest_trace,
-        argMax(ts, (NOT is_error, ts)) AS matched_latest_ts
+        groupArray(500)((toString(ts), req_bytes, trace_id)) AS matched_points
       FROM (
-        SELECT ts, trace_id, is_error, ${REQ_BYTES} AS req_bytes, ${SESSION_EXPR} AS sid
+        SELECT ts, trace_id, ${REQ_BYTES} AS req_bytes, ${SESSION_EXPR} AS sid
         FROM proxy_requests
         WHERE ${RANGE_WHERE} AND client != 'google-genai-sdk' AND ${preWhere}
       )
@@ -1230,10 +1281,8 @@ export async function runSkillChains(
       add(m.richest_trace, m.richest_ts);
       add(m.latest_trace, m.latest_ts);
     }
-    if (c) {
-      add(c.matched_earliest_trace, c.matched_earliest_ts);
-      add(c.matched_richest_trace, c.matched_richest_ts);
-      add(c.matched_latest_trace, c.matched_latest_ts);
+    if (c && Array.isArray(c.matched_points)) {
+      for (const pt of pickCompactionEraTraces(c.matched_points)) add(pt.id, pt.ts);
     }
     return [...seen.entries()]
       .map(([id, ts]) => ({ id, ts }))

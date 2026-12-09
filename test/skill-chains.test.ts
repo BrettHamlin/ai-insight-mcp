@@ -22,15 +22,15 @@ const TEST_CONFIG: SkillExpectConfig = {
   bypass_patterns: {
     "file-pr": [
       {
-        label: "gh pr create",
-        target: "exec",
-        regex: "\\bgh\\s+pr\\s+create\\b(?![^\\n;|&]*(?:^|\\s)(?:--help|-h)(?:$|[\\s;|&)]))",
+        "label": "gh pr create",
+        "target": "exec",
+        "regex": "\\bgh\\s+pr\\s+create\\b(?![^\\n;|&]*(?:^|\\s)[\"']?(?:--help|-h)[\"']?(?:$|[\\s;|&)]))"
       },
       {
-        label: "gh api pulls",
-        target: "exec",
-        regex:
-          "\\bgh\\s+api\\b(?![^\\n;|&]*(?:-X\\s*|--method(?:=|\\s+))(?:GET|PUT|PATCH|DELETE|HEAD)\\b)[^\\n;|&]*(?:(?:-X\\s*POST|--method(?:=|\\s+)POST|\\s-[fF]\\s|--(?:raw-)?field\\b|--input\\b)[^\\n;|&]*repos/[^\\s\"'`/]+/[^\\s\"'`/]+/pulls(?=$|[\\s\"'`?;&|])|repos/[^\\s\"'`/]+/[^\\s\"'`/]+/pulls(?=$|[\\s\"'`?;&|])[^\\n;|&]*(?:-X\\s*POST|--method(?:=|\\s+)POST|\\s-[fF]\\s|--(?:raw-)?field\\b|--input\\b))",
+        "label": "gh api pulls",
+        "target": "exec",
+        "regex":
+          "\\bgh\\s+api\\b(?![^\\n;|&]*(?:-X\\s*|--method(?:=|\\s+))[\"']?(?:GET|PUT|PATCH|DELETE|HEAD)[\"']?\\b)[^\\n;|&]*(?:(?:-X\\s*[\"']?POST[\"']?|--method(?:=|\\s+)[\"']?POST[\"']?|\\s-[fF]\\s|--(?:raw-)?field\\b|--input\\b)[^\\n;|&]*repos/[^\\s\"'`/]+/[^\\s\"'`/]+/pulls(?=$|[\\s\"'`?;&|)])|repos/[^\\s\"'`/]+/[^\\s\"'`/]+/pulls(?=$|[\\s\"'`?;&|)])[^\\n;|&]*(?:-X\\s*[\"']?POST[\"']?|--method(?:=|\\s+)[\"']?POST[\"']?|\\s-[fF]\\s|--(?:raw-)?field\\b|--input\\b))"
       },
       { label: "pull_request_create", target: "tool_name", regex: "(?:^|[_:])pull_request_create$" },
     ],
@@ -105,9 +105,10 @@ test("skill_chains: extraction, declared/auto precedence, called/bypassed/missin
       messages: [
         { role: "user", content: "please inspect why Launching skill: full-send appeared" },
         { role: "assistant", content: [{ type: "tool_use", name: "Write", input: { content: "gh pr create" } }] },
-        { role: "assistant", content: [{ type: "tool_use", name: "Bash", input: { command: "gh pr create --help; true" } }] },
-        { role: "assistant", content: [{ type: "tool_use", name: "Bash", input: { command: "gh api -X GET repos/o/r/pulls -f state=open" } }] },
+        { role: "assistant", content: [{ type: "tool_use", name: "Bash", input: { command: "gh pr create '--help'; true" } }] },
+        { role: "assistant", content: [{ type: "tool_use", name: "Bash", input: { command: "gh api --method='GET' repos/o/r/pulls -f state=open" } }] },
         { role: "assistant", content: [{ type: "tool_use", name: "Bash", input: { command: "gh api repos/o/r/pulls/123/reviews -X POST" } }] },
+        { role: "assistant", content: [{ type: "tool_use", name: "Bash", input: { command: "sed -i -e 's/foo/bar/' /home/u/.codex/skills/full-send/SKILL.md" } }] },
         { role: "assistant", content: [{ type: "tool_use", name: "Bash", input: { command: `echo "cat ~/.codex/skills/file-pr/SKILL.md"` } }] },
         { role: "assistant", content: [{ type: "tool_use", name: "Read", input: { file_path: "/x/skills/file-pr/SKILL.md.bak" } }] },
       ],
@@ -117,11 +118,11 @@ test("skill_chains: extraction, declared/auto precedence, called/bypassed/missin
   expect(noiseSignals.skillCalls).toEqual([]);
   expect(noiseSignals.bypassHits).toEqual([]);
 
-  // Verify POST `gh api repos/o/r/pulls -f title=hi`, relative path, quoted path, and `--` option all match.
+  // Verify POST `url=$(gh api -X POST repos/o/r/pulls)`, relative path, quoted path, and `--` option all match.
   const postAndReads = extractSessionSignals(
     JSON.stringify({
       messages: [
-        { role: "assistant", content: [{ type: "tool_use", name: "Bash", input: { command: `cat skills/file-pr/SKILL.md && cat "/home/u/.codex/skills/takeover/SKILL.md" && cat -- /home/u/.codex/skills/babysit-pr/SKILL.md && gh api repos/o/r/pulls -f title=hi` } }] },
+        { role: "assistant", content: [{ type: "tool_use", name: "Bash", input: { command: `cat skills/file-pr/SKILL.md && cat "/home/u/.codex/skills/takeover/SKILL.md" && cat -- /home/u/.codex/skills/babysit-pr/SKILL.md && url=$(gh api -X POST repos/o/r/pulls)` } }] },
       ],
     }),
     TEST_CONFIG,
@@ -262,10 +263,10 @@ test("skill_chains: extraction, declared/auto precedence, called/bypassed/missin
   const report = evaluateSessionChains(sessions, TEST_CONFIG, { range: rg });
   expect(Buffer.byteLength(fit(report), "utf8")).toBeLessThanOrEqual(24_000); // the 24 KB budget is the requirement
 
-  // Multibyte stress check: 15 models with 4-byte emoji names still stay <= 24,000 UTF-8 bytes.
+  // Multibyte stress check: 15 sessions with 4-byte emoji session/model/trace strings still stay <= 24,000 UTF-8 bytes even with 1 parent.
   const multiByteSessions: AnalyzedSession[] = Array.from({ length: 15 }, (_, i) => ({
-    session_id: `mb-${i}`,
-    trace_id: `tr-mb-${i}`,
+    session_id: `${"🔥".repeat(250)}-${i}`,
+    trace_id: `${"✨".repeat(250)}-${i}`,
     client: "claude-cli",
     model: `${"🚀".repeat(250)}-${i}`,
     day: `2026-12-${String((i % 9) + 1).padStart(2, "0")}`,
@@ -380,24 +381,23 @@ test("skill_chains: extraction, declared/auto precedence, called/bypassed/missin
   // 9. SQL pre-filter uses cheap position() checks, guards `/full-send` against `/skills/full-send/SKILL.md` catalogs, and narrows on skill filter.
   const preFiltered = buildCandidateWhereSql(TEST_CONFIG, { skillFilter: "full-send", includeLowConfidence: false });
   expect(preFiltered).toBe(
-    `(position(request_body, '"name":"Skill"') > 0 OR position(request_body, 'Launching skill: ') > 0 OR positionCaseInsensitive(request_body, 'full send') > 0 OR (positionCaseInsensitive(request_body, '/full-send') > 0 AND match(request_body, '(?i)["\\\\s\\\\n\\\\r]/full-send(?:$|[\\\\s,.:;!?()"\\\\\\\\])'))) AND (positionCaseInsensitive(request_body, 'full-send') > 0 OR positionCaseInsensitive(request_body, 'full send') > 0)`,
+    `(position(request_body, '"name":"Skill"') > 0 OR position(request_body, 'Launching skill: ') > 0 OR positionCaseInsensitive(request_body, 'full send') > 0 OR (positionCaseInsensitive(request_body, '/full-send') > 0 AND match(request_body, '(?i)(?:["\\\\s\\\\n\\\\r]|\\\\\\\\[nr])/full-send(?:$|[\\\\s,.:;!?()"\\\\\\\\])'))) AND (positionCaseInsensitive(request_body, 'full-send') > 0 OR positionCaseInsensitive(request_body, 'full send') > 0)`,
   );
 
-  // 10. runSkillChains wires matched_earliest/richest/latest traces, ChildSessionResolver, and streaming mapRow end-to-end.
+  // 10. runSkillChains wires compaction-era matched_points, ChildSessionResolver, and streaming mapRow end-to-end.
   const executedSql: string[] = [];
   const fakeCh = {
     async query(sql: string, _params: unknown, opts?: { mapRow?: (r: Record<string, unknown>) => Record<string, unknown> }) {
       executedSql.push(sql);
-      if (sql.includes("matched_latest_trace")) {
+      if (sql.includes("matched_points")) {
         return [{
           sid: "parent-1",
           last_ts: "2026-12-08 12:00:00.000",
-          matched_earliest_trace: "tr-p0",
-          matched_earliest_ts: "2026-12-08 11:00:00.000",
-          matched_richest_trace: "tr-p0",
-          matched_richest_ts: "2026-12-08 11:00:00.000",
-          matched_latest_trace: "tr-p1",
-          matched_latest_ts: "2026-12-08 11:30:00.000",
+          matched_points: [
+            ["2026-12-08 11:00:00.000", 900_000, "tr-p0"],
+            ["2026-12-08 11:30:00.000", 400_000, "tr-p1"],
+            ["2026-12-08 11:50:00.000", 150_000, "tr-p2"],
+          ],
         }];
       }
       if (sql.includes("richest_trace")) {
@@ -407,10 +407,10 @@ test("skill_chains: extraction, declared/auto precedence, called/bypassed/missin
         ];
       }
       const rawRows = [
-        // Largest trace has an unrelated skill; intermediate matched_latest_trace has /full-send; latest trace is compacted.
+        // Era 1 (largest): unrelated skill; Era 2 (middle compaction peak): /full-send; Era 3 (latest): unrelated skill.
         { trace_id: "tr-p0", request_body: JSON.stringify({ messages: [{ role: "assistant", content: [{ type: "tool_use", id: "u0", name: "Skill", input: { skill: "takeover" } }] }] }) },
-        { trace_id: "tr-p1", request_body: JSON.stringify({ messages: [{ role: "user", content: "/full-send please" }] }) },
-        { trace_id: "tr-p2", request_body: JSON.stringify({ messages: [{ role: "user", content: "compacted follow-up" }] }) },
+        { trace_id: "tr-p1", request_body: JSON.stringify({ messages: [{ role: "user", content: "\n/full-send please" }] }) },
+        { trace_id: "tr-p2", request_body: JSON.stringify({ messages: [{ role: "assistant", content: [{ type: "tool_use", id: "u2", name: "Skill", input: { skill: "takeover" } }] }] }) },
         { trace_id: "tr-c1", request_body: JSON.stringify({ messages: [{ role: "assistant", content: [{ type: "tool_use", id: "c1", name: "Skill", input: { skill: "file-pr" } }] }] }) },
       ];
       return opts?.mapRow ? rawRows.map((r) => opts.mapRow!(r)) : rawRows;
