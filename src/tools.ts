@@ -15,6 +15,7 @@ import {
   mergeTopSessions,
 } from "./gemini-sessions.ts";
 import { MAX_QUERY_ROWS, OUTPUT_BUDGET, STRING_CAP, capStrings, cut, range, validateReadOnlySql } from "./util.ts";
+import { threadTreeTool } from "./thread-tree.ts";
 
 export interface ToolDef {
   name: string;
@@ -499,4 +500,4 @@ const skillOutcomes: ToolDef = {
   },
 };
 
-export const TOOLS: ToolDef[] = [describeData, query, getRequest, searchPrompts, getConversation, usageSummary, errors, t3Activity, findCorrections, compareModels, contextWaste, skillOutcomes];
+export const TOOLS: ToolDef[] = [describeData, query, getRequest, searchPrompts, getConversation, usageSummary, errors, t3Activity, findCorrections, compareModels, contextWaste, skillOutcomes, threadTreeTool];
