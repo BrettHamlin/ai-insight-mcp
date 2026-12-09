@@ -651,6 +651,21 @@ export async function assertSkillChains(): Promise<void> {
   expect(arbiter.parents[0]!.expected_children[0]!.missing).toBe(1);
   expect(arbiter.parents[0]!.expected_children[0]!.examples.bypassed.map((e) => e.session_id)).toEqual(["p-arb-late"]);
   expect(arbiter.parents[0]!.expected_children[0]!.examples.missing.map((e) => e.session_id)).toEqual(["p-arb-early"]);
+  // 10a''. When a request-side marker comes first (the user's "Full send" prompt at 11:00, before the 12:00 response that
+  //   makes the Skill call), the start is the earlier request time: a child `gh pr create` at 11:30 is bypassed.
+  const reqFirst: FakeRequest[] = [
+    { sid: "p-req-first", ts: "2026-12-08 11:00:00.000", bytes: 100_000, trace_id: "p-req-first-1100", body: JSON.stringify({ messages: [{ role: "user", content: "Full send, ship it" }] }) },
+    { sid: "p-req-first", ts: "2026-12-08 12:00:00.000", bytes: 120_000, trace_id: "p-req-first-1200", evidence: false, body: JSON.stringify({ messages: [{ role: "user", content: "go" }] }), response: sseSkillCall("p-req-first-fs", "full-send") },
+  ];
+  const a2 = fakeSkillChainsCh(["p-req-first"], [...reqFirst, ghAt("c-req-first", "2026-12-08 11:30:00.000", "t-req-first")]);
+  const reqFirstRes = await runSkillChains(
+    a2.ch,
+    { from: "2026-12-01T00:00:00Z", to: "2026-12-09T00:00:00Z", skill: "full-send" },
+    { config: TEST_CONFIG, resolveChildSessions: async () => new Map([["p-req-first", ["c-req-first"]]]) },
+  );
+  expect(a2.starts).toEqual([{ "p-req-first": { "resp:full-send": "2026-12-08 12:00:00.000", "req:full-send": "2026-12-08 11:00:00.000" } }]);
+  expect([reqFirstRes.parents[0]!.expected_children[0]!.bypassed, reqFirstRes.parents[0]!.expected_children[0]!.missing]).toEqual([1, 0]);
+
   // Request-side markers: a declared trigger at the start of a user prompt (after a T3 banner) and a Launching marker.
   const fsStart = parentStartPatterns("full-send", TEST_CONFIG, false);
   const anyMatch = (pats: { needle: string; re: string }[], body: string) =>

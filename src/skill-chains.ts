@@ -1671,8 +1671,11 @@ async function fetchParentStarts(
   for (const r of rows) {
     const starts: Record<string, string> = {};
     for (const sk of skills) {
-      const t = r[`resp:${sk}`] ?? r[`req:${sk}`];
-      if (t != null && String(t) !== "") starts[sk] = String(t);
+      // The first event is the earlier of the first response that makes the call and the first request
+      // that carries a marker (a trigger in a user prompt, "Launching skill:", or the call in history).
+      // Timestamps are fixed-width 'YYYY-MM-DD hh:mm:ss.sss', so string order is time order.
+      const times = [r[`resp:${sk}`], r[`req:${sk}`]].filter((x) => x != null && String(x) !== "").map(String).sort();
+      if (times.length) starts[sk] = times[0]!;
     }
     out.set(String(r.sid), starts);
   }
