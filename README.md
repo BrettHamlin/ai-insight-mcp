@@ -287,17 +287,24 @@ journalctl -u t3-thread-sender -f
 
 Stop the sender, update the checkout, then start it, so the old and new code never run at once:
 
+Senders from before the `flock` lock (PR #5) used a pid file at the same path, which the new lock
+doesn't see, so moving from one to the other also deletes `<state>.lock` while the sender is
+stopped (the `rm` lines below; harmless afterwards). Each step runs only if the one before it
+succeeded:
+
 ```sh
 # macOS
-launchctl bootout gui/$(id -u)/com.ai-insight.t3-thread-sender
-git -C ~/.local/share/ai-insight-mcp fetch -q && git -C ~/.local/share/ai-insight-mcp checkout -q --detach origin/main
-launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.ai-insight.t3-thread-sender.plist
-# omarchy: sudo systemctl stop t3-thread-sender; deploy/deploy.sh main; sudo systemctl start t3-thread-sender
+launchctl bootout gui/$(id -u)/com.ai-insight.t3-thread-sender &&
+  git -C ~/.local/share/ai-insight-mcp fetch -q &&
+  git -C ~/.local/share/ai-insight-mcp checkout -q --detach origin/main &&
+  rm -f ~/.config/ai-insight-mcp/t3-sender-state.json.lock &&
+  launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.ai-insight.t3-thread-sender.plist
+# omarchy
+sudo systemctl stop t3-thread-sender &&
+  /srv/stack/mcp/app/deploy/deploy.sh main &&
+  rm -f ~/.config/ai-insight-mcp/t3-sender-state.json.lock &&
+  sudo systemctl start t3-thread-sender
 ```
-
-Senders from before the `flock` lock (PR #5) used a pid file at the same path, which the new lock
-doesn't see. When moving from one to the other, also delete `<state>.lock` while the sender is
-stopped.
 
 ### Rotating a machine's token
 

@@ -345,7 +345,7 @@ export class T3Sender {
     const ident = fileIdent(this.cfg.dbPath);
     if (ident === this.dbIdent) return;
     this.close();
-    this.log(JSON.stringify({ event: "reopen", reason: ident === null ? "database file missing" : "database file replaced or rewritten" }));
+    this.log(JSON.stringify({ event: "reopen", reason: ident === null ? "database file missing or unreadable" : "database file replaced or rewritten" }));
   }
 
   /** PRAGMA data_version: changes whenever another connection commits to the database. */
@@ -417,10 +417,10 @@ export class T3Sender {
    * space-free path to its file name. URLs (the ingest URL in a transport error) are left whole.
    */
   private sanitize(msg: string): string {
-    // http(s) URLs first, whole, so no path substitution below can reach into one. (A file:// URL
-    // is a local path and is cleaned like one.)
+    // URLs first, whole, so no path substitution below can reach into one. (A file:// URL is a
+    // local path and is cleaned like one.)
     return msg
-      .split(/(https?:\/\/\S+)/i)
+      .split(/((?<![a-z0-9+.-])(?!file:)[a-z][a-z0-9+.-]*:\/\/\S+)/i)
       .map((part, i) => (i % 2 ? part : this.sanitizePaths(part)))
       .join("");
   }

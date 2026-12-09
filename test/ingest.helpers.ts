@@ -940,6 +940,8 @@ export async function assertIngest(): Promise<void> {
     expect(sanitize14(`fetch ${overlapUrl} failed; see ${cfg2.statePath}`)).toBe(`fetch ${overlapUrl} failed; see state.json`);
     // ...but a file:// URL is a local path and is cleaned like one.
     expect(sanitize14("open file:///Users/someone/private/notes.db failed")).toBe("open file://notes.db failed");
+    // ...and other schemes stay whole too.
+    expect(sanitize14("proxy ftp://host/dir/payload refused")).toBe("proxy ftp://host/dir/payload refused");
     expect(airBeats().slice(beatsH).map((h) => [h.ok, h.error, h.rows_received])).toEqual([[1, "", 1]]);
     expect(ch.latest("macbook-air", "t-root")!.title).toBe("Restored backup edit");
     // PR #6 round 1: a database that disappears under the open connection logs "missing", not "replaced".
@@ -947,7 +949,7 @@ export async function assertIngest(): Promise<void> {
     renameSync(cfg2.dbPath, aside);
     now += 10_000;
     await s14.tick();
-    expect(logs14.map((l) => JSON.parse(l)).filter((l) => l.event === "reopen").map((l) => l.reason)).toEqual(["database file replaced or rewritten", "database file missing"]);
+    expect(logs14.map((l) => JSON.parse(l)).filter((l) => l.event === "reopen").map((l) => l.reason)).toEqual(["database file replaced or rewritten", "database file missing or unreadable"]);
     renameSync(aside, cfg2.dbPath);
     s14.close();
 
@@ -1110,7 +1112,7 @@ export async function assertIngest(): Promise<void> {
     const release = acquireLock(lockPath);
     expect(readFileSync(lockPath, "utf8")).toBe(String(process.pid));
     // PR #6 round 1 (Grok): the lock descriptor is close-on-exec, so no child can inherit the lock.
-    expect(fdFlags(release.fd) & 1).toBe(1);
+    expect(fdFlags(release.fd)).toBe(1); // exactly FD_CLOEXEC (a failed call would be -1)
     expect(() => acquireLock(lockPath)).toThrow(`another t3-thread-sender is running (pid ${process.pid}, lock ${lockPath})`);
     const envPath = join(dir, "t3-sender.env");
     writeFileSync(envPath, `INGEST_URL=http://127.0.0.1:9/ingest/t3-threads\nINGEST_TOKEN=${AIR_TOKEN}\nT3_DB_PATH=${dbPath}\nSTATE_PATH=${cfg.statePath}\n`);
