@@ -32,7 +32,7 @@ FROM (SELECT *, sum(brk) OVER (PARTITION BY client, sid0 ORDER BY ts ROWS UNBOUN
 
 /** Longest piece of `text` that JSON encodes unchanged, for a cheap raw-body prefilter. */
 export function jsonSafeToken(text: string): string {
-  const parts = text.split(/[^A-Za-z0-9 _.,:;!?()\[\]{}=+*%$@^|~`'-]/).sort((a, b) => b.length - a.length);
+  const parts = text.split(/[^A-Za-z0-9 _.,:;!?()\[\]{}=+*%$@^|~`-]/).sort((a, b) => b.length - a.length);
   return parts[0] ?? "";
 }
 
@@ -107,8 +107,11 @@ const query: ToolDef = {
     // Keep whole rows up to the output budget so the counts below are exact.
     const kept: unknown[] = [];
     let size = 0;
-    for (const r of rows.slice(0, MAX_QUERY_ROWS)) {
-      const n = JSON.stringify(r).length + 1;
+    for (let r of rows.slice(0, MAX_QUERY_ROWS)) {
+      let n = JSON.stringify(r).length + 1;
+      // A single row wider than the budget (many columns): cut its strings harder.
+      if (!kept.length && n > OUTPUT_BUDGET - 400) { r = capStrings(r, 120) as Row; n = JSON.stringify(r).length + 1; }
+      if (!kept.length && n > OUTPUT_BUDGET - 400) throw new Error("a single row is too wide to return; select fewer columns");
       if (size + n > OUTPUT_BUDGET - 400 && kept.length) break;
       kept.push(r);
       size += n;
@@ -215,22 +218,19 @@ const getConversation: ToolDef = {
       FROM proxy_requests WHERE ${where}`, params);
     const st = stats[0];
     if (!st || Number(st.requests) === 0) throw new Error(`no requests for session ${sid}`);
-    // Latest successful multi-message request: after compaction it holds the summary plus newer turns,
-    // and it skips one-message sidecar requests (titles, branch names). Falls back to the latest request.
+    // Latest successful request (falls back to the latest request in an error-only session).
     const latest = await ch.query(`SELECT trace_id FROM proxy_requests WHERE ${where}
-        ORDER BY NOT is_error DESC, JSONLength(request_body, ${MSG_KEY}) > 1 DESC, ts DESC LIMIT 1`, params);
+        ORDER BY NOT is_error DESC, ts DESC LIMIT 1`, params);
     const r = await fetchRequest(ch, String(latest[0]?.trace_id ?? st.richest));
     let turns = conversation(String(r.request_body ?? ""));
     const ans = answerText(String(r.response_body ?? ""));
     if (ans) turns.push({ role: "assistant", text: ans });
-    // If an earlier request held more history (the session was compacted since), put it first.
+    // The latest request holds fewer messages than an earlier one (compaction or a model switch): show both, nothing lost.
     let compacted_from: unknown = null;
     if (st.richest && st.richest !== r.trace_id) {
       const old = conversation(String((await fetchRequest(ch, String(st.richest))).request_body ?? ""));
-      if (old.length > turns.length) {
-        compacted_from = st.richest;
-        turns = [...old, { role: "assistant", text: "[context compacted; later turns follow]" }, ...turns];
-      }
+      compacted_from = st.richest;
+      turns = [...old, { role: "assistant", text: "[earlier history above; the session's latest request (after compaction or a model switch) follows]" }, ...turns];
     }
     const { richest: _r, ...rest } = st;
     return { session_id: sid, ...rest, rebuilt_from_trace: r.trace_id, compacted_from, total_turns: turns.length, ...pageOf(turns, page, page_size) };
@@ -301,11 +301,14 @@ function turnStarts(extra = ""): string {
 }
 
 /** One scan: per model, user turns, corrections, and the correction rows themselves (rare, so collected whole). */
+/** One scan: per model, distinct user turns, corrections, and the newest distinct correction rows. */
 async function correctionStats(ch: ClickHouse, rg: { from: string; to: string }) {
-  return ch.query(`SELECT model, uniqExact(sid, cityHash64(u)) user_turns,
-      uniqExactIf((sid, cityHash64(u)), is_corr) corrections,
-      groupArraySortedIf(300)((-toUnixTimestamp64Milli(ts), toString(ts), trace_id, client, sid, substringUTF8(u, 1, 400), toString(cityHash64(u))), is_corr) hits
-    FROM (SELECT *, match(u, ${lit(CORRECTION_RE)}) AS is_corr FROM (${turnStarts()})) GROUP BY model ORDER BY user_turns DESC LIMIT 500`, rg);
+  return ch.query(`SELECT model, count() user_turns, countIf(is_corr) corrections,
+      groupArraySortedIf(300)((-toUnixTimestamp64Milli(last_ts), toString(last_ts), last_trace, client, sid, substringUTF8(u, 1, 400), toString(h)), is_corr) hits
+    FROM (SELECT model, sid, cityHash64(u) AS h, any(u) AS u, max(ts) AS last_ts, argMax(trace_id, ts) AS last_trace, any(client) AS client,
+            max(match(u, ${lit(CORRECTION_RE)})) AS is_corr
+          FROM (${turnStarts()}) GROUP BY model, sid, h)
+    GROUP BY model ORDER BY user_turns DESC LIMIT 500`, rg);
 }
 
 const findCorrections: ToolDef = {
@@ -384,9 +387,13 @@ const contextWaste: ToolDef = {
   },
 };
 
-const SKILL_EXPR = `arrayDistinct(arrayConcat(
-    extractAll(request_body, 'Launching skill: ([A-Za-z0-9_:.-]+)'),
-    extractAll(request_body, '(?:cat|sed|head|nl|bat|less|Read)[^"\\\\n]{0,80}?/skills/([A-Za-z0-9_.-]+)/SKILL\\\\.md')))`;
+/** Skill loads only: Claude's "Launching skill:", a shell read of a SKILL.md, or a Read tool call on one (not catalog listings). */
+const SKILL_LOAD_RES = [
+  String.raw`Launching skill: ([A-Za-z0-9_:.-]+)`,
+  String.raw`(?:\bcat|\bsed -n '[^']*'|\bhead(?: -n ?\d+)?|\bnl -ba) +[^ "\\]*/skills/([A-Za-z0-9_.-]+)/SKILL\.md`,
+  String.raw`"file_path":\s*"[^"]*/skills/([A-Za-z0-9_.-]+)/SKILL\.md"`,
+];
+const SKILL_EXPR = `arrayDistinct(arrayConcat(${SKILL_LOAD_RES.map((re) => `extractAll(request_body, ${lit(re)})`).join(", ")}))`;
 
 const skillOutcomes: ToolDef = {
   name: "skill_outcomes",

@@ -57,7 +57,7 @@ export class ClickHouse {
         body: sql,
         signal: ctrl.signal,
       });
-      if (!res.ok) throw new ChError(cleanChError((await res.text()).slice(0, 4000)), res.status);
+      if (!res.ok) throw new ChError(cleanChError(await readPrefix(res, 4000, ctrl)), res.status);
       // Parse JSONEachRow line by line so only one raw row is held at a time;
       // `mapRow` (e.g. string cutting) shrinks each row before it is kept.
       const onLine = (line: string) => {
@@ -107,4 +107,20 @@ function cleanChError(text: string): string {
 /** ClickHouse parses HTTP query parameters as escaped text: escape backslash, tab, newline, CR. */
 export function escapeParam(v: string): string {
   return v.replace(/\\/g, "\\\\").replace(/\t/g, "\\t").replace(/\n/g, "\\n").replace(/\r/g, "\\r");
+}
+
+/** Read at most `max` bytes of a response body, then abort the rest. */
+async function readPrefix(res: Response, max: number, ctrl: AbortController): Promise<string> {
+  if (!res.body) return "";
+  const reader = res.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  while (total < max) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    chunks.push(value);
+    total += value.byteLength;
+  }
+  if (total >= max) ctrl.abort();
+  return Buffer.concat(chunks).toString("utf8").slice(0, max);
 }

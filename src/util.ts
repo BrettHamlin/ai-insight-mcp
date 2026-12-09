@@ -6,8 +6,12 @@ export const MAX_QUERY_ROWS = 200;
 
 /** Cut a string to `cap` chars, adding a marker that says how much was dropped. */
 export function cut(s: string, cap = STRING_CAP): string {
-  if (s.length <= cap) return s;
-  return `${s.slice(0, cap)}…[truncated ${s.length - cap} chars]`;
+  // A string cut earlier carries its marker; keep the total omitted count right if cut again.
+  const m = /…\[truncated (\d+) chars\]$/.exec(s);
+  const prior = m ? Number(m[1]) : 0;
+  const body = m ? s.slice(0, m.index) : s;
+  if (body.length <= cap) return s;
+  return `${body.slice(0, cap)}…[truncated ${body.length - cap + prior} chars]`;
 }
 
 export function capStrings(v: unknown, cap: number): unknown {
@@ -78,24 +82,28 @@ function largestArray(v: unknown, path = "$"): { arr: unknown[]; path: string } 
  * one left-to-right pass, so keyword and `;` checks only see real SQL tokens.
  */
 export function stripSqlNoise(sql: string): string {
+  // Length-preserving: every comment/literal char becomes a space (quotes kept),
+  // so indexes in the result map 1:1 onto the input.
   let out = "";
   let i = 0;
+  const blank = (from: number, to: number) => " ".repeat(to - from);
   while (i < sql.length) {
     const c = sql[i]!;
     const two = sql.slice(i, i + 2);
     if (two === "--" || two === "//" || c === "#") {
       const j = sql.indexOf("\n", i);
-      i = j < 0 ? sql.length : j;
-      out += " ";
+      const end = j < 0 ? sql.length : j;
+      out += blank(i, end);
+      i = end;
     } else if (two === "/*") {
       const j = sql.indexOf("*/", i + 2);
-      i = j < 0 ? sql.length : j + 2;
-      out += " ";
+      const end = j < 0 ? sql.length : j + 2;
+      out += blank(i, end);
+      i = end;
     } else if (two === "$$") {
-      // ClickHouse heredoc string: $$ ... $$
       const j = sql.indexOf("$$", i + 2);
       if (j < 0) throw new Error("unterminated $$ string in SQL");
-      out += "''";
+      out += "''" + blank(i + 2, j + 2);
       i = j + 2;
     } else if (c === "'" || c === '"' || c === "`") {
       let j = i + 1;
@@ -106,7 +114,7 @@ export function stripSqlNoise(sql: string): string {
         else j++;
       }
       if (j >= sql.length) throw new Error("unterminated quote in SQL");
-      out += c + c;
+      out += c + blank(i + 1, j) + c;
       i = j + 1;
     } else {
       out += c;
@@ -117,13 +125,19 @@ export function stripSqlNoise(sql: string): string {
 }
 
 /**
- * Accept one SELECT/WITH statement. The ClickHouse user is readonly=1 with
- * SELECT on ai.* only, so this is a second fence, not the only one.
+ * Accept one SELECT/WITH statement (an optional trailing `;` and comments are
+ * dropped). The ClickHouse user is readonly=1 with SELECT on ai.* only, so
+ * this is a second fence, not the only one.
  */
 export function validateReadOnlySql(sql: string): string {
-  const s = sql.trim().replace(/;\s*$/, "");
-  const bare = stripSqlNoise(s);
-  if (bare.includes(";")) throw new Error("only one statement is allowed");
+  let s = sql.trim();
+  let bare = stripSqlNoise(s);
+  const semi = bare.indexOf(";");
+  if (semi >= 0) {
+    if (bare.slice(semi + 1).trim() !== "") throw new Error("only one statement is allowed");
+    s = s.slice(0, semi).trim();
+    bare = bare.slice(0, semi).trim();
+  }
   if (!/^\s*(select|with)\b/i.test(bare)) throw new Error("only SELECT / WITH queries are allowed");
   if (/\b(into\s+outfile|settings)\b/i.test(bare)) throw new Error("INTO OUTFILE and SETTINGS are not allowed");
   if (/\bformat\s+\w+\s*$/i.test(bare)) throw new Error("FORMAT is chosen by the server; remove it");

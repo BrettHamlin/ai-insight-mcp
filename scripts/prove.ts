@@ -20,6 +20,8 @@ const call = async (name: string, args: Record<string, unknown> = {}) => {
 
 await call("describe_data");
 const q = await call("query", { sql: "SELECT trace_id, client, request_body FROM proxy_requests ORDER BY ts DESC LIMIT 250" });
+  console.log(`   query rows=${q.rows?.length} row_count=${q.row_count} more=${q.more_rows_available} body_cut=${String(q.rows?.[0]?.request_body ?? "").includes("…[truncated")}`);
+await call("query", { sql: "SELECT ts, client, model, status FROM proxy_requests ORDER BY ts DESC LIMIT 300" });
 console.log(`   query rows=${q.rows?.length} more=${q.more_rows_available} body_cut=${String(q.rows?.[0]?.request_body ?? "").includes("…[truncated")}`);
 const s = await call("search_prompts", { text: "clickhouse", limit: 5 });
 const trace = s.hits?.[0]?.trace_id;

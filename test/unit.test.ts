@@ -67,3 +67,11 @@ test("review round 2: heredoc and // comments, marker merge keeps new text", () 
   ] });
   expect(latestUserText(body)).toBe("new question");
 });
+
+test("review round 3: trailing ; with comment, re-cut marker keeps total", () => {
+  expect(validateReadOnlySql("SELECT 1; // comment")).toBe("SELECT 1");
+  expect(() => validateReadOnlySql("SELECT 1; SELECT 2 // x")).toThrow();
+  const once = cut("x".repeat(3000));
+  expect(cut(once, 1000)).toMatch(/…\[truncated 2000 chars\]$/);
+  expect(cut(once)).toBe(once);
+});
