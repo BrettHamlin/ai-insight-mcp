@@ -4,7 +4,7 @@ import { expect } from "bun:test";
 import { Database } from "bun:sqlite";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { copyFileSync, existsSync, fstatSync, fsyncSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync, chmodSync } from "node:fs";
+import { copyFileSync, existsSync, fstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync, chmodSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { ClickHouse, type Row } from "../src/ch.ts";
@@ -1110,8 +1110,9 @@ export async function assertIngest(): Promise<void> {
     // (g) single-instance lock: an exclusive flock held on an open descriptor for the sender's life.
     const lockPath = `${cfg.statePath}.lock`;
     const senderModule = join(import.meta.dir, "..", "scripts", "t3-thread-sender.ts");
+    const pidPath = `${lockPath}.pid`;
     const release = acquireLock(lockPath);
-    expect(readFileSync(lockPath, "utf8")).toBe(String(process.pid));
+    expect(readFileSync(pidPath, "utf8")).toBe(String(process.pid));
     // PR #6 round 1 (Grok): the lock descriptor is close-on-exec, so no child can inherit the lock.
     expect(fdFlags(release.fd)).toBe(1); // exactly FD_CLOEXEC (a failed call would be -1)
     expect(() => acquireLock(lockPath)).toThrow(`another t3-thread-sender is running (pid ${process.pid}, lock ${lockPath})`);
@@ -1123,15 +1124,20 @@ export async function assertIngest(): Promise<void> {
     release();
     // Released: the same file stays (it is never unlinked), and the next sender takes the lock on it.
     const lockIno = statSync(lockPath).ino;
+    const pidIno = statSync(pidPath).ino;
     acquireLock(lockPath)();
-    expect(statSync(lockPath).ino).toBe(lockIno);
-    // R6-02, Round 7 F2: whatever a dead sender left in the file (its pid, a pid now reused by a live
-    // process after a reboot, an empty or old-format start time) holds nothing; only the kernel lock counts.
+    // R4-01: the pid is published by rename (a new inode each time, never rewritten in place, so a
+    // concurrent reader can't see a torn pid), leaving no temp file behind.
+    expect([statSync(lockPath).ino === lockIno, statSync(pidPath).ino === pidIno, readdirSync(dirname(lockPath)).filter((f) => f.endsWith(".tmp"))]).toEqual([true, false, []]);
+    // R6-02, Round 7 F2: whatever a dead sender left behind (its pid, a pid now reused by a live
+    // process after a reboot, an empty or old-format start time, in the lock file or the pid file)
+    // holds nothing; only the kernel lock counts, and the new holder publishes its own pid.
     const deadPid = spawnSync("/usr/bin/true").pid;
     for (const leftover of [String(deadPid), String(process.pid), "", `${process.pid} Thu Jan 1 00:00:00 1970`, `${process.pid} `]) {
       writeFileSync(lockPath, leftover);
+      writeFileSync(pidPath, leftover);
       const r = acquireLock(lockPath);
-      expect([leftover, readFileSync(lockPath, "utf8")]).toEqual([leftover, String(process.pid)]);
+      expect([leftover, readFileSync(pidPath, "utf8")]).toEqual([leftover, String(process.pid)]);
       r();
     }
     // A sender holding the lock keeps it from everyone; killed with SIGKILL (no cleanup), it leaves
@@ -1157,18 +1163,16 @@ export async function assertIngest(): Promise<void> {
     releaseTwice();
     expect(readdirSync(process.platform === "darwin" ? "/dev/fd" : "/proc/self/fd").length).toBe(fdsBefore);
     // Round 7 F1: two senders starting together over a stale lock file: exactly one wins.
-    // R4-01: the stale pid is padded past any real pid's length, so a read racing the winner's
-    // truncate-and-write can't splice old bytes onto the shorter new pid (the message is trimmed).
-    writeFileSync(lockPath, String(deadPid).padEnd(32));
+    writeFileSync(pidPath, String(deadPid));
     const racers = ["a", "b"].map((tag) => Bun.spawn([process.execPath, "-e", holderSrc(tag, 3_000)], { stdout: "pipe" }));
     const raceOut = await Promise.all(racers.map(async (p) => (await new Response(p.stdout).text()).trim()));
     const winner = racers[raceOut.findIndex((l) => l.startsWith("won "))];
     const loser = raceOut.find((l) => l.startsWith("refused ")) ?? "";
     expect(raceOut.map((l) => l.split(" ")[0]).sort()).toEqual(["refused", "won"]);
-    // The loser was refused by the lock itself: it names the winner, or (reading the file before the
-    // winner rewrote it) the dead pid, or "unknown" (between the winner's truncate and write).
+    // The loser was refused by the lock itself: it names the winner, or the dead pid (it read the pid
+    // file before the winner's rename); the rename means it can never see a spliced or partial pid.
     const lockHeld = (pid: string | number) => `another t3-thread-sender is running (pid ${pid}, lock ${lockPath})`;
-    expect([lockHeld(winner?.pid ?? -1), lockHeld(deadPid), lockHeld("unknown")]).toContain(loser.slice(loser.indexOf(" ", "refused ".length) + 1));
+    expect([lockHeld(winner?.pid ?? -1), lockHeld(deadPid)]).toContain(loser.slice(loser.indexOf(" ", "refused ".length) + 1));
 
     // (h) the backfill shipper refuses a real ship without an explicit known machine.
     const known = "macbook-air, mac-mini, omarchy, karens-mac";
