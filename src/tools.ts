@@ -3,6 +3,7 @@ import type { ClickHouse, Row } from "./ch.ts";
 import { answerText, conversation, latestUserText } from "./bodies.ts";
 import { CORRECTION_RE, ERROR_CAUSE_EXPR, LAST_MSG, MSG_KEY, PREV_ASSISTANT_TEXT, SESSION_EXPR, lit, msgRole, msgText } from "./sql.ts";
 import { MAX_QUERY_ROWS, OUTPUT_BUDGET, STRING_CAP, capStrings, cut, range, validateReadOnlySql } from "./util.ts";
+import { skillChains } from "./skill-chains.ts";
 
 export interface ToolDef {
   name: string;
@@ -87,6 +88,7 @@ const describeData: ToolDef = {
         "How often do I correct each model, and what did it do wrong? (find_corrections)",
         "Which sessions waste the most context / have poor cache hit rates? (context_waste)",
         "Do Full Send threads finish or end in a question? (skill_outcomes)",
+        "After full-send runs, how often is file-pr called, bypassed via gh pr create, or missing? (skill_chains)",
       ],
     };
   },
@@ -445,4 +447,4 @@ const skillOutcomes: ToolDef = {
   },
 };
 
-export const TOOLS: ToolDef[] = [describeData, query, getRequest, searchPrompts, getConversation, usageSummary, errors, t3Activity, findCorrections, compareModels, contextWaste, skillOutcomes];
+export const TOOLS: ToolDef[] = [describeData, query, getRequest, searchPrompts, getConversation, usageSummary, errors, t3Activity, findCorrections, compareModels, contextWaste, skillOutcomes, skillChains];
