@@ -20,7 +20,7 @@ import { Database } from "bun:sqlite";
 import { createHash } from "node:crypto";
 import { closeSync, existsSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, writeSync } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { extractThreadsFromDb, loadEnvFile, resolveEnvironmentId } from "./ship-t3-threads.ts";
 import { T3_ROW_FIELDS, formatChTime, type T3ThreadRow } from "../src/t3-thread-row.ts";
 
@@ -176,6 +176,12 @@ export class T3Sender {
    * Heartbeats carry it; a heartbeat's own transport failure never becomes one.
    */
   private syncError = "";
+  /** syncError came from opening the database or polling data_version: the next good poll syncs. */
+  private pollFailed = false;
+  /** The last open attempt found no file at the database path (it may appear later). */
+  private dbMissing = false;
+  /** Heartbeats the server accepted in this run (`--once` skips its own if one went out). */
+  heartbeatsSent = 0;
   private lastScanned = 0;
   private backoffMs = 0;
   private backoffUntil = -Infinity;
@@ -196,7 +202,8 @@ export class T3Sender {
   /** Open the T3 database read-only once and keep the connection. */
   open(): void {
     if (this.db) return;
-    if (!existsSync(this.cfg.dbPath)) throw new Error(`T3 SQLite database not found: ${this.cfg.dbPath}`);
+    this.dbMissing = !existsSync(this.cfg.dbPath);
+    if (this.dbMissing) throw new Error(`T3 SQLite database not found: ${this.cfg.dbPath}`);
     this.db = new Database(this.cfg.dbPath, { readonly: true });
     this.db.exec("PRAGMA busy_timeout = 5000");
   }
@@ -258,6 +265,7 @@ export class T3Sender {
       const why = typeof body.error === "string" ? `: ${body.error.slice(0, 160)}` : "";
       throw new Error(`HTTP ${res.status}${why}`);
     }
+    if (rows.length === 0) this.heartbeatsSent++;
     return { written: Number(body.written ?? 0), bumped: Number(body.bumped ?? 0) };
   }
 
@@ -269,6 +277,7 @@ export class T3Sender {
 
   private succeeded(): void {
     this.syncError = "";
+    this.pollFailed = false;
     this.backoffMs = 0;
     this.backoffUntil = -Infinity;
   }
@@ -294,8 +303,14 @@ export class T3Sender {
    * it sets syncError (file name only, no directories), applies the upload backoff, and is
    * reported in an error heartbeat at once when new, then on the usual schedule.
    */
-  private async localFailure(e: unknown, full: boolean, started: number): Promise<SyncResult> {
-    const msg = (e instanceof Error ? e.message : String(e)).replace(/(?:[A-Za-z]:)?(?:[\\/][^\s\\/:]+)*[\\/]([^\s\\/]+)/g, "$1");
+  private async localFailure(e: unknown, full: boolean, started: number, poll = false): Promise<SyncResult> {
+    if (poll) this.pollFailed = true;
+    // The database path may contain spaces: reduce it (and its directory) to the file name first,
+    // then any other space-free path.
+    const msg = (e instanceof Error ? e.message : String(e))
+      .split(this.cfg.dbPath).join(basename(this.cfg.dbPath))
+      .split(dirname(this.cfg.dbPath) + "/").join("")
+      .replace(/(?:[A-Za-z]:)?(?:[\\/][^\s\\/:]+)*[\\/]([^\s\\/]+)/g, "$1");
     const previous = this.syncError;
     this.failed(msg);
     if (this.syncError !== previous) await this.errorHeartbeatIfDue(true);
@@ -312,7 +327,7 @@ export class T3Sender {
       this.open();
       dv = this.dataVersion();
     } catch (e) {
-      return this.localFailure(e, Boolean(opts.full), started);
+      return this.localFailure(e, Boolean(opts.full), started, true);
     }
     // Rows without an environment id would blank the stored ids (and break environment-scoped
     // delegation/handoff links): send none, report it in a heartbeat, and retry on the next poll.
@@ -408,15 +423,16 @@ export class T3Sender {
    */
   async tick(): Promise<"sync" | "full-sync" | "heartbeat" | "idle" | "backoff"> {
     const now = this.now();
-    // A database that was missing and now exists is retried at once, not after the backoff.
-    const dbAppeared = this.db === null && this.syncError !== "" && existsSync(this.cfg.dbPath);
+    // A database that was missing and now exists is retried at once, not after the backoff. Other
+    // open failures (e.g. the path is a directory) follow the backoff.
+    const dbAppeared = this.db === null && this.dbMissing && existsSync(this.cfg.dbPath);
     if (now < this.backoffUntil && !dbAppeared) return (await this.errorHeartbeatIfDue()) ? "heartbeat" : "backoff";
     let dv: number;
     try {
       this.open();
       dv = this.dataVersion();
     } catch (e) {
-      await this.localFailure(e, false, now);
+      await this.localFailure(e, false, now, true);
       await this.errorHeartbeatIfDue();
       return "sync";
     }
@@ -425,7 +441,8 @@ export class T3Sender {
       if (!r.ok) await this.errorHeartbeatIfDue();
       return "full-sync";
     }
-    if (this.lastSyncedDataVersion === null || dv !== this.lastSyncedDataVersion) {
+    // A failed open/poll is resolved by a sync once polling works again, even if nothing committed.
+    if (this.lastSyncedDataVersion === null || dv !== this.lastSyncedDataVersion || this.pollFailed) {
       const r = await this.sync();
       // The first successful sync starts the hourly full-sync clock.
       if (r.ok && this.lastFullSyncAt === -Infinity) this.lastFullSyncAt = now;
@@ -508,7 +525,8 @@ if (import.meta.main) {
   }
   if (args.once) {
     const r = await sender.sync();
-    const hb = await sender.heartbeat();
+    // One heartbeat per run: skip ours if the sync already sent one (e.g. an error heartbeat).
+    const hb = sender.heartbeatsSent > 0 || (await sender.heartbeat());
     sender.close();
     release();
     process.exit(r.ok && hb ? 0 : 1);

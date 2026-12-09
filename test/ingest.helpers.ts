@@ -829,6 +829,57 @@ export async function assertIngest(): Promise<void> {
     expect(await airFresh()).toEqual([[true, formatChTime(now)]]);
     writer2.close();
     s11.close();
+
+    // Review 1: a data_version poll fails (SQLITE_BUSY) and the lock clears without a commit. The
+    // next good poll syncs anyway (data_version unchanged) and the server records ok=1 in that poll.
+    const toHandler = ((input: string | URL | Request, init?: RequestInit) => handler(new Request(String(input), init))) as typeof fetch;
+    const s12 = new T3Sender(cfg2, { fetchFn: toHandler, now: () => now, log: () => {} });
+    now += 10_000;
+    expect(await s12.tick()).toBe("sync"); // startup: nothing new, clean heartbeat
+    const beatsE = airBeats().length;
+    const realDataVersion = s12.dataVersion.bind(s12);
+    s12.dataVersion = () => {
+      s12.dataVersion = realDataVersion;
+      throw Object.assign(new Error("database is locked"), { code: "SQLITE_BUSY" });
+    };
+    now += 10_000;
+    expect(await s12.tick()).toBe("sync");
+    now += 10_000;
+    expect(await s12.tick()).toBe("sync");
+    expect(airBeats().slice(beatsE).map((h) => [h.ok, h.error])).toEqual([[0, "database is locked"], [1, ""]]);
+    now += 10_000;
+    expect(await s12.tick()).toBe("idle");
+    s12.close();
+
+    // Review 2: a path that exists but can't be opened (a directory) follows the backoff on every
+    // retry; only a database that was missing and then appears skips it.
+    const dirAsDb = join(dir, "not-a-db.sqlite");
+    mkdirSync(dirAsDb);
+    const s13 = new T3Sender({ ...cfg2, dbPath: dirAsDb, statePath: join(dir, "state13.json") }, { fetchFn: toHandler, now: () => now, log: () => {} });
+    const startF = now;
+    const ticksF: [number, string][] = [];
+    for (let k = 0; k <= 16; k++) {
+      now = startF + k * 10_000;
+      ticksF.push([k * 10, await s13.tick()]);
+    }
+    expect(ticksF.filter(([, r]) => r !== "backoff")).toEqual([[0, "sync"], [10, "sync"], [30, "sync"], [70, "sync"], [150, "sync"]]);
+    s13.close();
+
+    // Reviews 3 and 4: `--once` with a missing database under a directory with spaces. The one
+    // error heartbeat names only the file, and the CLI sends no second heartbeat.
+    let onceRequests = 0;
+    const server = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: (r: Request) => { onceRequests++; return handler(r); } });
+    try {
+      const envOnce = join(dir, "once.env");
+      writeFileSync(envOnce, `INGEST_URL=http://127.0.0.1:${server.port}/ingest/t3-threads\nINGEST_TOKEN=${AIR_TOKEN}\nT3_DB_PATH=/Volumes/Work Disk/T3/statev2.sqlite\nSTATE_PATH=${join(dir, "once-state.json")}\n`);
+      chmodSync(envOnce, 0o600);
+      const beatsG = airBeats().length;
+      const proc = Bun.spawn([process.execPath, join(import.meta.dir, "..", "scripts", "t3-thread-sender.ts"), "--config", envOnce, "--once"], { env: { PATH: process.env.PATH ?? "", HOME: dir }, stdout: "ignore", stderr: "ignore" });
+      expect([await proc.exited, onceRequests]).toEqual([1, 1]);
+      expect(airBeats().slice(beatsG).map((h) => [h.ok, h.error])).toEqual([[0, "T3 SQLite database not found: statev2.sqlite"]]);
+    } finally {
+      server.stop(true);
+    }
     writer.close();
 
     // (g) single-instance lock.
