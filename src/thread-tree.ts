@@ -4,6 +4,7 @@
 // for downstream tools such as `skill_chains` and `skill_outcomes`.
 import { z } from "zod";
 import type { ClickHouse, Row } from "./ch.ts";
+import { ingestFreshness, type IngestFreshness } from "./ingest.ts";
 import { lit } from "./sql.ts";
 import { SESSION_WITH_GEMINI_EXPR } from "./gemini-sessions.ts";
 import type { ToolDef } from "./tools.ts";
@@ -89,6 +90,8 @@ export interface ThreadTreeResult {
   unresolved_parents: UnresolvedParent[];
   roots: ThreadTreeNode[];
   note?: string;
+  /** thread_tree tool only: ingest freshness of the machines in this tree. */
+  ingest?: IngestFreshness[];
 }
 
 export interface FlatThreadRef {
@@ -1017,6 +1020,8 @@ export const threadTreeTool: ToolDef = {
   },
   async run(ch, args) {
     const res = await resolveThreadTree(ch, { ...args, max_nodes: THREAD_TREE_DEFAULT_MAX_NODES });
+    // Attached before trimming so the budget counts it (at most one small entry per machine).
+    res.ingest = await ingestFreshness(ch, { machines: res.machines });
     return trimTreeToBudget(res);
   },
 };

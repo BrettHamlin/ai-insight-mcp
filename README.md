@@ -87,7 +87,8 @@ The server stores only the SHA-256 of the bearer token (`MCP_TOKEN_SHA256`).
 
 - ClickHouse: profile `insight_ro_profile` (readonly=1, max_result_rows=10000 throw,
   max_execution_time=30, max_memory_usage=4 GB), user `insight_mcp` (HOST LOCAL, SELECT on `ai.*`).
-- Config: `/srv/stack/mcp/.env` (owner `neo`, mode 0600): `CH_URL CH_USER CH_PASSWORD CH_DATABASE MCP_TOKEN_SHA256 PORT HOST`.
+- Config: `/srv/stack/mcp/.env` (owner `neo`, mode 0600): `CH_URL CH_USER CH_PASSWORD CH_DATABASE MCP_TOKEN_SHA256 PORT HOST`,
+  plus `INGEST_TOKENS_SHA256 INGEST_CH_USER INGEST_CH_PASSWORD` for the ingest route (see "Continuous T3 thread ingest").
 - Code: `/srv/stack/mcp/app`, cloned with a read-only deploy key (`github-ai-insight` SSH alias).
 - Update: `/srv/stack/mcp/app/deploy/deploy.sh main && sudo systemctl restart ai-insight-mcp`.
 - First install (sudo): `install -m0644 deploy/ai-insight-mcp.service /etc/systemd/system/`,
@@ -132,6 +133,138 @@ Each T3 Code machine stores its thread lineage and provider session bindings loc
    bun scripts/ship-t3-threads.ts --machine macbook-air --env-file ~/.config/ai-insight-mcp/ship-t3-threads.env
    ```
    First ship (2026-12-09): omarchy 18 threads, macbook-air 626. mac-mini (4,722 threads in its dry run) has its user and env file ready; its first ship is waiting on Brett's confirmation on the mini. Karen's Mac isn't linked to omarchy, so it isn't shipped.
-4. **Schedule periodic shipping (optional, e.g. every 5 minutes):**
-   - **macOS (`launchd`):** add a LaunchAgent plist in `~/Library/LaunchAgents/com.ai-insight.ship-t3-threads.plist` with `StartInterval` `300` invoking `bun <repo>/scripts/ship-t3-threads.ts --env-file ~/.config/ai-insight-mcp/ship-t3-threads.env`, then `launchctl load -w <plist>`.
-   - **Linux (`systemd` user timer on omarchy):** create `~/.config/systemd/user/ship-t3-threads.{service,timer}` (`OnUnitActiveSec=5m`, `ExecStart=/usr/bin/env bun /srv/stack/mcp/app/scripts/ship-t3-threads.ts --env-file %h/.config/ai-insight-mcp/ship-t3-threads.env`), then `systemctl --user enable --now ship-t3-threads.timer`.
+4. **Keep it current:** don't schedule this script. Continuous ingest is the resident sender below;
+   `ship-t3-threads.ts` stays as the one-shot backfill and repair tool. A real (non-dry) run now
+   requires an explicit `--machine` (or `T3_MACHINE`) from `macbook-air`, `mac-mini`, `omarchy`,
+   `karens-mac` and exits 1 otherwise, because the guessed label drifts (the Air's
+   `~/.t3/usage-host-id` is `atlas.local`) and a drifted label duplicates every thread.
+
+The per-machine `t3_ship_*` ClickHouse users are **legacy**: retire them (`DROP USER t3_ship_<machine>`)
+and delete their env files once every machine runs the sender below.
+
+## Continuous T3 thread ingest
+
+### Design
+
+- **Server:** `POST /ingest/t3-threads` on the same server (`src/ingest.ts`), separate from `/mcp`.
+  Each machine has its own ingest token; the server stores only `INGEST_TOKENS_SHA256` =
+  `{"<sha256 hex of token>": "<machine>"}` and compares hashes in constant time. The machine label
+  comes **only** from the token (a `machine` in the body is overwritten), so labels can't drift.
+  The MCP token doesn't work here and ingest tokens don't work on `/mcp`. Without
+  `INGEST_TOKENS_SHA256` the route is 404 and the server is read-only as before.
+- **Body:** `{"rows": [T3ThreadRow...], "sender": {"version", "rows_scanned", "error"?}}`, at most
+  5,000 rows and 16 MB (413 otherwise; 400 for a malformed row, naming the field, never its value).
+- **Writes** use a separate ClickHouse login (`INGEST_CH_USER` / `INGEST_CH_PASSWORD`, user
+  `t3_ingest`: INSERT + SELECT on `ai.t3_threads`, INSERT on `ai.t3_ingest_heartbeats`), never the
+  read-only `insight_mcp`. ClickHouse passwords stay on omarchy.
+- **Monotonic versions:** for the incoming thread ids the server reads the stored latest rows
+  (`FINAL`, 500 ids per `IN` list). A row newer than the stored one is written as is; an identical
+  row is dropped (resends are no-ops); a *different* row whose `updated_at` is not newer (T3's retry
+  after a failed workspace preparation moves a run back to `preparing` with `completed_at = null`,
+  so the computed timestamp goes backwards) is written with `updated_at` = stored + 1 ms, so
+  `ReplacingMergeTree(updated_at)` keeps the newest content.
+- **Heartbeats:** every request, including an empty `{"rows": []}`, adds a row to
+  `ai.t3_ingest_heartbeats` (rows received/written/scanned, sender version, the sender's last
+  error, `ok`). `200 {"ok":true,"machine","received","written","bumped"}` is sent only after
+  ClickHouse confirmed the insert; a ClickHouse failure is `502` plus a best-effort `ok=0`
+  heartbeat. One JSON log line per request (machine, counts, ms, ok); never tokens or row contents.
+- **Sender** (`scripts/t3-thread-sender.ts`), one per machine, resident: keeps one read-only
+  connection to `statev2.sqlite` (`busy_timeout` 5 s) and polls `PRAGMA data_version` every
+  `POLL_SECONDS` (10); a sync runs at startup, whenever another connection has committed since the
+  last successful sync, and as a full resend every 60 minutes (the server drops the identical rows).
+  A sync extracts all rows, hashes each (every field except `machine`), and sends only new or
+  changed rows in batches of at most 2,000 rows / 8 MB. The state file
+  (`{thread_id: hash}`, written atomically, 0600) advances only after every batch got a 200;
+  failed rows are retried with backoff 10 s doubling to 5 min. With nothing to send for
+  `HEARTBEAT_SECONDS` (300) it posts an empty heartbeat carrying its last error. 15 s request
+  timeout, single-instance lock file (`<state>.lock`), clean exit on SIGTERM/SIGINT, one log line
+  per sync. `--once` runs one sync plus a heartbeat and exits; `--dry-run` prints counts only.
+  The sender has no machine label and no ClickHouse password; rows are extracted with the
+  placeholder machine `server-assigned`, which the server replaces.
+
+### Server setup (omarchy, once)
+
+1. `clickhouse-client --multiquery < sql/t3_ingest.sql` (heartbeats table + read grant), then create
+   the `t3_ingest` writer user with the commented block in that file.
+2. For each machine, generate a token **on that machine** and send only its hash to omarchy:
+   `TOKEN=$(openssl rand -hex 32); printf %s "$TOKEN" | shasum -a 256` (the token goes into that
+   machine's sender env file below; it never leaves the machine).
+3. Add to `/srv/stack/mcp/.env` (0600):
+   ```sh
+   INGEST_CH_USER=t3_ingest
+   INGEST_CH_PASSWORD=...
+   INGEST_TOKENS_SHA256={"<hash>":"macbook-air","<hash>":"mac-mini","<hash>":"omarchy"}
+   ```
+   then `deploy/deploy.sh main && sudo systemctl restart ai-insight-mcp`.
+
+### Sender env file (every machine)
+
+`~/.config/ai-insight-mcp/t3-sender.env`, `chmod 600` (the sender refuses group/other-readable
+files, ACLs, and checks the file a symlink points to):
+
+```sh
+INGEST_URL=http://omarchy:8687/ingest/t3-threads
+INGEST_TOKEN=<this machine's token>
+# Optional:
+# T3_DB_PATH=~/.t3/userdata/statev2.sqlite
+# STATE_PATH=~/.config/ai-insight-mcp/t3-sender-state.json
+# POLL_SECONDS=10
+# HEARTBEAT_SECONDS=300
+```
+
+Check it first: `bun scripts/t3-thread-sender.ts --config ~/.config/ai-insight-mcp/t3-sender.env --dry-run`,
+then `--once` (exit 0 means the server accepted the sync and the heartbeat).
+
+### Install: macOS (launchd)
+
+```sh
+cp deploy/com.ai-insight.t3-thread-sender.plist ~/Library/LaunchAgents/
+# Replace __BUN__ (command -v bun), __REPO__ and __HOME__ with absolute paths: launchd has a minimal
+# PATH and doesn't expand ~.
+launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.ai-insight.t3-thread-sender.plist
+launchctl enable gui/$(id -u)/com.ai-insight.t3-thread-sender
+launchctl print gui/$(id -u)/com.ai-insight.t3-thread-sender | grep state
+tail -f ~/Library/Logs/t3-thread-sender.log
+```
+
+`RunAtLoad` starts it at login, `KeepAlive` restarts it (no more often than `ThrottleInterval` 30 s).
+After editing the plist: `launchctl bootout gui/$(id -u)/com.ai-insight.t3-thread-sender`, then
+bootstrap again. (`launchctl load -w` is deprecated.)
+
+### Install: Linux (omarchy, systemd)
+
+A system unit running as `neo`, so it starts at boot without a login session or user linger, with
+an absolute bun path:
+
+```sh
+sudo install -m0644 deploy/t3-thread-sender.service /etc/systemd/system/
+sudo systemctl daemon-reload && sudo systemctl enable --now t3-thread-sender
+journalctl -u t3-thread-sender -f
+```
+
+### Rotating a machine's token
+
+1. On the machine: generate a new token and hash it (as above).
+2. On omarchy: replace that machine's hash in `INGEST_TOKENS_SHA256` and restart
+   `ai-insight-mcp`. The old token stops working at once.
+3. On the machine: put the new token in `t3-sender.env` and restart the sender
+   (`launchctl kickstart -k gui/$(id -u)/com.ai-insight.t3-thread-sender` or
+   `sudo systemctl restart t3-thread-sender`). Rows that failed meanwhile are retried; nothing is lost.
+
+### Freshness
+
+`describe_data` returns `t3_thread_ingest` and `thread_tree` returns `ingest` (for the machines in
+the tree): per machine the last heartbeat time, its `ok`, the last error, rows written in the last
+24 h, and `stale: true` when the last heartbeat is older than 15 minutes. An idle machine still
+heartbeats every 5 minutes, so `stale` means the sender is down or can't reach the server. Directly:
+
+```sql
+SELECT machine, max(seen_at), argMax(ok, seen_at), sumIf(rows_written, seen_at > now() - INTERVAL 1 DAY)
+FROM ai.t3_ingest_heartbeats GROUP BY machine
+```
+
+### Backfill
+
+`ship-t3-threads.ts` remains the one-shot tool for a backfill or repair from a machine with
+ClickHouse access (`--machine` required). New machines don't need it: the sender's first sync
+sends every thread.

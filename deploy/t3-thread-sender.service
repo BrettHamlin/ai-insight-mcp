@@ -1,0 +1,19 @@
+# Resident T3 thread sender on omarchy (scripts/t3-thread-sender.ts). A system unit run as neo,
+# so it starts at boot without a login session (no user-unit linger needed).
+# Install: sudo install -m0644 deploy/t3-thread-sender.service /etc/systemd/system/ &&
+#          sudo systemctl daemon-reload && sudo systemctl enable --now t3-thread-sender
+[Unit]
+Description=T3 thread metadata sender (posts to ai-insight /ingest/t3-threads)
+After=network-online.target ai-insight-mcp.service
+Wants=network-online.target
+
+[Service]
+User=neo
+WorkingDirectory=/srv/stack/mcp/app
+ExecStart=/home/neo/.local/share/mise/installs/bun/1.2/bin/bun run scripts/t3-thread-sender.ts --config /home/neo/.config/ai-insight-mcp/t3-sender.env
+Restart=always
+RestartSec=30
+NoNewPrivileges=true
+
+[Install]
+WantedBy=multi-user.target

@@ -6,9 +6,12 @@
  *
  * Usage:
  *   bun scripts/ship-t3-threads.ts --dry-run
- *   bun scripts/ship-t3-threads.ts --env-file ~/.config/ai-insight-mcp/ship-t3-threads.env
+ *   bun scripts/ship-t3-threads.ts --machine mac-mini --env-file ~/.config/ai-insight-mcp/ship-t3-threads.env
  *   CH_URL=http://omarchy:8123 CH_USER=t3_thread_shipper CH_PASSWORD=... \
  *     T3_MACHINE=macbook-air bun scripts/ship-t3-threads.ts
+ *
+ * This is now the one-shot backfill tool; continuous ingest is scripts/t3-thread-sender.ts
+ * posting to the server's /ingest/t3-threads endpoint (see README).
  */
 import { Database } from "bun:sqlite";
 import { closeSync, existsSync, fstatSync, openSync, readFileSync, realpathSync, statSync } from "node:fs";
@@ -16,38 +19,8 @@ import { spawnSync } from "node:child_process";
 import { hostname, homedir } from "node:os";
 import { dirname, join } from "node:path";
 
-export interface T3ThreadRow {
-  machine: string;
-  environment_id: string;
-  thread_id: string;
-  project_id: string;
-  project_title: string;
-  title: string;
-  provider: string;
-  driver: string;
-  provider_instance_id: string;
-  model: string;
-  status: string;
-  runtime_mode: string;
-  interaction_mode: string;
-  creation_source: string;
-  created_by: string;
-  branch: string;
-  parent_thread_id: string;
-  root_thread_id: string;
-  relationship_to_parent: string;
-  delegated_from_env_id: string;
-  delegated_from_thread_id: string;
-  handoff_source_env_id: string;
-  handoff_source_thread_id: string;
-  active_provider_thread_id: string;
-  provider_session_id: string;
-  provider_session_ids: string[];
-  created_at: string;
-  updated_at: string;
-  archived_at: string | null;
-  deleted_at: string | null;
-}
+import type { T3ThreadRow } from "../src/t3-thread-row.ts";
+export type { T3ThreadRow };
 
 export interface ShipStats {
   machine: string;
@@ -626,6 +599,22 @@ export async function shipRows(
   return { inserted, batches };
 }
 
+/** Machine labels t3_events and ai.t3_threads use. A shipped row's label must be one of these. */
+export const KNOWN_MACHINES = ["macbook-air", "mac-mini", "omarchy", "karens-mac"] as const;
+
+/**
+ * The machine label for a real (non-dry) ship: only an explicit --machine or T3_MACHINE from
+ * KNOWN_MACHINES. Guessing from ~/.t3/usage-host-id or the hostname drifts (the Air's id is
+ * "atlas.local"), and a drifted label duplicates every thread under a second machine.
+ */
+export function shipMachine(flag: string | undefined, envMachine: string | undefined): { machine: string } | { error: string } {
+  const m = (flag ?? envMachine ?? "").trim();
+  const known = KNOWN_MACHINES.join(", ");
+  if (!m) return { error: `a real ship needs an explicit --machine (or T3_MACHINE), one of: ${known}` };
+  if (!(KNOWN_MACHINES as readonly string[]).includes(m)) return { error: `unknown machine "${m}"; use one of: ${known}` };
+  return { machine: m };
+}
+
 function readOptionalText(path: string): string {
   try {
     return existsSync(path) ? readFileSync(path, "utf8").trim() : "";
@@ -657,7 +646,8 @@ if (import.meta.main) {
         "Usage: bun scripts/ship-t3-threads.ts [options]",
         "  --dry-run                Read DB read-only and print row counts + field coverage only",
         "  --db <path>              Path to statev2.sqlite (default: ~/.t3/userdata/statev2.sqlite)",
-        "  --machine <name>         Machine label (default: T3_MACHINE, ~/.t3/usage-host-id, or hostname)",
+        "  --machine <name>         Machine label: macbook-air, mac-mini, omarchy or karens-mac (or T3_MACHINE).",
+        "                           Required for a real ship; --dry-run falls back to ~/.t3/usage-host-id or hostname",
         "  --environment-id <uuid>  T3 environment id (default: T3_ENVIRONMENT_ID or sibling environment-id file)",
         "  --env-file <path>        Owner-only (0600) env file with CH_URL, CH_USER, CH_PASSWORD, CH_DATABASE",
         "  --since <iso>            Only ship threads with updated_at >= <iso>",
@@ -678,8 +668,12 @@ if (import.meta.main) {
 
   const defaultMachine =
     readOptionalText(join(homedir(), ".t3", "usage-host-id")) || hostname().replace(/\.local$|\.lan$/, "");
-  const machine =
-    typeof flags.machine === "string" ? flags.machine : env.T3_MACHINE ?? defaultMachine;
+  const explicit = shipMachine(typeof flags.machine === "string" ? flags.machine : undefined, env.T3_MACHINE);
+  if (!flags["dry-run"] && "error" in explicit) {
+    console.error(explicit.error);
+    process.exit(1);
+  }
+  const machine = "machine" in explicit ? explicit.machine : (typeof flags.machine === "string" ? flags.machine : env.T3_MACHINE ?? defaultMachine);
   const environmentId =
     typeof flags["environment-id"] === "string"
       ? flags["environment-id"]

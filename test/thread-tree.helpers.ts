@@ -20,9 +20,9 @@ import {
 } from "../src/thread-tree.ts";
 import { fit } from "../src/util.ts";
 
-/** Build an in-memory SQLite fixture matching T3 statev2.sqlite (+ v1 fallback). */
-function buildFixtureSqlite(): Database {
-  const db = new Database(":memory:");
+/** Build a SQLite fixture matching T3 statev2.sqlite (+ v1 fallback), in memory or at `path`. */
+export function buildFixtureSqlite(path = ":memory:"): Database {
+  const db = new Database(path);
   db.exec(`
     CREATE TABLE projection_projects (project_id TEXT PRIMARY KEY, title TEXT NOT NULL, updated_at TEXT);
     CREATE TABLE orchestration_v2_projection_threads (
@@ -323,6 +323,10 @@ function fakeClickHouse(
         return (matches[0] ? [{ session_id: extractHeaderSid(matches[0].headers) || (matches[0].gemini_sid ?? "") }] : []) as unknown as T[];
       }
 
+      // These fixtures predate the ingest heartbeats table: answer as ClickHouse does before it exists.
+      if (sql.includes("FROM t3_ingest_heartbeats")) {
+        throw new Error("Code: 60. DB::Exception: Unknown table expression identifier 't3_ingest_heartbeats' in scope SELECT. (UNKNOWN_TABLE)");
+      }
       if (!sql.includes("FROM t3_threads")) throw new Error(`unexpected table in SQL: ${sql}`);
       const limitMatch = /\bLIMIT\s+(\d+)\s*$/.exec(sql.trim());
       if (!limitMatch) throw new Error(`t3_threads query missing LIMIT: ${sql}`);

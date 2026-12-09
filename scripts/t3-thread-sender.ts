@@ -1,0 +1,398 @@
+#!/usr/bin/env bun
+/**
+ * Resident T3 thread metadata sender: watches this machine's T3 SQLite database and posts
+ * new or changed thread rows to the ai-insight server's POST /ingest/t3-threads.
+ *
+ *   bun scripts/t3-thread-sender.ts --config ~/.config/ai-insight-mcp/t3-sender.env
+ *   bun scripts/t3-thread-sender.ts --config <file> --once      # one sync + one heartbeat, then exit
+ *   bun scripts/t3-thread-sender.ts --config <file> --dry-run   # print counts only; sends nothing
+ *
+ * Config file (owner-only 0600; checked like the shipper's --env-file): INGEST_URL, INGEST_TOKEN,
+ * optional T3_DB_PATH (default ~/.t3/userdata/statev2.sqlite), STATE_PATH (default
+ * ~/.config/ai-insight-mcp/t3-sender-state.json), POLL_SECONDS (10), HEARTBEAT_SECONDS (300).
+ *
+ * The sender holds no machine label and no ClickHouse credentials: the server takes the machine
+ * from the ingest token and writes with its own ClickHouse login. Rows are extracted with the
+ * placeholder machine SERVER_ASSIGNED_MACHINE, which the server overwrites.
+ */
+import { Database } from "bun:sqlite";
+import { createHash } from "node:crypto";
+import { closeSync, existsSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, writeSync } from "node:fs";
+import { homedir } from "node:os";
+import { dirname, join } from "node:path";
+import { extractThreadsFromDb, loadEnvFile } from "./ship-t3-threads.ts";
+import { T3_ROW_FIELDS, type T3ThreadRow } from "../src/t3-thread-row.ts";
+
+export const SENDER_VERSION = "t3-thread-sender/1";
+export const SERVER_ASSIGNED_MACHINE = "server-assigned";
+export const BATCH_ROWS = 2_000;
+/** Half the server's 16 MB cap, so a batch of unusually wide rows still fits. */
+export const BATCH_BYTES = 8 * 1024 * 1024;
+export const FETCH_TIMEOUT_MS = 15_000;
+export const BACKOFF_MIN_MS = 10_000;
+export const BACKOFF_MAX_MS = 300_000;
+export const FULL_SYNC_MS = 60 * 60_000;
+
+export interface SenderConfig {
+  ingestUrl: string;
+  token: string;
+  dbPath: string;
+  statePath: string;
+  pollSeconds: number;
+  heartbeatSeconds: number;
+}
+
+export interface SenderDeps {
+  fetchFn?: typeof fetch;
+  now?: () => number;
+  log?: (line: string) => void;
+  batchRows?: number;
+}
+
+/** Read and check the sender config file (0600, no symlink/ACL tricks: the shipper's loadEnvFile). */
+export function loadSenderConfig(path: string, opts: { checkPermissions?: boolean } = {}): SenderConfig {
+  const env = loadEnvFile(path, opts);
+  const home = (p: string) => p.replace(/^~/, homedir());
+  const num = (k: string, d: number) => {
+    const v = env[k];
+    if (v === undefined || v === "") return d;
+    const n = Number(v);
+    if (!Number.isFinite(n) || n <= 0) throw new Error(`${k} must be a positive number`);
+    return n;
+  };
+  if (!env.INGEST_URL || !env.INGEST_TOKEN) throw new Error(`${path} must set INGEST_URL and INGEST_TOKEN`);
+  return {
+    ingestUrl: env.INGEST_URL,
+    token: env.INGEST_TOKEN,
+    dbPath: home(env.T3_DB_PATH || join(homedir(), ".t3", "userdata", "statev2.sqlite")),
+    statePath: home(env.STATE_PATH || join(homedir(), ".config", "ai-insight-mcp", "t3-sender-state.json")),
+    pollSeconds: num("POLL_SECONDS", 10),
+    heartbeatSeconds: num("HEARTBEAT_SECONDS", 300),
+  };
+}
+
+/** Stable hash of everything the sender ships except machine (server-assigned); shipped_at isn't sent. */
+export function rowHash(row: T3ThreadRow): string {
+  const h = createHash("sha256");
+  for (const f of T3_ROW_FIELDS) if (f !== "machine") h.update(`${f}\u0000${JSON.stringify(row[f])}\u0001`);
+  return h.digest("hex").slice(0, 32);
+}
+
+export function readState(path: string): Map<string, string> {
+  if (!existsSync(path)) return new Map();
+  const parsed = JSON.parse(readFileSync(path, "utf8")) as { hashes?: Record<string, string> };
+  return new Map(Object.entries(parsed.hashes ?? {}));
+}
+
+/** Write the state atomically: a 0600 temp file in the same directory, then rename over the old one. */
+export function writeStateAtomic(path: string, hashes: Map<string, string>): void {
+  mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
+  const tmp = `${path}.tmp-${process.pid}`;
+  const fd = openSync(tmp, "w", 0o600);
+  try {
+    writeSync(fd, JSON.stringify({ version: 1, hashes: Object.fromEntries(hashes) }));
+  } finally {
+    closeSync(fd);
+  }
+  renameSync(tmp, path);
+}
+
+/**
+ * Single-instance lock: create `<state>.lock` exclusively and write our pid. A lock left by a
+ * process that no longer exists is taken over; a live one makes this throw.
+ */
+export function acquireLock(lockPath: string): () => void {
+  mkdirSync(dirname(lockPath), { recursive: true, mode: 0o700 });
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const fd = openSync(lockPath, "wx", 0o600);
+      writeSync(fd, String(process.pid));
+      closeSync(fd);
+      return () => rmSync(lockPath, { force: true });
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e;
+      const pid = Number(readFileSync(lockPath, "utf8").trim());
+      if (Number.isInteger(pid) && pid > 0 && pidAlive(pid)) {
+        throw new Error(`another t3-thread-sender is running (pid ${pid}, lock ${lockPath})`);
+      }
+      rmSync(lockPath, { force: true }); // stale: its process is gone
+    }
+  }
+  throw new Error(`could not take lock ${lockPath}`);
+}
+
+function pidAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (e) {
+    return (e as NodeJS.ErrnoException).code === "EPERM";
+  }
+}
+
+export interface SyncResult {
+  ok: boolean;
+  scanned: number;
+  changed: number;
+  sent: number;
+  written: number;
+  bumped: number;
+  batches: number;
+  error?: string;
+}
+
+export class T3Sender {
+  private db: Database | null = null;
+  private hashes: Map<string, string>;
+  private lastSyncedDataVersion: number | null = null;
+  private lastFullSyncAt = -Infinity;
+  private lastRequestAt = -Infinity;
+  private lastError = "";
+  private lastScanned = 0;
+  private backoffMs = 0;
+  private backoffUntil = -Infinity;
+  private readonly fetchFn: typeof fetch;
+  private readonly now: () => number;
+  private readonly log: (line: string) => void;
+  private readonly batchRows: number;
+
+  constructor(private readonly cfg: SenderConfig, deps: SenderDeps = {}) {
+    this.fetchFn = deps.fetchFn ?? (((input, init) => fetch(input, init)) as typeof fetch);
+    this.now = deps.now ?? Date.now;
+    this.log = deps.log ?? ((line) => console.log(line));
+    this.batchRows = deps.batchRows ?? BATCH_ROWS;
+    this.hashes = readState(cfg.statePath);
+  }
+
+  /** Open the T3 database read-only once and keep the connection. */
+  open(): void {
+    if (this.db) return;
+    if (!existsSync(this.cfg.dbPath)) throw new Error(`T3 SQLite database not found: ${this.cfg.dbPath}`);
+    this.db = new Database(this.cfg.dbPath, { readonly: true });
+    this.db.exec("PRAGMA busy_timeout = 5000");
+  }
+
+  close(): void {
+    this.db?.close();
+    this.db = null;
+  }
+
+  /** PRAGMA data_version: changes whenever another connection commits to the database. */
+  dataVersion(): number {
+    const row = this.db!.query("PRAGMA data_version").get() as { data_version: number };
+    return row.data_version;
+  }
+
+  /** Rows that differ from the recorded hashes (all rows when `full`). */
+  pending(full = false): { scanned: number; changed: T3ThreadRow[] } {
+    this.open();
+    const { rows } = extractThreadsFromDb(this.db!, { machine: SERVER_ASSIGNED_MACHINE });
+    return { scanned: rows.length, changed: full ? rows : rows.filter((r) => this.hashes.get(r.thread_id) !== rowHash(r)) };
+  }
+
+  private async post(rows: T3ThreadRow[]): Promise<{ written: number; bumped: number }> {
+    const sender: { version: string; rows_scanned: number; error?: string } = { version: SENDER_VERSION, rows_scanned: this.lastScanned };
+    if (this.lastError) sender.error = this.lastError;
+    this.lastRequestAt = this.now();
+    let res: Response;
+    try {
+      res = await this.fetchFn(this.cfg.ingestUrl, {
+        method: "POST",
+        headers: { authorization: `Bearer ${this.cfg.token}`, "content-type": "application/json" },
+        body: JSON.stringify({ rows, sender }),
+        signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
+      });
+    } catch (e) {
+      throw new Error(`request failed: ${e instanceof Error ? e.name === "TimeoutError" ? "timed out" : e.message : String(e)}`.slice(0, 200));
+    }
+    const text = await res.text();
+    let body: Record<string, unknown> = {};
+    try {
+      body = JSON.parse(text) as Record<string, unknown>;
+    } catch {}
+    if (res.status !== 200 || body.ok !== true) {
+      const why = typeof body.error === "string" ? `: ${body.error.slice(0, 160)}` : "";
+      throw new Error(`HTTP ${res.status}${why}`);
+    }
+    return { written: Number(body.written ?? 0), bumped: Number(body.bumped ?? 0) };
+  }
+
+  private failed(msg: string): void {
+    this.lastError = msg.replace(/[\u0000-\u001f]+/g, " ").slice(0, 300);
+    this.backoffMs = this.backoffMs ? Math.min(this.backoffMs * 2, BACKOFF_MAX_MS) : BACKOFF_MIN_MS;
+    this.backoffUntil = this.now() + this.backoffMs;
+  }
+
+  private succeeded(): void {
+    this.lastError = "";
+    this.backoffMs = 0;
+    this.backoffUntil = -Infinity;
+  }
+
+  /** Send new/changed rows in batches; the state file advances only when every batch was accepted. */
+  async sync(opts: { full?: boolean } = {}): Promise<SyncResult> {
+    const started = this.now();
+    this.open();
+    const dv = this.dataVersion();
+    const { scanned, changed } = this.pending(opts.full);
+    this.lastScanned = scanned;
+    const out: SyncResult = { ok: true, scanned, changed: changed.length, sent: 0, written: 0, bumped: 0, batches: 0 };
+    try {
+      for (const batch of batches(changed, this.batchRows, BATCH_BYTES)) {
+        const r = await this.post(batch);
+        for (const row of batch) this.hashes.set(row.thread_id, rowHash(row));
+        out.sent += batch.length;
+        out.written += r.written;
+        out.bumped += r.bumped;
+        out.batches++;
+      }
+      writeStateAtomic(this.cfg.statePath, this.hashes);
+      this.lastSyncedDataVersion = dv;
+      if (opts.full) this.lastFullSyncAt = started;
+      this.succeeded();
+    } catch (e) {
+      out.ok = false;
+      out.error = e instanceof Error ? e.message : String(e);
+      this.failed(out.error);
+    }
+    this.log(JSON.stringify({ event: "sync", full: Boolean(opts.full), ...out, ms: this.now() - started }));
+    return out;
+  }
+
+  /** POST {rows: []} with sender stats (and the last error, if any). */
+  async heartbeat(): Promise<boolean> {
+    try {
+      await this.post([]);
+      this.succeeded();
+      this.log(JSON.stringify({ event: "heartbeat", ok: true }));
+      return true;
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e);
+      this.failed(msg);
+      this.log(JSON.stringify({ event: "heartbeat", ok: false, error: msg }));
+      return false;
+    }
+  }
+
+  /**
+   * One poll: sync at startup, when data_version moved since the last successful sync, or hourly
+   * (a full resend the server dedupes); otherwise heartbeat if nothing was sent for HEARTBEAT_SECONDS.
+   */
+  async tick(): Promise<"sync" | "full-sync" | "heartbeat" | "idle" | "backoff"> {
+    const now = this.now();
+    if (now < this.backoffUntil) return "backoff";
+    this.open();
+    if (now - this.lastFullSyncAt >= FULL_SYNC_MS && this.lastSyncedDataVersion !== null) {
+      await this.sync({ full: true });
+      return "full-sync";
+    }
+    if (this.lastSyncedDataVersion === null || this.dataVersion() !== this.lastSyncedDataVersion) {
+      const r = await this.sync();
+      // The first successful sync starts the hourly full-sync clock.
+      if (r.ok && this.lastFullSyncAt === -Infinity) this.lastFullSyncAt = now;
+      return "sync";
+    }
+    if (now - this.lastRequestAt >= this.cfg.heartbeatSeconds * 1000) {
+      await this.heartbeat();
+      return "heartbeat";
+    }
+    return "idle";
+  }
+}
+
+/** Split rows into batches of at most `maxRows` rows and about `maxBytes` of JSON. */
+export function batches<T>(rows: T[], maxRows: number, maxBytes: number): T[][] {
+  const out: T[][] = [];
+  let cur: T[] = [];
+  let size = 0;
+  for (const r of rows) {
+    const n = Buffer.byteLength(JSON.stringify(r)) + 1;
+    if (cur.length && (cur.length >= maxRows || size + n > maxBytes)) {
+      out.push(cur);
+      cur = [];
+      size = 0;
+    }
+    cur.push(r);
+    size += n;
+  }
+  if (cur.length) out.push(cur);
+  return out;
+}
+
+function parseArgs(argv: string[]): { config: string; once: boolean; dryRun: boolean } {
+  let config = join(homedir(), ".config", "ai-insight-mcp", "t3-sender.env");
+  let once = false;
+  let dryRun = false;
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i]!;
+    if (a === "--once") once = true;
+    else if (a === "--dry-run") dryRun = true;
+    else if (a === "--config" && i + 1 < argv.length) config = argv[++i]!;
+    else throw new Error(`unknown argument: ${a} (use --config <file> [--once | --dry-run])`);
+  }
+  return { config, once, dryRun };
+}
+
+if (import.meta.main) {
+  let args: ReturnType<typeof parseArgs>;
+  let cfg: SenderConfig;
+  try {
+    args = parseArgs(process.argv.slice(2));
+    cfg = loadSenderConfig(args.config);
+  } catch (e) {
+    console.error(e instanceof Error ? e.message : String(e));
+    process.exit(1);
+  }
+  const sender = new T3Sender(cfg);
+  if (args.dryRun) {
+    const { scanned, changed } = sender.pending();
+    console.log(JSON.stringify({ dry_run: true, scanned, changed: changed.length, batches: batches(changed, BATCH_ROWS, BATCH_BYTES).length }));
+    sender.close();
+    process.exit(0);
+  }
+  let release: () => void;
+  try {
+    release = acquireLock(`${cfg.statePath}.lock`);
+  } catch (e) {
+    console.error(e instanceof Error ? e.message : String(e));
+    process.exit(1);
+  }
+  if (args.once) {
+    const r = await sender.sync();
+    const hb = await sender.heartbeat();
+    sender.close();
+    release();
+    process.exit(r.ok && hb ? 0 : 1);
+  }
+  let stopping = false;
+  let wake: (() => void) | null = null;
+  const stop = (sig: string) => {
+    if (stopping) return;
+    stopping = true;
+    console.log(JSON.stringify({ event: "stop", signal: sig }));
+    wake?.();
+  };
+  process.on("SIGTERM", () => stop("SIGTERM"));
+  process.on("SIGINT", () => stop("SIGINT"));
+  console.log(JSON.stringify({ event: "start", version: SENDER_VERSION, poll_seconds: cfg.pollSeconds, heartbeat_seconds: cfg.heartbeatSeconds }));
+  try {
+    while (!stopping) {
+      try {
+        await sender.tick();
+      } catch (e) {
+        // e.g. the database is briefly unreadable; the next poll retries.
+        console.log(JSON.stringify({ event: "error", error: (e instanceof Error ? e.message : String(e)).slice(0, 200) }));
+      }
+      if (stopping) break;
+      await new Promise<void>((resolve) => {
+        const t = setTimeout(resolve, cfg.pollSeconds * 1000);
+        wake = () => { clearTimeout(t); resolve(); };
+      });
+      wake = null;
+    }
+  } finally {
+    sender.close();
+    release();
+  }
+  process.exit(0);
+}

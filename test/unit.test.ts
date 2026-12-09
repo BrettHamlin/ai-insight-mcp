@@ -8,6 +8,7 @@ import { cut, fit, validateReadOnlySql } from "../src/util.ts";
 import { assertGeminiSessions } from "./gemini-sessions.helpers.ts";
 import { assertShipT3Threads, assertThreadTree } from "./thread-tree.helpers.ts";
 import { assertSkillChains } from "./skill-chains.helpers.ts";
+import { assertIngest } from "./ingest.helpers.ts";
 
 test("server logic: read-only SQL validation, small output, body parsing, ClickHouse escaping", async () => {
   // query validator: one read-only SELECT; literals, heredocs and comments can't fool it
@@ -78,4 +79,5 @@ test("server logic: read-only SQL validation, small output, body parsing, ClickH
   await assertShipT3Threads();
   await assertThreadTree();
   await assertSkillChains();
+  await assertIngest();
 });
