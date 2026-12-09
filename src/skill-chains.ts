@@ -24,7 +24,7 @@ import { stripReminders } from "./bodies.ts";
 import type { ClickHouse, Row } from "./ch.ts";
 import { SESSION_EXPR, lit } from "./sql.ts";
 import type { ToolDef } from "./tools.ts";
-import { type Range, range } from "./util.ts";
+import { OUTPUT_BUDGET, type Range, cut, range } from "./util.ts";
 
 export type SkillConfidence = "high" | "low";
 export type SkillSource = "declared" | "auto";
@@ -35,6 +35,7 @@ export interface SkillCallEvent {
   index: number;
   confidence: SkillConfidence;
   via: SkillCallVia;
+  callId?: string;
 }
 
 export interface BypassHitEvent {
@@ -42,6 +43,7 @@ export interface BypassHitEvent {
   /** Child skill name for which this bypass pattern matched ("" for per-parent custom key). */
   child: string;
   label: string;
+  callId?: string;
 }
 
 export interface SessionSignals {
@@ -135,14 +137,18 @@ const LAUNCHING_SKILL_RE = /Launching skill:\s*([A-Za-z0-9_:.-]+)/g;
 const RAW_SKILL_CALL_RE = /"name"\s*:\s*"Skill"\s*,\s*"input"\s*:\s*\{[^}]{0,250}"skill"\s*:\s*"([A-Za-z0-9_:.-]+)"/g;
 // Require SKILL.md to end at path/token boundary so SKILL.md.bak does not match; allow relative `skills/<name>/SKILL.md`.
 const SKILL_MD_PATH_RE = /(?:^|\/)skills\/([A-Za-z0-9_.-]+)\/SKILL\.md(?=$|[\s"'`),;:|&])/g;
-// Anchor shell reader commands to command start or shell operator so `echo "cat ..."` does not match.
+// Anchor shell reader commands to command start or shell operator; allow options (`--`, `-n '1,20p'`) and quoted paths.
 const SHELL_READ_SKILL_MD_RE =
-  /(?:^|[;&|\n]\s*)(?:cat|sed\s+-n\s+'[^']*'|sed\s+-n\s+"[^"]*"|head(?:\s+-n\s*\d+)?|tail(?:\s+-n\s*\d+)?|nl\s+-ba|bat|less)\s+(?:[^\s"'`;&|\n]*\/)?skills\/([A-Za-z0-9_.-]+)\/SKILL\.md(?=$|[\s"'`),;:|&])/g;
+  /(?:^|[;&|\n]\s*)(?:cat|sed|head|tail|nl|bat|less)\s+(?:(?:--|-n\s*(?:'[^']*'|"[^"]*"|\d+)|-[A-Za-z0-9-]+(?:\s+(?:'[^']*'|"[^"]*"|\d+))?)\s+)*["']?(?:[^\s"'`;&|\n]*\/)?skills\/([A-Za-z0-9_.-]+)\/SKILL\.md(?=$|[\s"'`),;:|&])/g;
 
-// ClickHouse RE2 patterns matching actual SKILL.md file/shell reads (not system-prompt catalog listings).
+// ClickHouse RE2 patterns matching actual SKILL.md file/shell reads in both Anthropic tool_use and OpenAI JSON-encoded arguments.
 const CH_SKILL_MD_READ_RES = [
-  String.raw`(?:^|[;&|\n]\s*)(?:cat|sed -n '[^']*'|head(?: -n ?\d+)?|tail(?: -n ?\d+)?|nl -ba|bat|less) +[^ "\\;\n]*skills/([A-Za-z0-9_.-]+)/SKILL\.md(?:$|[ "'` + "`" + `);|&\n])`,
-  String.raw`"(?:file_path|path|Path|file|target_file)":\s*"[^"]*skills/([A-Za-z0-9_.-]+)/SKILL\.md"`,
+  String.raw`(?:^|[;&|\n"]\s*)(?:cat|sed|head|tail|nl|bat|less)\s+(?:(?:--|-n\s*(?:'[^']*'|\\?"[^"\\]*\\?"|\d+)|-[A-Za-z0-9-]+)\s+)*\\?["']?(?:[^\s"'` +
+    "`" +
+    String.raw`;\\|&\n]*\/)?skills\/[A-Za-z0-9_.-]+\/SKILL\.md(?:$|[\s"'` +
+    "`" +
+    String.raw`);|&\\])`,
+  String.raw`\\?"(?:file_path|path|Path|file|target_file)\\?"\s*:\s*\\?"[^"\\]*skills\/[A-Za-z0-9_.-]+\/SKILL\.md\\?"`,
 ];
 
 const DEFAULT_CONFIG_PATH = resolve(dirname(import.meta.dir), "skills.expect.json");
@@ -337,12 +343,12 @@ function isReadTool(toolName: string): boolean {
   return READ_TOOL_NAMES.has(base) || /(?:^|[_:])(read|read_file|view_file)$/.test(base);
 }
 
-function scanLaunchingMarkers(text: string, index: number, out: SkillCallEvent[]) {
+function scanLaunchingMarkers(text: string, index: number, out: SkillCallEvent[], callId?: string) {
   LAUNCHING_SKILL_RE.lastIndex = 0;
   let m: RegExpExecArray | null;
   while ((m = LAUNCHING_SKILL_RE.exec(text)) !== null) {
     const skill = normalizeSkillName(m[1] ?? "");
-    if (skill) out.push({ skill, index, confidence: "high", via: "launching_marker" });
+    if (skill) out.push({ skill, index, confidence: "high", via: "launching_marker", ...(callId ? { callId } : {}) });
   }
 }
 
@@ -353,6 +359,7 @@ function recordToolInvocation(
   bypassRules: CompiledBypassRule[],
   skillCalls: SkillCallEvent[],
   bypassHits: BypassHitEvent[],
+  callId?: string,
 ) {
   const parsed = parseMaybeJson(rawInput);
   const wrappedToolName = extractWrappedToolName(toolName, parsed);
@@ -363,10 +370,10 @@ function recordToolInvocation(
   for (const rule of bypassRules) {
     if (rule.target === "tool_name") {
       if (rule.re.test(toolName) || (wrappedToolName && rule.re.test(wrappedToolName))) {
-        bypassHits.push({ index, child: rule.child, label: rule.label });
+        bypassHits.push({ index, child: rule.child, label: rule.label, ...(callId ? { callId } : {}) });
       }
     } else if (exec && rule.re.test(commandText)) {
-      bypassHits.push({ index, child: rule.child, label: rule.label });
+      bypassHits.push({ index, child: rule.child, label: rule.label, ...(callId ? { callId } : {}) });
     }
   }
 
@@ -375,7 +382,7 @@ function recordToolInvocation(
     const sk = (parsed as Record<string, unknown>).skill;
     if (typeof sk === "string") {
       const normalized = normalizeSkillName(sk);
-      if (normalized) skillCalls.push({ skill: normalized, index, confidence: "high", via: "skill_tool" });
+      if (normalized) skillCalls.push({ skill: normalized, index, confidence: "high", via: "skill_tool", ...(callId ? { callId } : {}) });
     }
     return;
   }
@@ -388,7 +395,7 @@ function recordToolInvocation(
       let m: RegExpExecArray | null;
       while ((m = SKILL_MD_PATH_RE.exec(fp)) !== null) {
         const normalized = normalizeSkillName(m[1] ?? "");
-        if (normalized) skillCalls.push({ skill: normalized, index, confidence: "low", via: "skill_md_read" });
+        if (normalized) skillCalls.push({ skill: normalized, index, confidence: "low", via: "skill_md_read", ...(callId ? { callId } : {}) });
       }
     }
     return;
@@ -400,7 +407,7 @@ function recordToolInvocation(
     let m: RegExpExecArray | null;
     while ((m = SHELL_READ_SKILL_MD_RE.exec(commandText)) !== null) {
       const normalized = normalizeSkillName(m[1] ?? "");
-      if (normalized) skillCalls.push({ skill: normalized, index, confidence: "low", via: "skill_md_read" });
+      if (normalized) skillCalls.push({ skill: normalized, index, confidence: "low", via: "skill_md_read", ...(callId ? { callId } : {}) });
     }
   }
 }
@@ -440,16 +447,16 @@ export function extractSessionSignals(body: string, config: SkillExpectConfig): 
     }
   };
 
-  const scanToolResultContent = (content: unknown, eventIndex: number) => {
+  const scanToolResultContent = (content: unknown, eventIndex: number, callId?: string) => {
     if (typeof content === "string") {
-      if (content.includes("Launching skill:")) scanLaunchingMarkers(content, eventIndex, skillCalls);
+      if (content.includes("Launching skill:")) scanLaunchingMarkers(content, eventIndex, skillCalls, callId);
       return;
     }
     if (Array.isArray(content)) {
       for (const item of content) {
         if (item && typeof item === "object" && typeof (item as any).text === "string") {
           const t = (item as any).text as string;
-          if (t.includes("Launching skill:")) scanLaunchingMarkers(t, eventIndex, skillCalls);
+          if (t.includes("Launching skill:")) scanLaunchingMarkers(t, eventIndex, skillCalls, callId);
         }
       }
     }
@@ -471,11 +478,13 @@ export function extractSessionSignals(body: string, config: SkillExpectConfig): 
     if (m.type === "function_call" || m.type === "custom_tool_call" || m.type === "local_shell_call") {
       const name = String(m.name ?? (m.type === "local_shell_call" ? "local_shell_call" : ""));
       const input = m.arguments ?? m.input ?? m.action;
-      recordToolInvocation(name, input, idx++, bypassRules, skillCalls, bypassHits);
+      const callId = typeof m.call_id === "string" ? m.call_id : typeof m.id === "string" ? m.id : undefined;
+      recordToolInvocation(name, input, idx++, bypassRules, skillCalls, bypassHits, callId);
       continue;
     }
     if (m.type === "function_call_output" || m.type === "custom_tool_call_output" || m.type === "local_shell_call_output") {
-      scanToolResultContent(m.output, idx++);
+      const callId = typeof m.call_id === "string" ? m.call_id : typeof m.id === "string" ? m.id : undefined;
+      scanToolResultContent(m.output, idx++, callId);
       continue;
     }
 
@@ -498,9 +507,11 @@ export function extractSessionSignals(body: string, config: SkillExpectConfig): 
       for (const b of content) {
         if (!b || typeof b !== "object") continue;
         if (b.type === "tool_result") {
-          scanToolResultContent(b.content, idx++);
+          const callId = typeof b.tool_use_id === "string" ? b.tool_use_id : undefined;
+          scanToolResultContent(b.content, idx++, callId);
         } else if (b.functionResponse) {
-          scanToolResultContent(JSON.stringify(b.functionResponse.response ?? ""), idx++);
+          const callId = typeof b.functionResponse.id === "string" ? b.functionResponse.id : undefined;
+          scanToolResultContent(JSON.stringify(b.functionResponse.response ?? ""), idx++, callId);
         } else if (typeof b.text === "string" && (b.type === undefined || b.type === "text" || b.type === "input_text")) {
           userTexts.push(b.text);
         }
@@ -513,9 +524,11 @@ export function extractSessionSignals(body: string, config: SkillExpectConfig): 
       for (const b of content) {
         if (!b || typeof b !== "object") continue;
         if (b.type === "tool_use" || b.type === "function_call" || b.type === "custom_tool_call") {
-          recordToolInvocation(String(b.name ?? ""), b.input ?? b.arguments, idx++, bypassRules, skillCalls, bypassHits);
+          const callId = typeof b.id === "string" ? b.id : typeof b.call_id === "string" ? b.call_id : undefined;
+          recordToolInvocation(String(b.name ?? ""), b.input ?? b.arguments, idx++, bypassRules, skillCalls, bypassHits, callId);
         } else if (b.functionCall) {
-          recordToolInvocation(String(b.functionCall.name ?? ""), b.functionCall.args, idx++, bypassRules, skillCalls, bypassHits);
+          const callId = typeof b.functionCall.id === "string" ? b.functionCall.id : undefined;
+          recordToolInvocation(String(b.functionCall.name ?? ""), b.functionCall.args, idx++, bypassRules, skillCalls, bypassHits, callId);
         } else if (typeof b.text === "string" && !b.thought) {
           if (b.text.includes("Launching skill:")) scanLaunchingMarkers(b.text, idx++, skillCalls);
         }
@@ -535,14 +548,28 @@ function isPrefixSnapshot(prior: SessionSignals, candidate: SessionSignals): boo
   for (let i = 0; i < candidate.skillCalls.length; i++) {
     const a = prior.skillCalls[i]!;
     const b = candidate.skillCalls[i]!;
-    if (a.skill !== b.skill || a.index !== b.index || a.confidence !== b.confidence || a.via !== b.via) return false;
+    if (a.skill !== b.skill || a.index !== b.index || a.confidence !== b.confidence || a.via !== b.via || a.callId !== b.callId) {
+      return false;
+    }
   }
   for (let i = 0; i < candidate.bypassHits.length; i++) {
     const a = prior.bypassHits[i]!;
     const b = candidate.bypassHits[i]!;
-    if (a.child !== b.child || a.label !== b.label || a.index !== b.index) return false;
+    if (a.child !== b.child || a.label !== b.label || a.index !== b.index || a.callId !== b.callId) return false;
   }
   return true;
+}
+
+function isSameSkillInvocation(pre: SkillCallEvent, ev: SkillCallEvent): boolean {
+  if (pre.callId && ev.callId) return pre.callId === ev.callId;
+  if (pre.callId || ev.callId) return false;
+  return pre.index === ev.index && pre.via === ev.via;
+}
+
+function isSameBypassInvocation(pre: BypassHitEvent, bh: BypassHitEvent): boolean {
+  if (pre.callId && bh.callId) return pre.callId === bh.callId && pre.label === bh.label;
+  if (pre.callId || bh.callId) return false;
+  return pre.index === bh.index && pre.label === bh.label;
 }
 
 const pct = (n: number, d: number): number | null => (d ? Math.round((1000 * n) / d) / 10 : null);
@@ -792,12 +819,10 @@ export function evaluateSessionChains(
           const matching = snap.skillCalls.filter(
             (ev) => (includeLow || ev.confidence === "high") && ev.skill === ch.child && ev.index >= minIdx,
           );
-          // If parent is absent from a later snapshot, ignore events whose (index, via) exactly match pre-parent calls in origin.
+          // If parent is absent from a later snapshot, ignore events matching a pre-parent origin invocation (by callId when present).
           const postParentMatches = Number.isFinite(parentInSnap)
             ? matching
-            : matching.filter(
-                (ev) => !preParentOriginCalls.some((pre) => pre.index === ev.index && pre.via === ev.via),
-              );
+            : matching.filter((ev) => !preParentOriginCalls.some((pre) => isSameSkillInvocation(pre, ev)));
           for (const ev of postParentMatches) {
             if (childConfidence === null || ev.confidence === "high") childConfidence = ev.confidence;
           }
@@ -850,7 +875,7 @@ export function evaluateSessionChains(
                 bh.child === bypassKey &&
                 bh.index >= minIdx &&
                 (Number.isFinite(parentInSnap) ||
-                  !preParentOriginBypasses.some((pre) => pre.index === bh.index && pre.label === bh.label)),
+                  !preParentOriginBypasses.some((pre) => isSameBypassInvocation(pre, bh))),
             );
             if (hit) { bypassVia = hit.label; break; }
           }
@@ -946,7 +971,7 @@ export function evaluateSessionChains(
     .slice(0, 10)
     .map(([skill, count]) => ({ skill, sessions: count }));
 
-  return {
+  const report: SkillChainsReport = {
     range: opts.range,
     sessions_scanned: sessions.length,
     filters: { skill: skillFilter, include_low_confidence: includeLow },
@@ -958,6 +983,47 @@ export function evaluateSessionChains(
       known_gap: "Child skills invoked in delegated T3 child threads run as separate sessions and are not linked until ChildSessionResolver is wired to thread-linking.",
     },
   };
+  return enforceUtf8ByteCap(report, OUTPUT_BUDGET);
+}
+
+/** Ensure serialized JSON fits within `maxBytes` UTF-8 bytes even with multibyte model/session strings. */
+function enforceUtf8ByteCap(report: SkillChainsReport, maxBytes: number): SkillChainsReport {
+  const utf8Size = (v: unknown) => Buffer.byteLength(JSON.stringify(v), "utf8");
+  if (utf8Size(report) <= maxBytes) return report;
+
+  const shortenStrings = (cap: number) => {
+    for (const p of report.parents) {
+      for (const m of p.by_model) m.model = cut(m.model, cap);
+      for (const ex of p.example_sessions) ex.model = cut(ex.model, cap);
+      for (const ch of p.expected_children) {
+        for (const e of ch.examples.called) e.model = cut(e.model, cap);
+        for (const e of ch.examples.bypassed) e.model = cut(e.model, cap);
+        for (const e of ch.examples.missing) e.model = cut(e.model, cap);
+      }
+    }
+  };
+
+  for (const cap of [64, 32, 16]) {
+    shortenStrings(cap);
+    if (utf8Size(report) <= maxBytes) return report;
+  }
+  for (const p of report.parents) {
+    p.example_sessions = p.example_sessions.slice(0, 2);
+    for (const ch of p.expected_children) {
+      ch.examples.called = ch.examples.called.slice(0, 1);
+      ch.examples.bypassed = ch.examples.bypassed.slice(0, 1);
+      ch.examples.missing = ch.examples.missing.slice(0, 1);
+    }
+  }
+  if (utf8Size(report) <= maxBytes) return report;
+  for (const p of report.parents) {
+    p.by_day = p.by_day.slice(-7);
+    p.by_model = p.by_model.slice(0, 5);
+  }
+  while (report.parents.length > 1 && utf8Size(report) > maxBytes) {
+    report.parents.pop();
+  }
+  return report;
 }
 
 /** Build the cheap pre-filter WHERE predicate for candidate skill-bearing requests. */
@@ -970,12 +1036,13 @@ export function buildCandidateWhereSql(
     `position(request_body, 'Launching skill: ') > 0`,
   ];
   if (opts.includeLowConfidence) {
-    // Cheap position() short-circuit followed by actual read/shell-read check so catalog listings don't fill max_sessions.
+    // Cheap position() short-circuit followed by actual read/shell-read check (handles both raw JSON and JSON-encoded arguments).
     const readChecks = CH_SKILL_MD_READ_RES.map((re) => `match(request_body, ${lit(re)})`).join(" OR ");
-    markers.push(`(position(request_body, '/SKILL.md') > 0 AND (${readChecks}))`);
+    markers.push(`(position(request_body, 'SKILL.md') > 0 AND (${readChecks}))`);
   }
 
   const triggerPhrases = new Set<string>();
+  const slashSkills = new Set<string>();
   const addSpecTriggers = (skill: string, triggers?: string[]) => {
     let added = false;
     for (const tr of triggers ?? []) {
@@ -985,7 +1052,7 @@ export function buildCandidateWhereSql(
         added = true;
       }
     }
-    if (added) triggerPhrases.add(`/${skill}`);
+    if (added) slashSkills.add(skill);
   };
 
   if (opts.skillFilter) {
@@ -999,6 +1066,11 @@ export function buildCandidateWhereSql(
   for (const phrase of triggerPhrases) {
     markers.push(`positionCaseInsensitive(request_body, ${lit(phrase)}) > 0`);
   }
+  for (const sk of slashSkills) {
+    // Require quote/whitespace before `/<skill>` and non-path boundary after so `/skills/<skill>/SKILL.md` catalogs do not match.
+    const slashRe = `(?i)["\\s\\n\\r]/${escapeRegExp(sk)}(?:$|[\\s,.:;!?()"\\\\])`;
+    markers.push(`(positionCaseInsensitive(request_body, ${lit(`/${sk}`)}) > 0 AND match(request_body, ${lit(slashRe)}))`);
+  }
 
   const baseMarker = `(${markers.join(" OR ")})`;
   if (!opts.skillFilter) return baseMarker;
@@ -1011,8 +1083,12 @@ export function buildCandidateWhereSql(
 interface CandidateRow extends Row {
   sid: string;
   last_ts: string;
-  matched_trace: string;
-  matched_ts: string;
+  matched_earliest_trace: string;
+  matched_earliest_ts: string;
+  matched_richest_trace: string;
+  matched_richest_ts: string;
+  matched_latest_trace: string;
+  matched_latest_ts: string;
 }
 
 interface SessionMetaRow extends Row {
@@ -1105,8 +1181,12 @@ export async function runSkillChains(
   const candidates = await ch.query<CandidateRow>(
     `SELECT sid,
         max(ts) AS last_ts,
-        argMax(trace_id, (NOT is_error, req_bytes, ts)) AS matched_trace,
-        argMax(ts, (NOT is_error, req_bytes, ts)) AS matched_ts
+        argMin(trace_id, ts) AS matched_earliest_trace,
+        min(ts) AS matched_earliest_ts,
+        argMax(trace_id, (NOT is_error, req_bytes, ts)) AS matched_richest_trace,
+        argMax(ts, (NOT is_error, req_bytes, ts)) AS matched_richest_ts,
+        argMax(trace_id, (NOT is_error, ts)) AS matched_latest_trace,
+        argMax(ts, (NOT is_error, ts)) AS matched_latest_ts
       FROM (
         SELECT ts, trace_id, is_error, ${REQ_BYTES} AS req_bytes, ${SESSION_EXPR} AS sid
         FROM proxy_requests
@@ -1150,7 +1230,11 @@ export async function runSkillChains(
       add(m.richest_trace, m.richest_ts);
       add(m.latest_trace, m.latest_ts);
     }
-    if (c) add(c.matched_trace, c.matched_ts);
+    if (c) {
+      add(c.matched_earliest_trace, c.matched_earliest_ts);
+      add(c.matched_richest_trace, c.matched_richest_ts);
+      add(c.matched_latest_trace, c.matched_latest_ts);
+    }
     return [...seen.entries()]
       .map(([id, ts]) => ({ id, ts }))
       .sort((a, b) => (a.ts < b.ts ? -1 : a.ts > b.ts ? 1 : 0));

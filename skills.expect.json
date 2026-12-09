@@ -11,12 +11,12 @@
       {
         "label": "gh pr create",
         "target": "exec",
-        "regex": "\\bgh\\s+pr\\s+create\\b(?![^\\n;|&]*(?:^|\\s)(?:--help|-h)(?:$|\\s))"
+        "regex": "\\bgh\\s+pr\\s+create\\b(?![^\\n;|&]*(?:^|\\s)(?:--help|-h)(?:$|[\\s;|&)]))"
       },
       {
         "label": "gh api pulls",
         "target": "exec",
-        "regex": "\\bgh\\s+api\\b[^\\n;|&]*(?:(?:-X\\s*POST|--method(?:=|\\s+)POST|\\s-[fF]\\s|--(?:raw-)?field\\b|--input\\b)[^\\n;|&]*repos/[^\\s\"'`]+/pulls\\b|repos/[^\\s\"'`]+/pulls\\b[^\\n;|&]*(?:-X\\s*POST|--method(?:=|\\s+)POST|\\s-[fF]\\s|--(?:raw-)?field\\b|--input\\b))"
+        "regex": "\\bgh\\s+api\\b(?![^\\n;|&]*(?:-X\\s*|--method(?:=|\\s+))(?:GET|PUT|PATCH|DELETE|HEAD)\\b)[^\\n;|&]*(?:(?:-X\\s*POST|--method(?:=|\\s+)POST|\\s-[fF]\\s|--(?:raw-)?field\\b|--input\\b)[^\\n;|&]*repos/[^\\s\"'`/]+/[^\\s\"'`/]+/pulls(?=$|[\\s\"'`?;&|])|repos/[^\\s\"'`/]+/[^\\s\"'`/]+/pulls(?=$|[\\s\"'`?;&|])[^\\n;|&]*(?:-X\\s*POST|--method(?:=|\\s+)POST|\\s-[fF]\\s|--(?:raw-)?field\\b|--input\\b))"
       },
       {
         "label": "pull_request_create",
