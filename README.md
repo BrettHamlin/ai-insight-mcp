@@ -290,8 +290,10 @@ in the plist), then start it, so the old and new code never run at once.
 Each step runs only if the one before it succeeded, and the stop also succeeds when the sender is
 already stopped (`launchctl print` exits 113 only for a service that isn't loaded; any other
 failure stops the sequence), so it can be rerun after a failed update. `bootout --wait` returns
-only once the old process has exited (it finishes its current sync first, at most the 60 s request
-timeout); `systemctl stop` already waits.
+only once the old process has exited. launchd sends SIGTERM, and if the sender is still inside a
+request after launchd's exit timeout (5 s by default) it sends SIGKILL; the kernel drops the lock
+either way, and the interrupted upload is resent from `pending` by the new sender. `systemctl stop`
+also waits (SIGKILL after its 90 s default).
 
 ```sh
 # macOS

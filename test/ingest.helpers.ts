@@ -1138,7 +1138,7 @@ export async function assertIngest(): Promise<void> {
     // no lock behind.
     const holderSrc = (tag: string, holdMs: number) =>
       `import { acquireLock } from ${JSON.stringify(senderModule)};` +
-      `try { acquireLock(${JSON.stringify(lockPath)}); console.log("won ${tag}"); } catch (e) { console.log("refused ${tag}"); }` +
+      `try { acquireLock(${JSON.stringify(lockPath)}); console.log("won ${tag}"); } catch (e) { console.log("refused ${tag} " + (e instanceof Error ? e.message : String(e))); }` +
       `setTimeout(() => process.exit(0), ${holdMs});`;
     const holder = Bun.spawn([process.execPath, "-e", holderSrc("h", 60_000)], { stdout: "pipe" });
     try {
@@ -1159,8 +1159,14 @@ export async function assertIngest(): Promise<void> {
     // Round 7 F1: two senders starting together over a stale lock file: exactly one wins.
     writeFileSync(lockPath, String(deadPid));
     const racers = ["a", "b"].map((tag) => Bun.spawn([process.execPath, "-e", holderSrc(tag, 3_000)], { stdout: "pipe" }));
-    const raceOut = await Promise.all(racers.map(async (p) => (await new Response(p.stdout).text()).trim().split(" ")[0]));
-    expect(raceOut.sort()).toEqual(["refused", "won"]);
+    const raceOut = await Promise.all(racers.map(async (p) => (await new Response(p.stdout).text()).trim()));
+    const winner = racers[raceOut.findIndex((l) => l.startsWith("won "))];
+    const loser = raceOut.find((l) => l.startsWith("refused ")) ?? "";
+    expect(raceOut.map((l) => l.split(" ")[0]).sort()).toEqual(["refused", "won"]);
+    // The loser was refused by the lock itself: it names the winner, or (reading the file before the
+    // winner rewrote it) the dead pid, or "unknown" (between the winner's truncate and write).
+    const lockHeld = (pid: string | number) => `another t3-thread-sender is running (pid ${pid}, lock ${lockPath})`;
+    expect([lockHeld(winner?.pid ?? -1), lockHeld(deadPid), lockHeld("unknown")]).toContain(loser.slice(loser.indexOf(" ", "refused ".length) + 1));
 
     // (h) the backfill shipper refuses a real ship without an explicit known machine.
     const known = "macbook-air, mac-mini, omarchy, karens-mac";
