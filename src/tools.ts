@@ -214,7 +214,7 @@ const getConversation: ToolDef = {
     }
     const stats = await ch.query(`SELECT count() requests, min(ts) first, max(ts) last, groupUniqArray(model) models, any(client) AS session_client,
         sum(input_tokens) AS input_sum, sum(output_tokens) AS output_sum, sum(cached_tokens) AS cached_sum,
-        argMax(trace_id, JSONLength(request_body, ${MSG_KEY})) AS richest
+        argMax(trace_id, (NOT is_error, JSONLength(request_body, ${MSG_KEY}), ts)) AS richest, argMax(ts, (NOT is_error, JSONLength(request_body, ${MSG_KEY}), ts)) AS richest_ts
       FROM proxy_requests WHERE ${where}`, params);
     const st = stats[0];
     if (!st || Number(st.requests) === 0) throw new Error(`no requests for session ${sid}`);
@@ -225,14 +225,18 @@ const getConversation: ToolDef = {
     let turns = conversation(String(r.request_body ?? ""));
     const ans = answerText(String(r.response_body ?? ""));
     if (ans) turns.push({ role: "assistant", text: ans });
-    // The latest request holds fewer messages than an earlier one (compaction or a model switch): show both, nothing lost.
+    // An earlier request held more history than the latest one (compaction or a model switch):
+    // show it first, unless the latest request already contains it (no duplication).
     let compacted_from: unknown = null;
-    if (st.richest && st.richest !== r.trace_id) {
+    if (st.richest && st.richest !== r.trace_id && String(st.richest_ts) < String(r.ts)) {
       const old = conversation(String((await fetchRequest(ch, String(st.richest))).request_body ?? ""));
-      compacted_from = st.richest;
-      turns = [...old, { role: "assistant", text: "[earlier history above; the session's latest request (after compaction or a model switch) follows]" }, ...turns];
+      const contained = old.length <= turns.length && old.every((t, i) => t.role === turns[i]!.role && t.text === turns[i]!.text);
+      if (!contained) {
+        compacted_from = st.richest;
+        turns = [...old, { role: "assistant", text: "[earlier history above; the session's latest request (after compaction or a model switch) follows]" }, ...turns];
+      }
     }
-    const { richest: _r, ...rest } = st;
+    const { richest: _r, richest_ts: _rt, ...rest } = st;
     return { session_id: sid, ...rest, rebuilt_from_trace: r.trace_id, compacted_from, total_turns: turns.length, ...pageOf(turns, page, page_size) };
   },
 };
