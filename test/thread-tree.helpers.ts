@@ -749,6 +749,7 @@ export async function assertThreadTree(): Promise<void> {
   expect(parsed.found).toBe(true);
   expect(parsed.truncated).toBe(true);
   expect(parsed.roots[0].thread_id).toBe("w-root");
-  expect(parsed.roots[0].children.length).toBeGreaterThan(0);
-  expect(parsed.roots[0].children.length).toBeLessThan(120);
+  // The 50-node cap keeps the root plus 49 children; they come back in lexicographic id order.
+  const wantChildIds = Array.from({ length: 49 }, (_, i) => `w-child-${i}`).sort();
+  expect(parsed.roots[0].children.map((c: { thread_id: string }) => c.thread_id)).toEqual(wantChildIds);
 }
