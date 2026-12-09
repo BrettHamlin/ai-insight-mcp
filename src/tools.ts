@@ -2,6 +2,18 @@ import { z } from "zod";
 import type { ClickHouse, Row } from "./ch.ts";
 import { answerText, conversation, latestUserText } from "./bodies.ts";
 import { CORRECTION_RE, ERROR_CAUSE_EXPR, LAST_MSG, MSG_KEY, PREV_ASSISTANT_TEXT, SESSION_EXPR, lit, msgRole, msgText } from "./sql.ts";
+import {
+  GEMINI_CLIENT,
+  GEMINI_SID_COL,
+  SESSION_WITH_GEMINI_EXPR,
+  geminiConversationStatsSql,
+  geminiFirstRawExpr,
+  geminiSessionFromPartsExpr,
+  geminiSessionized,
+  geminiSysRawExpr,
+  isGeminiSessionId,
+  mergeTopSessions,
+} from "./gemini-sessions.ts";
 import { MAX_QUERY_ROWS, OUTPUT_BUDGET, STRING_CAP, capStrings, cut, range, validateReadOnlySql } from "./util.ts";
 
 export interface ToolDef {
@@ -26,7 +38,7 @@ function sessionized(cols: string, where = "1"): string {
   return `SELECT *, if(sid0 != '', sid0, 'gap:' || client || ':' || toString(toUnixTimestamp64Milli(min(ts) OVER (PARTITION BY client, sid0, grp)))) AS session_id
 FROM (SELECT *, sum(brk) OVER (PARTITION BY client, sid0 ORDER BY ts ROWS UNBOUNDED PRECEDING) AS grp
   FROM (SELECT *,
-      if(dateDiff('second', lagInFrame(ts, 1, toDateTime64(0, 3, 'UTC')) OVER (PARTITION BY client, sid0 ORDER BY ts ROWS BETWEEN 1 PRECEDING AND CURRENT ROW), ts) > ${GAP_SECONDS}, 1, 0) AS brk
+      if(dateDiff('millisecond', lagInFrame(ts, 1, toDateTime64(0, 3, 'UTC')) OVER (PARTITION BY client, sid0 ORDER BY ts ROWS BETWEEN 1 PRECEDING AND CURRENT ROW), ts) > ${GAP_SECONDS * 1000}, 1, 0) AS brk
     FROM (SELECT ts, client, ${cols}, ${SESSION_EXPR} AS sid0 FROM proxy_requests WHERE ${RANGE_WHERE} AND ${where})))`;
 }
 
@@ -63,7 +75,7 @@ const describeData: ToolDef = {
             request_body: "raw JSON request (messages / input / contents)", response_body: "raw response; SSE text for streams",
             upstream: "upstream URL", headers: "request headers, 'Name: value' lines, secrets redacted",
           },
-          sessions: "Claude: X-Claude-Code-Session-Id header (= metadata.user_id.session_id). Codex/T3: Session-Id header (or X-Codex-Turn-Metadata session_id; usually = prompt_cache_key). Gemini has none: grouped by 30-min gaps as 'gap:<client>:<startMs>'.",
+          sessions: "Claude: X-Claude-Code-Session-Id header (= metadata.user_id.session_id). Codex/T3: Session-Id header (or X-Codex-Turn-Metadata session_id; usually = prompt_cache_key). Gemini (google-genai-sdk): stable 'gemini:<16-hex>' fingerprint of contents[0] + systemInstruction (falls back to 30-min 'gap:google-genai-sdk:<startMs>' when contents is absent). Grok/curl: grouped by 30-min gaps as 'gap:<client>:<startMs>'.",
         },
         t3_events: {
           about: "T3 Code telemetry events from each machine (mac-mini, macbook-air, omarchy). properties is a JSON string.",
@@ -129,7 +141,7 @@ const query: ToolDef = {
 async function fetchRequest(ch: ClickHouse, traceId: string): Promise<Row> {
   const rows = await ch.query(`SELECT ts, trace_id, proxy_host, client, model, provider, status, is_error, attempts, duration_ms,
       input_tokens, output_tokens, cached_tokens, length(request_body) AS request_bytes, length(response_body) AS response_bytes,
-      ${SESSION_EXPR} AS session_id, request_body, response_body
+      ${SESSION_WITH_GEMINI_EXPR} AS session_id, request_body, response_body
     FROM proxy_requests WHERE trace_id = {t:String} ORDER BY ts DESC LIMIT 1`, { t: traceId });
   if (!rows[0]) throw new Error(`no request with trace_id ${traceId}`);
   return rows[0];
@@ -179,6 +191,19 @@ const searchPrompts: ToolDef = {
         WHERE ${msgRole("last")} = 'user')
       WHERE positionCaseInsensitiveUTF8(u, {q:String}) > 0
       ORDER BY ts DESC LIMIT 1 BY cityHash64(u) LIMIT {lim:UInt32}`, { ...rg, q: text, pre: jsonSafeToken(text), lim: limit });
+    // Compute Gemini session fingerprints only for the small set of returned Gemini hits.
+    const geminiTraces = rows.filter((r) => !r.session_id && r.client === GEMINI_CLIENT).map((r) => String(r.trace_id));
+    if (geminiTraces.length) {
+      const ids = geminiTraces.map((t) => lit(t)).join(",");
+      const sids = await ch.query(
+        `SELECT trace_id, ${GEMINI_SID_COL} AS sid FROM proxy_requests WHERE ${RANGE_WHERE} AND client = '${GEMINI_CLIENT}' AND trace_id IN (${ids})`,
+        rg,
+      );
+      const byTrace = new Map(sids.map((s) => [String(s.trace_id), String(s.sid ?? "")]));
+      for (const r of rows) {
+        if (!r.session_id && r.client === GEMINI_CLIENT) r.session_id = byTrace.get(String(r.trace_id)) ?? "";
+      }
+    }
     return { range: rg, hits: rows.map(({ u: _u, ...r }) => r), note: "Matches only turn-start requests (the prompt as first sent)." };
   },
 };
@@ -195,33 +220,45 @@ const getConversation: ToolDef = {
   async run(ch, { session_id, trace_id, page = 1, page_size = 12 }) {
     let sid: string = session_id ?? "";
     if (!sid && trace_id) sid = String((await fetchRequest(ch, trace_id)).session_id ?? "");
-    if (!sid) throw new Error("give session_id or a trace_id that has one (Gemini requests: use the gap:* id from context_waste)");
-    let where: string;
-    const params: Record<string, string> = { sid };
+    if (!sid) throw new Error("give session_id or a trace_id that has one (id-less requests without a fingerprint: use the gap:* id from context_waste)");
+    let st: Row | undefined;
+    let latestTraceId = "";
     const gap = /^gap:([^:]+):(\d+)$/.exec(sid);
-    if (gap) {
-      // Rows of that client with no session id, from the start until the first 30-min gap.
-      const start = new Date(Number(gap[2]));
-      const ts = await ch.query<{ ts: string }>(`SELECT ts FROM proxy_requests WHERE client = {c:String} AND ts >= toDateTime64({s:String}, 3, 'UTC')
-          AND ts < toDateTime64({s:String}, 3, 'UTC') + INTERVAL 2 DAY AND ${SESSION_EXPR} = '' ORDER BY ts LIMIT 10000`,
-        { c: gap[1]!, s: start.toISOString().replace("T", " ").replace("Z", "") });
-      let end = start.getTime();
-      for (const r of ts) { const t = Date.parse(r.ts.replace(" ", "T") + "Z"); if (t - end > GAP_SECONDS * 1000) break; end = t; }
-      Object.assign(params, { c: gap[1]!, s: start.toISOString().replace("T", " ").replace("Z", ""), e: new Date(end + 1).toISOString().replace("T", " ").replace("Z", "") });
-      where = `client = {c:String} AND ts >= toDateTime64({s:String}, 3, 'UTC') AND ts < toDateTime64({e:String}, 3, 'UTC') AND ${SESSION_EXPR} = ''`;
+    if (isGeminiSessionId(sid)) {
+      // Single streaming scan over google-genai-sdk rows matching this fingerprint.
+      const stats = await ch.query(geminiConversationStatsSql(), { sid });
+      st = stats[0];
+      latestTraceId = String(st?.latest_trace ?? "");
     } else {
-      where = `position(headers, {sid:String}) > 0 AND ${SESSION_EXPR} = {sid:String}`;
+      let where: string;
+      const params: Record<string, string> = { sid };
+      if (gap) {
+        // Rows of that client with no session id, from the start until the first 30-min gap.
+        const start = new Date(Number(gap[2]));
+        const ts = await ch.query<{ ts: string }>(`SELECT ts FROM proxy_requests WHERE client = {c:String} AND ts >= toDateTime64({s:String}, 3, 'UTC')
+            AND ts < toDateTime64({s:String}, 3, 'UTC') + INTERVAL 2 DAY AND ${SESSION_EXPR} = '' AND ${GEMINI_SID_COL} = '' ORDER BY ts LIMIT 10000`,
+          { c: gap[1]!, s: start.toISOString().replace("T", " ").replace("Z", "") });
+        let end = start.getTime();
+        for (const r of ts) { const t = Date.parse(r.ts.replace(" ", "T") + "Z"); if (t - end > GAP_SECONDS * 1000) break; end = t; }
+        Object.assign(params, { c: gap[1]!, s: start.toISOString().replace("T", " ").replace("Z", ""), e: new Date(end + 1).toISOString().replace("T", " ").replace("Z", "") });
+        where = `client = {c:String} AND ts >= toDateTime64({s:String}, 3, 'UTC') AND ts < toDateTime64({e:String}, 3, 'UTC') AND ${SESSION_EXPR} = '' AND ${GEMINI_SID_COL} = ''`;
+      } else {
+        where = `position(headers, {sid:String}) > 0 AND ${SESSION_EXPR} = {sid:String}`;
+      }
+      const stats = await ch.query(`SELECT count() requests, min(ts) first, max(ts) last, groupUniqArray(model) models, any(client) AS session_client,
+          sum(input_tokens) AS input_sum, sum(output_tokens) AS output_sum, sum(cached_tokens) AS cached_sum,
+          argMax(trace_id, (NOT is_error, JSONLength(request_body, ${MSG_KEY}), ts)) AS richest, argMax(ts, (NOT is_error, JSONLength(request_body, ${MSG_KEY}), ts)) AS richest_ts
+        FROM proxy_requests WHERE ${where}`, params);
+      st = stats[0];
+      if (st && Number(st.requests) > 0) {
+        // Latest successful request (falls back to the latest request in an error-only session).
+        const latest = await ch.query(`SELECT trace_id FROM proxy_requests WHERE ${where}
+            ORDER BY NOT is_error DESC, ts DESC LIMIT 1`, params);
+        latestTraceId = String(latest[0]?.trace_id ?? "");
+      }
     }
-    const stats = await ch.query(`SELECT count() requests, min(ts) first, max(ts) last, groupUniqArray(model) models, any(client) AS session_client,
-        sum(input_tokens) AS input_sum, sum(output_tokens) AS output_sum, sum(cached_tokens) AS cached_sum,
-        argMax(trace_id, (NOT is_error, JSONLength(request_body, ${MSG_KEY}), ts)) AS richest, argMax(ts, (NOT is_error, JSONLength(request_body, ${MSG_KEY}), ts)) AS richest_ts
-      FROM proxy_requests WHERE ${where}`, params);
-    const st = stats[0];
     if (!st || Number(st.requests) === 0) throw new Error(`no requests for session ${sid}`);
-    // Latest successful request (falls back to the latest request in an error-only session).
-    const latest = await ch.query(`SELECT trace_id FROM proxy_requests WHERE ${where}
-        ORDER BY NOT is_error DESC, ts DESC LIMIT 1`, params);
-    const r = await fetchRequest(ch, String(latest[0]?.trace_id ?? st.richest));
+    const r = await fetchRequest(ch, latestTraceId || String(st.richest));
     let turns = conversation(String(r.request_body ?? ""));
     const ans = answerText(String(r.response_body ?? ""));
     if (ans) turns.push({ role: "assistant", text: ans });
@@ -236,7 +273,7 @@ const getConversation: ToolDef = {
         turns = [...old, { role: "assistant", text: "[earlier history above; the session's latest request (after compaction or a model switch) follows]" }, ...turns];
       }
     }
-    const { richest: _r, richest_ts: _rt, ...rest } = st;
+    const { richest: _r, richest_ts: _rt, latest_trace: _lt, ...rest } = st;
     return { session_id: sid, ...rest, rebuilt_from_trace: r.trace_id, compacted_from, total_turns: turns.length, ...pageOf(turns, page, page_size) };
   },
 };
@@ -297,14 +334,16 @@ const t3Activity: ToolDef = {
 
 /** Turn-start requests (the conversation ends with a user text message) in range, with session and text. */
 function turnStarts(extra = ""): string {
-  return `SELECT ts, trace_id, model, client, sid, u ${extra}
-    FROM (SELECT *, ${msgText("last")} AS u FROM (SELECT ts, trace_id, model, client, ${SESSION_EXPR} AS sid, ${LAST_MSG} AS last
+  return `SELECT ts, trace_id, model, client,
+      if(sid0 != '', sid0, ${GEMINI_SID_COL}) AS sid,
+      u ${extra}
+    FROM (SELECT ts, trace_id, model, client, sid0, ${GEMINI_SID_COL}, ${msgText("last")} AS u
+      FROM (SELECT ts, trace_id, model, client, ${SESSION_EXPR} AS sid0, ${GEMINI_SID_COL}, ${LAST_MSG} AS last
         FROM proxy_requests WHERE ${RANGE_WHERE} AND NOT is_error)
       WHERE ${msgRole("last")} = 'user')
     WHERE u != ''`;
 }
 
-/** One scan: per model, user turns, corrections, and the correction rows themselves (rare, so collected whole). */
 /** One scan: per model, distinct user turns, corrections, and the newest distinct correction rows. */
 async function correctionStats(ch: ClickHouse, rg: { from: string; to: string }) {
   return ch.query(`SELECT model, count() user_turns, countIf(is_corr) corrections,
@@ -378,15 +417,20 @@ const contextWaste: ToolDef = {
   schema: { ...fromTo, limit: z.number().int().min(1).max(30).optional() },
   async run(ch, { from, to, limit = 10 }) {
     const rg = range(from, to);
-    // Sequential on purpose: both read request_body sizes; in parallel they can exceed the memory cap.
+    // Sequential on purpose: keeps peak ClickHouse memory well below the 4 GB cap,
+    // and keeps non-Gemini session queries completely free of request_body reads.
     const perModel = await ch.query(`SELECT model, count() requests, sum(input_tokens) input_sum, sum(cached_tokens) cached_sum,
           round(100 * cached_sum / nullIf(input_sum, 0), 1) cache_hit_pct, round(avg(${REQ_BYTES}) / 1024) avg_request_kb
         FROM proxy_requests WHERE ${RANGE_WHERE} AND model != '' GROUP BY model ORDER BY input_sum DESC LIMIT 30`, rg);
-    const sessions = await ch.query(`SELECT session_id, any(client) client, groupUniqArray(3)(model) models, count() requests, min(ts) first, max(ts) last,
+    const sessionCols = `${REQ_BYTES} AS rb, input_tokens, cached_tokens, model`;
+    const sessionSelect = (subquery: string) => `SELECT session_id, any(client) client, groupUniqArray(3)(model) models, count() requests, min(ts) first, max(ts) last,
           round(max(rb) / 1024) max_request_kb, round(sum(rb) / 1048576, 1) total_request_mb,
           sum(input_tokens) input_sum, round(100 * sum(cached_tokens) / nullIf(input_sum, 0), 1) cache_hit_pct
-        FROM (${sessionized(`${REQ_BYTES} AS rb, input_tokens, cached_tokens, model`)})
-        GROUP BY session_id ORDER BY max_request_kb DESC LIMIT {lim:UInt32}`, { ...rg, lim: limit });
+        FROM (${subquery})
+        GROUP BY session_id ORDER BY max_request_kb DESC LIMIT {lim:UInt32}`;
+    const nonGemini = await ch.query(sessionSelect(sessionized(sessionCols, `client != '${GEMINI_CLIENT}'`)), { ...rg, lim: limit });
+    const gemini = await ch.query(sessionSelect(geminiSessionized(sessionCols, RANGE_WHERE, GAP_SECONDS)), { ...rg, lim: limit });
+    const sessions = mergeTopSessions(nonGemini, gemini, limit);
     return { range: rg, per_model: perModel, largest_sessions: sessions, note: "cache_hit_pct = cached_tokens / input_tokens. Anthropic reports input_tokens WITHOUT cached tokens, so Claude rates can exceed 100 when a provider counts cached tokens outside input_tokens." };
   },
 };
@@ -407,17 +451,27 @@ const skillOutcomes: ToolDef = {
     const rg = range(from, to);
     // Per session: skills seen, and its last request (classified below).
     const sessions = await ch.query(`SELECT sid, arrayDistinct(arrayFlatten(groupArray(skills))) skills, count() requests, max(ts) last_ts, argMax(trace_id, ts) last_trace, argMax(is_error, ts) last_is_error
-      FROM (SELECT ts, trace_id, is_error, ${SESSION_EXPR} AS sid, ${SKILL_EXPR} AS skills FROM proxy_requests
-            WHERE ${RANGE_WHERE} AND (position(request_body, 'Launching skill: ') > 0 OR position(request_body, '/SKILL.md') > 0) AND client != 'google-genai-sdk')
+      FROM (SELECT ts, trace_id, is_error, ${SESSION_WITH_GEMINI_EXPR} AS sid, ${SKILL_EXPR} AS skills FROM proxy_requests
+            WHERE ${RANGE_WHERE} AND client != '${GEMINI_CLIENT}' AND (position(request_body, 'Launching skill: ') > 0 OR position(request_body, '/SKILL.md') > 0))
       WHERE sid != '' GROUP BY sid HAVING notEmpty(skills) ${skill ? "AND has(skills, {sk:String})" : ""} ORDER BY last_ts DESC LIMIT {lim:UInt32}`,
       { ...rg, sk: skill ?? "", lim: limit });
     const per: Record<string, { sessions: number; finished: number; question: number; error: number; last_seen: string; example_session: string }> = {};
     const lastBySid = new Map<string, Row>();
     if (sessions.length) {
-      const sids = sessions.map((s) => lit(String(s.sid))).join(",");
+      const nonGeminiSids = sessions.map((s) => String(s.sid)).filter((sid) => !isGeminiSessionId(sid));
+      const geminiSids = sessions.map((s) => String(s.sid)).filter((sid) => isGeminiSessionId(sid));
+      const lasts: Row[] = [];
       // Last request of each whole session (not just the skill-bearing ones), then its response.
-      const lasts = await ch.query(`SELECT sid, argMax(trace_id, ts) t FROM (SELECT ts, trace_id, ${SESSION_EXPR} AS sid FROM proxy_requests WHERE ${RANGE_WHERE} AND client != 'google-genai-sdk')
-          WHERE sid IN (${sids}) GROUP BY sid`, rg);
+      if (nonGeminiSids.length) {
+        const sids = nonGeminiSids.map((s) => lit(s)).join(",");
+        lasts.push(...await ch.query(`SELECT sid, argMax(trace_id, ts) t FROM (SELECT ts, trace_id, ${SESSION_EXPR} AS sid FROM proxy_requests WHERE ${RANGE_WHERE} AND client != '${GEMINI_CLIENT}')
+            WHERE sid IN (${sids}) GROUP BY sid`, rg));
+      }
+      if (geminiSids.length) {
+        const sids = geminiSids.map((s) => lit(s)).join(",");
+        lasts.push(...await ch.query(`SELECT ${GEMINI_SID_COL} AS sid, argMax(trace_id, ts) t FROM proxy_requests
+            PREWHERE ${GEMINI_SID_COL} IN (${sids}) WHERE ${RANGE_WHERE} AND client = '${GEMINI_CLIENT}' GROUP BY sid`, rg));
+      }
       const tids = lasts.map((l) => lit(String(l.t))).join(",");
       const bodies = tids ? await ch.query(`SELECT trace_id, is_error, response_body FROM proxy_requests WHERE ${RANGE_WHERE} AND trace_id IN (${tids})`, rg) : [];
       const byTrace = new Map(bodies.map((b) => [String(b.trace_id), b]));

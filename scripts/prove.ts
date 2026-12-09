@@ -2,6 +2,7 @@
 // response sizes. Usage: MCP_URL=http://omarchy:8687/mcp TOKEN_FILE=~/.config/ai-insight-mcp/bearer_token bun scripts/prove.ts
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+import { SESSION_EXPR } from "../src/sql.ts";
 
 const url = process.env.MCP_URL ?? "http://omarchy:8687/mcp";
 const token = (await Bun.file(process.env.TOKEN_FILE!.replace(/^~/, process.env.HOME!)).text()).trim();
@@ -39,6 +40,42 @@ await call("t3_activity");
 await call("find_corrections", { limit: 5 });
 await call("compare_models");
 await call("context_waste", { limit: 8 });
+// Gemini sessions on a fixed, settled real-data window: every gemini:* session context_waste
+// returns must have exactly the request count an independent query computes for it.
+const WIN = { from: "2026-12-08T00:00:00Z", to: "2026-12-09T00:00:00Z" };
+const winSql = "ts >= toDateTime64('2026-12-08 00:00:00', 3, 'UTC') AND ts < toDateTime64('2026-12-09 00:00:00', 3, 'UTC')";
+const cwWin = await call("context_waste", { ...WIN, limit: 30 });
+if (!Array.isArray(cwWin.largest_sessions)) failures.push("context_waste: largest_sessions missing");
+const gemSessions = (cwWin.largest_sessions ?? []).filter((x: any) => String(x.session_id).startsWith("gemini:"));
+if (!gemSessions.length) failures.push("context_waste: no gemini:* sessions in the fixed window");
+// Gap sessions may only hold rows that have no fingerprint: an unsplit Gemini blob fails here.
+const unfp = await call("query", { sql: `SELECT count() n FROM proxy_requests WHERE ${winSql} AND client = 'google-genai-sdk' AND gemini_sid = '' AND ${SESSION_EXPR} = ''` });
+const unfpN = Number(unfp.rows?.[0]?.n);
+for (const x of (cwWin.largest_sessions ?? []).filter((x: any) => String(x.session_id).startsWith("gap:google-genai-sdk:"))) {
+  if (Number(x.requests) > unfpN) failures.push(`context_waste ${x.session_id}: ${x.requests} requests, but only ${unfpN} unfingerprinted Gemini rows exist in the window`);
+}
+for (const x of gemSessions) {
+  const ind = await call("query", { sql: `SELECT count() n FROM proxy_requests WHERE ${winSql} AND client = 'google-genai-sdk' AND gemini_sid = '${x.session_id}' AND ${SESSION_EXPR} = ''` });
+  if (Number(ind.rows?.[0]?.n) !== Number(x.requests)) failures.push(`context_waste ${x.session_id}: requests ${x.requests}, independent count ${ind.rows?.[0]?.n}`);
+}
+// Required live Gemini lookup on a session idle for 6+ hours, counted over all time (no ts filter),
+// exactly like the lookup, so its count can't change mid-proof or differ by window.
+const gq = await call("query", { sql: `SELECT gemini_sid, count() AS n, argMax(trace_id, (NOT is_error, ts)) AS latest FROM proxy_requests WHERE client = 'google-genai-sdk' AND gemini_sid != '' AND ${SESSION_EXPR} = '' GROUP BY gemini_sid HAVING max(ts) < now() - INTERVAL 6 HOUR ORDER BY max(ts) DESC LIMIT 1` });
+const gSid = String(gq.rows?.[0]?.gemini_sid ?? "");
+const gTrace = String(gq.rows?.[0]?.latest ?? "");
+if (!gTrace || !/^gemini:[0-9a-f]{16}$/.test(gSid)) failures.push("gemini: no fingerprinted google-genai-sdk session idle for 6+ hours");
+else {
+  const want = Number(gq.rows?.[0]?.n);
+  const gr = await call("get_request", { trace_id: gTrace });
+  if (gr.session_id !== gSid) failures.push(`get_request(gemini): session_id ${gr.session_id}, want ${gSid}`);
+  const gcById = await call("get_conversation", { session_id: gSid, page_size: 5 });
+  const gcByTrace = await call("get_conversation", { trace_id: gTrace, page_size: 5 });
+  for (const [label, gc] of [["by id", gcById], ["by trace", gcByTrace]] as const) {
+    if (gc.session_id !== gSid) failures.push(`get_conversation(gemini ${label}): session_id ${gc.session_id}, want ${gSid}`);
+    if (typeof gc.requests !== "number" || gc.requests !== want) failures.push(`get_conversation(gemini ${label}): requests ${gc.requests}, want ${want}`);
+    if (gc.rebuilt_from_trace !== gTrace) failures.push(`get_conversation(gemini ${label}): rebuilt_from_trace ${gc.rebuilt_from_trace}, want ${gTrace}`);
+  }
+}
 await call("skill_outcomes", { limit: 15 });
 if (!(q.rows?.length <= 200 && String(q.rows?.[0]?.request_body ?? "").includes("…[truncated"))) failures.push("query: rows > 200 or body not cut");
 const bad = await fetch(url, { method: "POST", headers: { "content-type": "application/json", accept: "application/json, text/event-stream" }, body: "{}" });
