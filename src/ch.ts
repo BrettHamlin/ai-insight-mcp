@@ -45,11 +45,12 @@ export class ClickHouse {
   async query<T extends Row = Row>(
     sql: string,
     params: Record<string, string | number> = {},
-    opts: { timeoutMs?: number; maxBytes?: number; mapRow?: (r: Row) => Row } = {},
+    opts: { timeoutMs?: number; maxBytes?: number; mapRow?: (r: Row) => Row; queryId?: string } = {},
   ): Promise<T[]> {
     const { timeoutMs = 35_000, maxBytes = 64 * 1024 * 1024, mapRow } = opts;
     const u = new URL(this.cfg.url);
     u.searchParams.set("database", this.cfg.database);
+    if (opts.queryId) u.searchParams.set("query_id", opts.queryId);
     for (const [k, v] of Object.entries(params)) u.searchParams.set(`param_${k}`, typeof v === "string" ? escapeParam(v) : String(v));
     const ctrl = new AbortController();
     const timer = setTimeout(() => ctrl.abort(new Error(`query timed out after ${timeoutMs} ms`)), timeoutMs);

@@ -169,6 +169,8 @@ export class T3Sender {
   private lastSyncedDataVersion: number | null = null;
   private lastFullSyncAt = -Infinity;
   private lastRequestAt = -Infinity;
+  /** Last heartbeat attempt (start counts as one, so a sender failing from start reports after HEARTBEAT_SECONDS). */
+  private lastHeartbeatAt: number;
   private lastError = "";
   private lastScanned = 0;
   private backoffMs = 0;
@@ -184,6 +186,7 @@ export class T3Sender {
     this.log = deps.log ?? ((line) => console.log(line));
     this.batchRows = deps.batchRows ?? BATCH_ROWS;
     this.state = readState(cfg.statePath);
+    this.lastHeartbeatAt = this.now();
   }
 
   /** Open the T3 database read-only once and keep the connection. */
@@ -334,6 +337,7 @@ export class T3Sender {
 
   /** POST {rows: []} with sender stats (and the last error, if any). */
   async heartbeat(): Promise<boolean> {
+    this.lastHeartbeatAt = this.now();
     try {
       await this.post([]);
       this.succeeded();
@@ -348,15 +352,32 @@ export class T3Sender {
   }
 
   /**
+   * While uploads fail, report the last error in a heartbeat every HEARTBEAT_SECONDS. Leaves the
+   * error and the upload backoff exactly as they are.
+   */
+  private async errorHeartbeatIfDue(): Promise<boolean> {
+    if (!this.lastError || this.now() - this.lastHeartbeatAt < this.cfg.heartbeatSeconds * 1000) return false;
+    this.lastHeartbeatAt = this.now();
+    try {
+      await this.post([]);
+      this.log(JSON.stringify({ event: "heartbeat", ok: true, reported_error: true }));
+    } catch (e) {
+      this.log(JSON.stringify({ event: "heartbeat", ok: false, error: e instanceof Error ? e.message : String(e) }));
+    }
+    return true;
+  }
+
+  /**
    * One poll: sync at startup, when data_version moved since the last successful sync, or hourly
    * (a full resend the server dedupes); otherwise heartbeat if nothing was sent for HEARTBEAT_SECONDS.
    */
   async tick(): Promise<"sync" | "full-sync" | "heartbeat" | "idle" | "backoff"> {
     const now = this.now();
-    if (now < this.backoffUntil) return "backoff";
+    if (now < this.backoffUntil) return (await this.errorHeartbeatIfDue()) ? "heartbeat" : "backoff";
     this.open();
     if (now - this.lastFullSyncAt >= FULL_SYNC_MS && this.lastSyncedDataVersion !== null) {
-      await this.sync({ full: true });
+      const r = await this.sync({ full: true });
+      if (!r.ok) await this.errorHeartbeatIfDue();
       return "full-sync";
     }
     if (this.lastSyncedDataVersion === null || this.dataVersion() !== this.lastSyncedDataVersion) {
@@ -365,6 +386,7 @@ export class T3Sender {
       if (r.ok && this.lastFullSyncAt === -Infinity) this.lastFullSyncAt = now;
       // A sync that sent nothing (data_version moves on every T3 write) must not starve heartbeats.
       if (r.ok && r.batches === 0 && this.now() - this.lastRequestAt >= this.cfg.heartbeatSeconds * 1000) await this.heartbeat();
+      if (!r.ok) await this.errorHeartbeatIfDue();
       return "sync";
     }
     if (now - this.lastRequestAt >= this.cfg.heartbeatSeconds * 1000) {

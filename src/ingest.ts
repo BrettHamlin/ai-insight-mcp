@@ -2,7 +2,7 @@
 // helper the MCP tools use. The only write path in this server, and it never uses the read-only
 // MCP ClickHouse user: writes go through a separate writer login (INGEST_CH_USER/PASSWORD) with
 // INSERT + SELECT on ai.t3_threads and ai.t3_ingest_heartbeats.
-import { createHash, timingSafeEqual } from "node:crypto";
+import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
 import { ClickHouse, chErrorCode, type ChConfig, type Row } from "./ch.ts";
 import { lit } from "./sql.ts";
 import { CH_TIME_RE, KNOWN_MACHINES, T3_ROW_FIELDS, formatChTime, parseChTime, validateThreadRow, type T3ThreadRow } from "./t3-thread-row.ts";
@@ -22,6 +22,9 @@ export const STALE_AFTER_MS = 15 * 60_000;
  */
 export const INGEST_DEADLINE_MS = 40_000;
 const EPOCH = "1970-01-01 00:00:00.000";
+/** After an insert whose outcome is unknown, how often to ask system.processes, and for how long at most. */
+export const DRAIN_POLL_MS = 1_000;
+export const DRAIN_CAP_MS = 10 * 60_000;
 
 export interface IngestConfig {
   /** sha256 hex of each ingest token -> the machine it belongs to. */
@@ -30,6 +33,9 @@ export interface IngestConfig {
   fetchFn?: typeof fetch;
   now?: () => number;
   log?: (line: string) => void;
+  /** Overrides for tests: DRAIN_POLL_MS / DRAIN_CAP_MS. */
+  drainPollMs?: number;
+  drainCapMs?: number;
 }
 
 /** Parse INGEST_TOKENS_SHA256 (`{"<sha256 hex>": "<machine>"}`). Throws on anything malformed. */
@@ -114,19 +120,36 @@ export interface HeartbeatRow {
   snapshot_at: string;
 }
 
+/**
+ * The connection failed mid-INSERT (fetch error, abort, timeout): ClickHouse may still be running
+ * the query and commit it later. Not a clean ClickHouse error response.
+ */
+export class UncertainInsert extends Error {
+  constructor(readonly table: string, readonly queryId: string) {
+    super(`insert into ${table} interrupted; outcome unknown`);
+  }
+}
+
 /** INSERT rows as JSONEachRow and wait for ClickHouse to finish; a 200 carrying an exception is a failure. */
-async function chInsert(cfg: ChConfig, table: string, rows: object[], fetchFn: typeof fetch, timeoutMs = 30_000): Promise<void> {
+async function chInsert(cfg: ChConfig, table: string, rows: object[], fetchFn: typeof fetch, timeoutMs = 30_000, queryId = `ingest-${randomUUID()}`): Promise<void> {
   const u = new URL(cfg.url);
   u.searchParams.set("database", cfg.database);
   u.searchParams.set("query", `INSERT INTO ${table} FORMAT JSONEachRow`);
   u.searchParams.set("wait_end_of_query", "1");
-  const res = await fetchFn(u, {
-    method: "POST",
-    headers: { "X-ClickHouse-User": cfg.user, "X-ClickHouse-Key": cfg.password, "Content-Type": "application/x-ndjson; charset=utf-8" },
-    body: rows.map((r) => JSON.stringify(r)).join("\n") + "\n",
-    signal: AbortSignal.timeout(Math.max(1, timeoutMs)),
-  });
-  const text = await res.text();
+  u.searchParams.set("query_id", queryId);
+  let res: Response;
+  let text: string;
+  try {
+    res = await fetchFn(u, {
+      method: "POST",
+      headers: { "X-ClickHouse-User": cfg.user, "X-ClickHouse-Key": cfg.password, "Content-Type": "application/x-ndjson; charset=utf-8" },
+      body: rows.map((r) => JSON.stringify(r)).join("\n") + "\n",
+      signal: AbortSignal.timeout(Math.max(1, timeoutMs)),
+    });
+    text = await res.text();
+  } catch {
+    throw new UncertainInsert(table, queryId);
+  }
   const code = /Code: (\d+)/.exec(text)?.[1];
   // Never echo the response body: ClickHouse errors can quote row data.
   if (!res.ok || code !== undefined) throw new Error(`insert into ${table} failed (HTTP ${res.status}${code ? `, ClickHouse code ${code}` : ""})`);
@@ -274,7 +297,7 @@ export async function handleIngest(req: Request, cfg: IngestConfig): Promise<Res
     rows_written: written,
     rows_scanned: parsed.sender.rows_scanned,
     sender_version: parsed.sender.version,
-    error: sanitizeError([parsed.sender.error, serverError].filter(Boolean).join(" | ")),
+    error: sanitizeError(serverError === STALE_ERROR ? STALE_ERROR : [parsed.sender.error, serverError].filter(Boolean).join(" | ")),
     ok: ok ? 1 : 0,
     snapshot_at: parsed.snapshotAt,
   });
@@ -301,19 +324,26 @@ export async function handleIngest(req: Request, cfg: IngestConfig): Promise<Res
       st.newest.set(machine, Math.max(ms, st.newest.get(machine) ?? -Infinity));
     }
     // One request per machine at a time: lookup + insert can't interleave with another request's.
-    await withMachineLock(st, machine, async () => {
+    await withMachineLock(st, machine, async (hold) => {
       left();
       const snapMs = parseChTime(parsed.snapshotAt);
       if (rows.length && snapMs < (st.newest.get(machine) ?? -Infinity)) {
         stale = true;
         return;
       }
-      if (rows.length) {
-        const stored = await storedLatest(ch, machine, rows.map((r) => r.thread_id), left);
-        plan = planWrites(rows, stored);
-        if (plan.write.length) await chInsert(cfg.writer, "t3_threads", plan.write, fetchFn, left());
+      try {
+        if (rows.length) {
+          const stored = await storedLatest(ch, machine, rows.map((r) => r.thread_id), left);
+          plan = planWrites(rows, stored);
+          if (plan.write.length) await chInsert(cfg.writer, "t3_threads", plan.write, fetchFn, left());
+        }
+        await chInsert(cfg.writer, "t3_ingest_heartbeats", [heartbeat(plan.write.length, true)], fetchFn, left());
+      } catch (e) {
+        // The insert may still commit: keep this machine locked until ClickHouse no longer runs it,
+        // so the next request's lookup sees whatever landed. The 502 goes out now regardless.
+        if (e instanceof UncertainInsert) hold(drainQuery(ch, e.queryId, machine, cfg, log));
+        throw e;
       }
-      await chInsert(cfg.writer, "t3_ingest_heartbeats", [heartbeat(plan.write.length, true)], fetchFn, left());
       if (rows.length) st.newest.set(machine, Math.max(snapMs, st.newest.get(machine) ?? -Infinity));
     });
   } catch (e) {
@@ -321,7 +351,11 @@ export async function handleIngest(req: Request, cfg: IngestConfig): Promise<Res
     await chInsert(cfg.writer, "t3_ingest_heartbeats", [heartbeat(0, false, msg)], fetchFn).catch(() => {});
     return done(502, { error: "clickhouse write failed; retry later" }, { machine, received: rows.length });
   }
-  if (stale) return done(409, { stale_snapshot: true }, { machine, received: rows.length });
+  if (stale) {
+    // Recorded so a sender stuck on 409s is visible; the sender's backoff bounds the rate.
+    await chInsert(cfg.writer, "t3_ingest_heartbeats", [heartbeat(0, false, STALE_ERROR)], fetchFn).catch(() => {});
+    return done(409, { stale_snapshot: true }, { machine, received: rows.length });
+  }
   return done(200, { ok: true, machine, received: rows.length, written: plan.write.length, bumped: plan.bumped }, {
     machine, received: rows.length, written: plan.write.length, bumped: plan.bumped,
   });
@@ -339,20 +373,47 @@ function stateOf(cfg: IngestConfig): IngestState {
   return st;
 }
 
-/** Run `fn` after every earlier holder of `machine`'s lock has finished. */
-async function withMachineLock(st: IngestState, machine: string, fn: () => Promise<void>): Promise<void> {
+const STALE_ERROR = "stale snapshot";
+
+/**
+ * Run `fn` after every earlier holder of `machine`'s lock has finished. `fn` may `hold(p)`: the
+ * lock then stays taken until `p` settles, while this call itself returns (or throws) at once.
+ */
+async function withMachineLock(st: IngestState, machine: string, fn: (hold: (p: Promise<void>) => void) => Promise<void>): Promise<void> {
   const prev = st.locks.get(machine) ?? Promise.resolve();
   let release!: () => void;
   const mine = new Promise<void>((r) => (release = r));
   const tail = prev.then(() => mine);
   st.locks.set(machine, tail);
   await prev;
-  try {
-    await fn();
-  } finally {
+  let held: Promise<void> | null = null;
+  const unlock = () => {
     release();
     if (st.locks.get(machine) === tail) st.locks.delete(machine);
+  };
+  try {
+    await fn((p) => (held = p));
+  } finally {
+    if (held) (held as Promise<void>).then(unlock, unlock);
+    else unlock();
   }
+}
+
+/**
+ * Resolve once system.processes no longer lists `queryId` (t3_ingest sees its own queries there),
+ * polling every drainPollMs; a failing poll just polls again. After drainCapMs, log and give up.
+ */
+async function drainQuery(ch: ClickHouse, queryId: string, machine: string, cfg: IngestConfig, log: (line: string) => void): Promise<void> {
+  const pollMs = cfg.drainPollMs ?? DRAIN_POLL_MS;
+  const until = Date.now() + (cfg.drainCapMs ?? DRAIN_CAP_MS);
+  while (Date.now() < until) {
+    try {
+      const r = await ch.query(`SELECT count() AS n FROM system.processes WHERE query_id = {id:String}`, { id: queryId }, { timeoutMs: 10_000 });
+      if (Number(r[0]?.n ?? 0) === 0) return;
+    } catch {}
+    await Bun.sleep(pollMs);
+  }
+  log(JSON.stringify({ route: INGEST_PATH, machine, error: "interrupted insert still running at the cap; machine lock released", query_id: queryId }));
 }
 
 // ---------------------------------------------------------------- read side

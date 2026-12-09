@@ -170,7 +170,12 @@ and delete their env files once every machine runs the sender below.
   gets `409 {"stale_snapshot":true}`, so a late, older request can't overwrite an acknowledged
   newer one. "Newest accepted" is `max(snapshot_at)` over the machine's `ok=1` heartbeat rows (read
   once per process, then cached), so it survives restarts. Each request has a 40 s budget for the
-  lock wait and all ClickHouse calls; the sender's 60 s timeout is above it.
+  lock wait and all ClickHouse calls; the sender's 60 s timeout is above it. Every insert has its
+  own `query_id`. If the connection drops mid-insert (not a clean ClickHouse error), the sender gets
+  `502` at once, but the machine stays locked until `system.processes` no longer lists that query
+  (polled every second, at most 10 minutes, then released with a logged error), so the next
+  request's lookup sees whatever the interrupted insert committed. A 409 also records an ok=0
+  heartbeat with error "stale snapshot".
 - **Heartbeats:** every request, including an empty `{"rows": []}`, adds a row to
   `ai.t3_ingest_heartbeats` (rows received/written/scanned, sender version, the sender's last
   error, `ok`). `200 {"ok":true,"machine","received","written","bumped"}` is sent only after
@@ -190,7 +195,8 @@ and delete their env files once every machine runs the sender below.
   threads are resent on every sync until acked, so a lost ack can't hide a later change back to an
   already-acked value. A 409 drops the batch and re-extracts. Failures back off 10 s doubling to
   5 min. With nothing sent for `HEARTBEAT_SECONDS` (300) it posts an empty heartbeat carrying its
-  last error, also after syncs that found nothing to send. 60 s request timeout, single-instance lock file (`<state>.lock`), clean exit on SIGTERM/SIGINT, one log line
+  last error, also after syncs that found nothing to send; while uploads keep failing it still sends
+  an error heartbeat every `HEARTBEAT_SECONDS` without touching the upload backoff. 60 s request timeout, single-instance lock file (`<state>.lock`), clean exit on SIGTERM/SIGINT, one log line
   per sync. `--once` runs one sync plus a heartbeat and exits; `--dry-run` prints counts only.
   The sender has no machine label and no ClickHouse password; rows are extracted with the
   placeholder machine `server-assigned`, which the server replaces.

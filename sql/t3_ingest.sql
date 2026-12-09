@@ -42,6 +42,13 @@ ALTER TABLE ai.t3_ingest_heartbeats ADD COLUMN IF NOT EXISTS snapshot_at DateTim
 -- GRANT SELECT ON ai.t3_threads TO t3_ingest;
 -- GRANT INSERT ON ai.t3_ingest_heartbeats TO t3_ingest;
 -- GRANT SELECT ON ai.t3_ingest_heartbeats TO t3_ingest;   -- newest accepted snapshot_at per machine
+--
+-- system.processes: after an interrupted INSERT the server polls
+--   SELECT count() FROM system.processes WHERE query_id = {id:String}
+-- for its own query (each insert sends a unique query_id). No grant is needed: with the default
+-- select_from_system_db_requires_grant = 0 every user can read system.processes and sees its own
+-- queries there. Only if that server setting is turned on, also run:
+-- GRANT SELECT ON system.processes TO t3_ingest;
 
 -- Read side: describe_data / thread_tree report ingest freshness (insight_mcp already has SELECT ON ai.*).
 GRANT SELECT ON ai.t3_ingest_heartbeats TO insight_mcp;
