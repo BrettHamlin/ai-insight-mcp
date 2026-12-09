@@ -34,9 +34,12 @@ Time ranges: `from` / `to` take ISO times or relative values like `7d`, `24h`
   Codex/T3 `Session-Id` header or `X-Codex-Turn-Metadata.session_id` (≈ `prompt_cache_key`).
   Non-Gemini aggregate queries use headers only, so they never read the multi-GB body column.
   Gemini (`google-genai-sdk`) has no session header; it is split into stable `gemini:<16-hex>`
-  sessions by hashing the canonical text of the first `contents` item plus `systemInstruction`
-  (isolated to `google-genai-sdk` rows and dropped before window/group stages to stay under the
-  4 GB ClickHouse memory cap). Content-less Gemini rows and `grok`/`curl` still fall back to
+  sessions by hashing the canonical text of the first `contents` item plus `systemInstruction`.
+  The hash is stored per row in the `gemini_sid` MATERIALIZED column on `ai.proxy_requests`
+  (computed at insert; DDL in `sql/gemini_sid.sql`, regenerate with
+  `bun scripts/gen-gemini-sid-sql.ts` if the fingerprint changes, then `MATERIALIZE COLUMN`),
+  so no tool parses Gemini bodies to group sessions. `skill_outcomes` skips Gemini rows (scanning
+  their ~1 MB bodies for skill markers exceeds the memory cap). Content-less Gemini rows and `grok`/`curl` still fall back to
   30-minute gaps as `gap:<client>:<startMs>`, and `get_conversation` accepts both `gemini:*`
   and `gap:*` ids.
 - **User turn:** a request whose conversation ends with a user message that has text (tool-loop

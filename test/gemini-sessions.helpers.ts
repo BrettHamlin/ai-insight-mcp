@@ -105,9 +105,12 @@ export function assertGeminiSessions(): void {
   // 9. SQL memory-safety and read-only validity invariants.
   expect(SESSION_EXPR.includes("request_body")).toBe(false);
   expect(GEMINI_SESSION_EXPR.includes("SHA256")).toBe(true);
-  expect(SESSION_WITH_GEMINI_EXPR.includes("google-genai-sdk")).toBe(true);
+  // Session lookups read the stored gemini_sid column, never request_body.
+  expect(SESSION_WITH_GEMINI_EXPR).toBe(`if(${SESSION_EXPR} != '', ${SESSION_EXPR}, gemini_sid)`);
   const gSessSql = `SELECT session_id, count() n FROM (${geminiSessionized("input_tokens", "ts >= now() - INTERVAL 7 DAY", 1800)}) GROUP BY session_id`;
-  expect(gSessSql.includes("EXCEPT (hdr_sid, _g_first, _g_sys)")).toBe(true);
+  expect(gSessSql.includes(`if(${SESSION_EXPR} != '', ${SESSION_EXPR}, gemini_sid) AS sid0`)).toBe(true);
+  expect(gSessSql.includes("request_body")).toBe(false);
+  expect(geminiConversationStatsSql().includes("PREWHERE gemini_sid = {sid:String}")).toBe(true);
   expect(gSessSql.includes("client = 'google-genai-sdk'")).toBe(true);
   expect(validateReadOnlySql(gSessSql)).toBe(gSessSql);
   expect(validateReadOnlySql(geminiConversationStatsSql())).toBe(geminiConversationStatsSql());

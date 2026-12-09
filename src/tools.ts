@@ -4,7 +4,7 @@ import { answerText, conversation, latestUserText } from "./bodies.ts";
 import { CORRECTION_RE, ERROR_CAUSE_EXPR, LAST_MSG, MSG_KEY, PREV_ASSISTANT_TEXT, SESSION_EXPR, lit, msgRole, msgText } from "./sql.ts";
 import {
   GEMINI_CLIENT,
-  GEMINI_SESSION_EXPR,
+  GEMINI_SID_COL,
   SESSION_WITH_GEMINI_EXPR,
   geminiConversationStatsSql,
   geminiFirstRawExpr,
@@ -196,7 +196,7 @@ const searchPrompts: ToolDef = {
     if (geminiTraces.length) {
       const ids = geminiTraces.map((t) => lit(t)).join(",");
       const sids = await ch.query(
-        `SELECT trace_id, ${GEMINI_SESSION_EXPR} AS sid FROM proxy_requests WHERE ${RANGE_WHERE} AND client = '${GEMINI_CLIENT}' AND trace_id IN (${ids})`,
+        `SELECT trace_id, ${GEMINI_SID_COL} AS sid FROM proxy_requests WHERE ${RANGE_WHERE} AND client = '${GEMINI_CLIENT}' AND trace_id IN (${ids})`,
         rg,
       );
       const byTrace = new Map(sids.map((s) => [String(s.trace_id), String(s.sid ?? "")]));
@@ -335,7 +335,7 @@ const t3Activity: ToolDef = {
 /** Turn-start requests (the conversation ends with a user text message) in range, with session and text. */
 function turnStarts(extra = ""): string {
   return `SELECT ts, trace_id, model, client,
-      if(sid0 != '', sid0, if(client = '${GEMINI_CLIENT}', ${GEMINI_SESSION_EXPR}, '')) AS sid,
+      if(sid0 != '', sid0, ${GEMINI_SID_COL}) AS sid,
       u ${extra}
     FROM (SELECT ts, trace_id, model, client, sid0, ${msgText("last")} AS u, request_body
       FROM (SELECT ts, trace_id, model, client, ${SESSION_EXPR} AS sid0, ${LAST_MSG} AS last, request_body
@@ -453,7 +453,7 @@ const skillOutcomes: ToolDef = {
     // Per session: skills seen, and its last request (classified below).
     const sessions = await ch.query(`SELECT sid, arrayDistinct(arrayFlatten(groupArray(skills))) skills, count() requests, max(ts) last_ts, argMax(trace_id, ts) last_trace, argMax(is_error, ts) last_is_error
       FROM (SELECT ts, trace_id, is_error, ${SESSION_WITH_GEMINI_EXPR} AS sid, ${SKILL_EXPR} AS skills FROM proxy_requests
-            WHERE ${RANGE_WHERE} AND (position(request_body, 'Launching skill: ') > 0 OR position(request_body, '/SKILL.md') > 0))
+            WHERE ${RANGE_WHERE} AND client != '${GEMINI_CLIENT}' AND (position(request_body, 'Launching skill: ') > 0 OR position(request_body, '/SKILL.md') > 0))
       WHERE sid != '' GROUP BY sid HAVING notEmpty(skills) ${skill ? "AND has(skills, {sk:String})" : ""} ORDER BY last_ts DESC LIMIT {lim:UInt32}`,
       { ...rg, sk: skill ?? "", lim: limit });
     const per: Record<string, { sessions: number; finished: number; question: number; error: number; last_seen: string; example_session: string }> = {};
@@ -470,11 +470,8 @@ const skillOutcomes: ToolDef = {
       }
       if (geminiSids.length) {
         const sids = geminiSids.map((s) => lit(s)).join(",");
-        lasts.push(...await ch.query(`SELECT sid, argMax(trace_id, ts) t FROM (
-              SELECT ts, trace_id, ${geminiSessionFromPartsExpr("_g_first", "_g_sys")} AS sid
-              FROM (SELECT ts, trace_id, ${geminiFirstRawExpr()} AS _g_first, ${geminiSysRawExpr()} AS _g_sys
-                    FROM proxy_requests WHERE ${RANGE_WHERE} AND client = '${GEMINI_CLIENT}' AND ${SESSION_EXPR} = '')
-            ) WHERE sid IN (${sids}) GROUP BY sid`, rg));
+        lasts.push(...await ch.query(`SELECT ${GEMINI_SID_COL} AS sid, argMax(trace_id, ts) t FROM proxy_requests
+            PREWHERE ${GEMINI_SID_COL} IN (${sids}) WHERE ${RANGE_WHERE} AND client = '${GEMINI_CLIENT}' GROUP BY sid`, rg));
       }
       const tids = lasts.map((l) => lit(String(l.t))).join(",");
       const bodies = tids ? await ch.query(`SELECT trace_id, is_error, response_body FROM proxy_requests WHERE ${RANGE_WHERE} AND trace_id IN (${tids})`, rg) : [];
