@@ -203,7 +203,9 @@ and delete their env files once every machine runs the sender below.
   5 min. With nothing sent for `HEARTBEAT_SECONDS` (300) it posts an empty heartbeat carrying its
   last error, also after syncs that found nothing to send; while uploads keep failing it still sends
   an error heartbeat every `HEARTBEAT_SECONDS` without touching the upload backoff. Only heartbeats
-  carry the error; data uploads never do. A successful sync clears it, and if that sync uploaded
+  carry the error, and only an unresolved sync failure (upload or extraction error, environment-id
+  outage); data uploads never do. A heartbeat that fails to reach the server is only logged: it
+  sets no error and no backoff, and the next heartbeat is clean. A successful sync clears it, and if that sync uploaded
   nothing it sends a clean heartbeat at once, so freshness turns ok within one poll. 60 s request timeout, single-instance lock file (`<state>.lock`), clean exit on SIGTERM/SIGINT, one log line
   per sync. `--once` runs one sync plus a heartbeat and exits; `--dry-run` prints counts only.
   The sender has no machine label and no ClickHouse password; rows are extracted with the

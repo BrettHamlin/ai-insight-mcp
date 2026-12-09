@@ -455,6 +455,22 @@ export async function assertIngest(): Promise<void> {
   expect([res.status, await res.json(), ch.state.snapshotQueries - snapQ]).toEqual([409, { stale_snapshot: true }, 1]);
   expect(ch.state.threads.filter((r) => r.thread_id === "t-r5").map((r) => r.status)).toEqual(["n"]);
 
+  // R4-02: an interrupted *empty* heartbeat can't advance the newest snapshot (it stores epoch), so
+  // after its drain the warm cache stays: the next upload makes no max(snapshot_at) query.
+  const h11 = handlerFor({ ...fresh(), drainPollMs: 5, drainGraceMs: 0, drainZeroGapMs: 10 });
+  const r6 = (status: string, snapshot_at: string) => ({ rows: [{ ...back, thread_id: "t-r6", status, updated_at: "2026-12-09 12:50:00.000" }], snapshot_at, sender });
+  res = await postTo(h11, r6("p", "2026-12-09 14:10:00.000"));
+  expect([res.status, await res.json()]).toEqual([200, { ok: true, machine: "mac-mini", received: 1, written: 1, bumped: 0 }]);
+  ch.state.dropNext = "t3_ingest_heartbeats";
+  res = await postTo(h11, { rows: [], sender });
+  expect([res.status, await res.json()]).toEqual([502, { error: "clickhouse write failed; retry later" }]);
+  ch.commitRunning();
+  snapQ = ch.state.snapshotQueries;
+  ch.state.failSnapshotQuery = true;
+  res = await postTo(h11, r6("q", "2026-12-09 14:11:00.000"));
+  expect([res.status, await res.json(), ch.state.snapshotQueries - snapQ]).toEqual([200, { ok: true, machine: "mac-mini", received: 1, written: 1, bumped: 1 }, 0]);
+  ch.state.failSnapshotQuery = false;
+
   // The sender's timeout is above the server's whole-request deadline.
   expect([FETCH_TIMEOUT_MS, INGEST_DEADLINE_MS]).toEqual([60_000, 40_000]);
 
@@ -741,6 +757,24 @@ export async function assertIngest(): Promise<void> {
     expect(await s9.tick()).toBe("idle");
     expect(airBeats().slice(beatsB).map((h) => [h.ok, h.error, h.rows_received])).toEqual([[0, "environment id unavailable", 0], [1, "", 0]]);
     s9.close();
+
+    // R4-01: an idle sender whose heartbeat fails on transport (no sync failure pending). The failure
+    // is only logged: no backoff, and the next heartbeat on the normal schedule is clean (ok=1).
+    const s10 = new T3Sender(cfg, { fetchFn: flaky, now: () => now, log: () => {} });
+    const beatsC = airBeats().length;
+    const pollsC: string[] = [];
+    pollsC.push(await s10.tick()); // startup sync: nothing to send, so a clean heartbeat
+    now += 300_000;
+    outage = 1;
+    pollsC.push(await s10.tick()); // this heartbeat never reaches the server
+    now += 10_000;
+    pollsC.push(await s10.tick()); // not in backoff, nothing due
+    now += 290_000;
+    pollsC.push(await s10.tick()); // recovered: the next heartbeat is clean
+    expect([pollsC, outage]).toEqual([["sync", "heartbeat", "idle", "heartbeat"], 0]);
+    expect(airBeats().slice(beatsC).map((h) => [h.ok, h.error, h.rows_received])).toEqual([[1, "", 0], [1, "", 0]]);
+    expect(await airFresh()).toEqual([[true, formatChTime(now)]]);
+    s10.close();
     writer.close();
 
     // (g) single-instance lock.

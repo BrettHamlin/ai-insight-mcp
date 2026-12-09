@@ -372,7 +372,8 @@ export async function handleIngest(req: Request, cfg: IngestConfig): Promise<Res
         // accepted snapshot: forget the cached value (and fence earlier loads), so the next request
         // reloads it under the lock. A drained rows insert can't change it, so the cache stays.
         if (e instanceof UncertainInsert) {
-          const invalidate = heartbeatInsert;
+          // Only a heartbeat for a request with rows records a snapshot_at (empty ones store epoch).
+          const invalidate = heartbeatInsert && rows.length > 0;
           hold(drainQuery(ch, e.queryId, machine, cfg, log).then(() => {
             if (!invalidate) return;
             st.gen.set(machine, (st.gen.get(machine) ?? 0) + 1);

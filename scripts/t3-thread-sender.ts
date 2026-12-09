@@ -171,7 +171,11 @@ export class T3Sender {
   private lastRequestAt = -Infinity;
   /** Last heartbeat attempt (start counts as one, so a sender failing from start reports after HEARTBEAT_SECONDS). */
   private lastHeartbeatAt: number;
-  private lastError = "";
+  /**
+   * The unresolved sync failure (upload or extraction error, environment-id outage), "" when none.
+   * Heartbeats carry it; a heartbeat's own transport failure never becomes one.
+   */
+  private syncError = "";
   private lastScanned = 0;
   private backoffMs = 0;
   private backoffUntil = -Infinity;
@@ -231,7 +235,7 @@ export class T3Sender {
   private async post(rows: T3ThreadRow[], snapshotAt?: string): Promise<{ written: number; bumped: number }> {
     const sender: { version: string; rows_scanned: number; error?: string } = { version: SENDER_VERSION, rows_scanned: this.lastScanned };
     // Only heartbeats report errors: a data upload that succeeds must not mark the machine unhealthy.
-    if (this.lastError && rows.length === 0) sender.error = this.lastError;
+    if (this.syncError && rows.length === 0) sender.error = this.syncError;
     this.lastRequestAt = this.now();
     let res: Response;
     try {
@@ -258,13 +262,13 @@ export class T3Sender {
   }
 
   private failed(msg: string): void {
-    this.lastError = msg.replace(/[\u0000-\u001f]+/g, " ").slice(0, 300);
+    this.syncError = msg.replace(/[\u0000-\u001f]+/g, " ").slice(0, 300);
     this.backoffMs = this.backoffMs ? Math.min(this.backoffMs * 2, BACKOFF_MAX_MS) : BACKOFF_MIN_MS;
     this.backoffUntil = this.now() + this.backoffMs;
   }
 
   private succeeded(): void {
-    this.lastError = "";
+    this.syncError = "";
     this.backoffMs = 0;
     this.backoffUntil = -Infinity;
   }
@@ -289,7 +293,7 @@ export class T3Sender {
     const started = this.now();
     this.open();
     const dv = this.dataVersion();
-    const hadError = this.lastError !== "";
+    const hadError = this.syncError !== "";
     // Rows without an environment id would blank the stored ids (and break environment-scoped
     // delegation/handoff links): send none, report it in a heartbeat, and retry on the next poll.
     const environmentId = this.environmentId();
@@ -297,10 +301,9 @@ export class T3Sender {
       const out: SyncResult = { ok: false, scanned: 0, changed: 0, sent: 0, written: 0, bumped: 0, batches: 0, error: ENV_ID_UNAVAILABLE };
       // Report the outage once when it starts, then at the normal heartbeat interval, so a long
       // outage doesn't write a heartbeat row on every 10 s poll.
-      const newOutage = this.lastError !== ENV_ID_UNAVAILABLE;
-      this.lastError = ENV_ID_UNAVAILABLE;
+      const newOutage = this.syncError !== ENV_ID_UNAVAILABLE;
+      this.syncError = ENV_ID_UNAVAILABLE;
       if (newOutage || this.now() - this.lastRequestAt >= this.cfg.heartbeatSeconds * 1000) await this.heartbeat();
-      this.lastError = ENV_ID_UNAVAILABLE;
       this.log(JSON.stringify({ event: "sync", full: Boolean(opts.full), ...out, ms: this.now() - started }));
       return out;
     }
@@ -326,7 +329,7 @@ export class T3Sender {
       writeStateAtomic(this.cfg.statePath, this.state);
       this.lastSyncedDataVersion = dv;
       if (opts.full) this.lastFullSyncAt = started;
-      this.succeeded(); // clears lastError
+      this.succeeded(); // clears syncError
       // Recovered without any upload to show it: report health now, not at the next interval.
       if (hadError && out.batches === 0) await this.heartbeat();
     } catch (e) {
@@ -339,17 +342,19 @@ export class T3Sender {
     return out;
   }
 
-  /** POST {rows: []} with sender stats (and the last error, if any). */
+  /**
+   * POST {rows: []} with sender stats and the unresolved sync failure, if any. Neither outcome
+   * touches the sync failure or the upload backoff: a failed heartbeat is only logged (the next
+   * one follows the normal schedule) and is not reported by later heartbeats.
+   */
   async heartbeat(): Promise<boolean> {
     this.lastHeartbeatAt = this.now();
     try {
       await this.post([]);
-      this.succeeded();
       this.log(JSON.stringify({ event: "heartbeat", ok: true }));
       return true;
     } catch (e) {
       const msg = e instanceof Error ? e.message : String(e);
-      this.failed(msg);
       this.log(JSON.stringify({ event: "heartbeat", ok: false, error: msg }));
       return false;
     }
@@ -360,7 +365,7 @@ export class T3Sender {
    * error and the upload backoff exactly as they are.
    */
   private async errorHeartbeatIfDue(): Promise<boolean> {
-    if (!this.lastError || this.now() - this.lastHeartbeatAt < this.cfg.heartbeatSeconds * 1000) return false;
+    if (!this.syncError || this.now() - this.lastHeartbeatAt < this.cfg.heartbeatSeconds * 1000) return false;
     this.lastHeartbeatAt = this.now();
     try {
       await this.post([]);
