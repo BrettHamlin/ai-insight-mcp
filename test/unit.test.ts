@@ -1,4 +1,4 @@
-// Feature tests (4) for the server's pure logic. The journey is scripts/prove.ts,
+// One feature test (the budget with no answer key) covering the server's pure logic. The journey is scripts/prove.ts,
 // which calls every tool through the deployed endpoint.
 import { expect, test } from "bun:test";
 import { answerText, conversation, latestUserText } from "../src/bodies.ts";
@@ -6,7 +6,8 @@ import { escapeParam } from "../src/ch.ts";
 import { lit } from "../src/sql.ts";
 import { cut, fit, validateReadOnlySql } from "../src/util.ts";
 
-test("query validator: one read-only SELECT; literals, heredocs and comments can't fool it", () => {
+test("server logic: read-only SQL validation, small output, body parsing, ClickHouse escaping", () => {
+  // query validator: one read-only SELECT; literals, heredocs and comments can't fool it
   expect(validateReadOnlySql("SELECT 1;")).toBe("SELECT 1");
   expect(validateReadOnlySql("with x as (select 1) select * from x")).toBe("with x as (select 1) select * from x");
   expect(validateReadOnlySql("SELECT ';' AS s")).toBe("SELECT ';' AS s");
@@ -20,9 +21,8 @@ test("query validator: one read-only SELECT; literals, heredocs and comments can
   expect(() => validateReadOnlySql("SELECT 1; SELECT 2 // x")).toThrow("only one statement is allowed");
   expect(() => validateReadOnlySql("SELECT 1 SETTINGS readonly=0")).toThrow("INTO OUTFILE and SETTINGS are not allowed");
   expect(() => validateReadOnlySql("SELECT 1 FORMAT CSV")).toThrow("FORMAT is chosen by the server; remove it");
-});
 
-test("output stays small: strings cut at 2 KB with an exact marker, results fit the 24 KB budget", () => {
+  // output stays small: strings cut at 2 KB with an exact marker, results fit the 24 KB budget
   expect(cut("a".repeat(3000))).toBe(`${"a".repeat(2048)}…[truncated 952 chars]`);
   const once = cut("x".repeat(3000));
   expect(cut(once)).toBe(once);
@@ -33,9 +33,8 @@ test("output stays small: strings cut at 2 KB with an exact marker, results fit 
   expect(JSON.parse(out)._truncated).toBeDefined();
   const nasty = Object.fromEntries(Array.from({ length: 250 }, (_, i) => [`c${i}`, "\\".repeat(3000)]));
   expect(fit({ rows: [nasty] }, 24_000).length).toBeLessThanOrEqual(24_000); // the budget itself is the requirement
-});
 
-test("body parsing: latest real user prompt, ordered turns, final answer text", () => {
+  // body parsing: latest real user prompt, ordered turns, final answer text
   const body = JSON.stringify({ messages: [
     { role: "user", content: "fix the bug" },
     { role: "assistant", content: [{ type: "text", text: "on it" }, { type: "tool_use", name: "Bash" }] },
@@ -57,9 +56,8 @@ test("body parsing: latest real user prompt, ordered turns, final answer text", 
   expect(answerText(anth)).toBe("Hello?");
   expect(answerText('data: {"type":"response.output_text.delta","delta":"Done."}\n')).toBe("Done.");
   expect(answerText(JSON.stringify({ candidates: [{ content: { parts: [{ text: "hi" }] } }] }))).toBe("hi");
-});
 
-test("ClickHouse escaping: SQL literals and HTTP query parameters", () => {
+  // ClickHouse escaping: SQL literals and HTTP query parameters
   expect(lit(String.raw`it's \b`)).toBe(String.raw`'it\'s \\b'`);
   expect(escapeParam("C:\\new\tx\n")).toBe("C:\\\\new\\tx\\n");
 });
