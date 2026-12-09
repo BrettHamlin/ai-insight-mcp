@@ -18,8 +18,8 @@
  */
 import { Database } from "bun:sqlite";
 import { createHash } from "node:crypto";
-import { spawnSync } from "node:child_process";
-import { closeSync, existsSync, fsyncSync, linkSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, statSync, unlinkSync, writeSync } from "node:fs";
+import { dlopen, FFIType } from "bun:ffi";
+import { closeSync, existsSync, fsyncSync, ftruncateSync, mkdirSync, openSync, readFileSync, renameSync, statSync, writeSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { extractThreadsFromDb, loadEnvFile, resolveEnvironmentId } from "./ship-t3-threads.ts";
@@ -131,95 +131,120 @@ export function readState(path: string, warn: (msg: string) => void = () => {}):
   return { hashes: new Map(Object.entries((o.hashes ?? {}) as Record<string, string>)), pending: new Set((o.pending ?? []) as string[]) };
 }
 
-/** Write the state atomically: a 0600 temp file in the same directory, then rename over the old one. */
-export function writeStateAtomic(path: string, state: SenderState): void {
+/**
+ * Write the state atomically: a 0600 temp file in the same directory, fsync, rename over the old
+ * one, then sync the directory so the rename itself survives a power loss (otherwise the pending
+ * ids recorded before an upload could roll back after the server applied it). Both use durableSync.
+ * `sync` is a test seam.
+ */
+export function writeStateAtomic(path: string, state: SenderState, sync: (fd: number) => void = durableSync): void {
   mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
   const tmp = `${path}.tmp-${process.pid}`;
   const fd = openSync(tmp, "w", 0o600);
   try {
     writeSync(fd, JSON.stringify({ version: 1, hashes: Object.fromEntries(state.hashes), pending: [...state.pending] }));
-    fsyncSync(fd); // durable before it replaces the old state
+    sync(fd); // durable before it replaces the old state
   } finally {
     closeSync(fd);
   }
   renameSync(tmp, path);
+  const dirFd = openSync(dirname(path), "r");
+  try {
+    sync(dirFd);
+  } finally {
+    closeSync(dirFd);
+  }
 }
 
-export interface LockOptions {
-  /** Test seam: runs right after the lock file has appeared at lockPath. */
-  afterCreate?: () => void;
-  psPath?: string;
-  log?: (line: string) => void;
+const LOCK_EX = 2;
+const LOCK_NB = 4;
+/** macOS fcntl command: flush the drive's write cache too (plain fsync on macOS doesn't). */
+const F_FULLFSYNC = 51;
+/** fcntl F_GETFD (the same on macOS and Linux). */
+const F_GETFD = 1;
+/**
+ * ioctl FIOCLEX sets close-on-exec with no third argument. (fcntl's third argument is variadic,
+ * which Apple arm64 passes on the stack, so fcntl(fd, F_SETFD, FD_CLOEXEC) through FFI drops it.)
+ */
+const FIOCLEX = process.platform === "darwin" ? 0x20006601 : 0x5451;
+let libc: { flock(fd: number, op: number): number; fcntl(fd: number, cmd: number): number; ioctl(fd: number, req: number): number } | null = null;
+
+/** flock(2), fcntl(2) and ioctl(2) from the C library (the same LOCK_* values on macOS and Linux). */
+function cLib() {
+  if (!libc) {
+    const lib = dlopen(process.platform === "darwin" ? "/usr/lib/libSystem.B.dylib" : "libc.so.6", {
+      flock: { args: [FFIType.i32, FFIType.i32], returns: FFIType.i32 },
+      // Only commands that take no third argument (variadic arguments don't pass through FFI on Apple arm64).
+      fcntl: { args: [FFIType.i32, FFIType.i32], returns: FFIType.i32 },
+      ioctl: { args: [FFIType.i32, FFIType.u64], returns: FFIType.i32 },
+    });
+    libc = {
+      flock: (f, o) => lib.symbols.flock(f, o) as number,
+      fcntl: (f, c) => lib.symbols.fcntl(f, c) as number,
+      ioctl: (f, r) => lib.symbols.ioctl(f, BigInt(r)) as number,
+    };
+  }
+  return libc;
+}
+
+function flock(fd: number, op: number): number {
+  return cLib().flock(fd, op);
 }
 
 /**
- * Single-instance lock at `<state>.lock` holding our pid and its start time. The content is
- * written to a temp file first and hard-linked into place, so the lock never exists empty and
- * link() fails with EEXIST if another sender got there first. The lock is held while that pid is
- * alive AND started at the recorded time (if `ps` can't run at all, a live pid holds it); otherwise
- * it is stale (process gone, or the pid reused after a reboot): unlink it and link again once; a
- * sender that loses that race gets EEXIST and exits.
+ * fsync, then on macOS also F_FULLFSYNC, so the data reaches the disk itself and not only the
+ * drive's cache. Returns the F_FULLFSYNC result (0 ok, -1 where the filesystem doesn't support
+ * it, which leaves plain fsync), or null on Linux, where fsync already flushes the device.
  */
-export function acquireLock(lockPath: string, opts: LockOptions = {}): () => void {
-  const psPath = opts.psPath ?? "/bin/ps";
-  const log = opts.log ?? ((line: string) => console.error(line));
+export function durableSync(fd: number): number | null {
+  fsyncSync(fd);
+  if (process.platform !== "darwin") return null;
+  const r = cLib().fcntl(fd, F_FULLFSYNC);
+  if (r === 0) syncStats.fullFsyncs++;
+  return r;
+}
+
+/** A descriptor's fcntl F_GETFD flags (FD_CLOEXEC is bit 1). */
+export function fdFlags(fd: number): number {
+  return cLib().fcntl(fd, F_GETFD);
+}
+
+/** Successful F_FULLFSYNC calls in this process (observability and tests). */
+export const syncStats = { fullFsyncs: 0 };
+
+/**
+ * Single-instance lock: an exclusive flock(2) on `<state>.lock`, held on an open descriptor for the
+ * sender's lifetime. The kernel drops it when the process exits however it exits (crash, kill,
+ * reboot), so there is no stale lock to detect or take over, and two senders starting together
+ * can't both win. The file holds the owner's pid for the error message only; it is never unlinked,
+ * since unlinking a locked path would let a third sender lock a new file at the same path.
+ */
+export function acquireLock(lockPath: string): (() => void) & { fd: number } {
   mkdirSync(dirname(lockPath), { recursive: true, mode: 0o700 });
-  const tmp = `${lockPath}.${process.pid}.tmp`;
-  const fd = openSync(tmp, "w", 0o600);
+  const fd = openSync(lockPath, "a+", 0o600);
   try {
-    writeSync(fd, `${process.pid} ${processStart(process.pid, psPath) ?? ""}`);
-    fsyncSync(fd);
-  } finally {
-    closeSync(fd);
-  }
-  const held = (pid: number) => new Error(`another t3-thread-sender is running (pid ${pid}, lock ${lockPath})`);
-  try {
-    for (let attempt = 0; attempt < 2; attempt++) {
+    // Close-on-exec: a child process must never inherit the descriptor and keep the lock alive.
+    if (cLib().ioctl(fd, FIOCLEX) !== 0) throw new Error(`cannot set close-on-exec on lock ${lockPath}`);
+    if (flock(fd, LOCK_EX | LOCK_NB) !== 0) {
+      let owner = "";
       try {
-        linkSync(tmp, lockPath);
-        opts.afterCreate?.();
-        return () => rmSync(lockPath, { force: true });
-      } catch (e) {
-        if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e;
-        if (attempt > 0) throw new Error(`another t3-thread-sender took lock ${lockPath} first`);
-        const text = readFileSync(lockPath, "utf8").trim();
-        const sp = text.indexOf(" ");
-        const pid = Number(sp < 0 ? text : text.slice(0, sp));
-        const started = sp < 0 ? "" : text.slice(sp + 1);
-        if (Number.isInteger(pid) && pid > 0 && pidAlive(pid)) {
-          const actual = processStart(pid, psPath);
-          if (actual === null) {
-            log(JSON.stringify({ event: "warning", error: `cannot run ps to check the lock owner's start time; treating live pid ${pid} as holding the lock` }));
-            throw held(pid);
-          }
-          if (started !== "" && actual === started) throw held(pid);
-        }
-        unlinkSync(lockPath); // stale: its process is gone (or the pid was reused)
-      }
+        owner = readFileSync(lockPath, "utf8").trim();
+      } catch {}
+      throw new Error(`another t3-thread-sender is running (pid ${owner || "unknown"}, lock ${lockPath})`);
     }
-    throw new Error(`could not take lock ${lockPath}`);
-  } finally {
-    rmSync(tmp, { force: true });
-  }
-}
-
-/**
- * A process's start time as `ps -o lstart=` prints it, always in UTC and the C locale so the
- * format doesn't depend on our environment; "" if there is no such process, null if ps can't run.
- */
-export function processStart(pid: number, psPath = "/bin/ps"): string | null {
-  const r = spawnSync(psPath, ["-o", "lstart=", "-p", String(pid)], { encoding: "utf8", env: { TZ: "UTC", LC_ALL: "C" } });
-  if (r.error) return null;
-  return r.status === 0 ? String(r.stdout).trim().replace(/\s+/g, " ") : "";
-}
-
-function pidAlive(pid: number): boolean {
-  try {
-    process.kill(pid, 0);
-    return true;
+    ftruncateSync(fd, 0);
+    writeSync(fd, String(process.pid));
   } catch (e) {
-    return (e as NodeJS.ErrnoException).code === "EPERM";
+    closeSync(fd);
+    throw e;
   }
+  let open = true;
+  const release = () => {
+    if (!open) return;
+    open = false; // before closing, so a failed close is never retried on a reused descriptor
+    closeSync(fd);
+  };
+  return Object.assign(release, { fd });
 }
 
 /**
@@ -265,7 +290,7 @@ export class T3Sender {
   private pollFailed = false;
   /** The last open attempt found no file at the database path (it may appear later). */
   private dbMissing = false;
-  /** dev:ino of the file the open connection was opened on. */
+  /** fileIdent (dev:ino:size:mtimeMs) of the file the open connection was opened on. */
   private dbIdent: string | null = null;
   /** Heartbeats the server accepted in this run (`--once` skips its own if one went out). */
   heartbeatsSent = 0;
@@ -287,7 +312,7 @@ export class T3Sender {
     this.lastHeartbeatAt = this.now();
   }
 
-  /** Open the T3 database read-only once and keep the connection (and the file's dev:ino). */
+  /** Open the T3 database read-only once and keep the connection (and the file's fileIdent). */
   open(): void {
     if (this.db) return;
     this.dbMissing = !existsSync(this.cfg.dbPath);
@@ -318,7 +343,11 @@ export class T3Sender {
    * file over it): if the path now names a different file, or none, drop the old connection.
    */
   private reopenIfReplaced(): void {
-    if (this.db && fileIdent(this.cfg.dbPath) !== this.dbIdent) this.close();
+    if (!this.db) return;
+    const ident = fileIdent(this.cfg.dbPath);
+    if (ident === this.dbIdent) return;
+    this.close();
+    this.log(JSON.stringify({ event: "reopen", reason: ident === null ? "database file missing or unreadable" : "database file replaced or rewritten" }));
   }
 
   /** PRAGMA data_version: changes whenever another connection commits to the database. */
@@ -387,9 +416,18 @@ export class T3Sender {
   /**
    * An error as recorded in syncError, logs and heartbeats: the database and state paths (which
    * may contain spaces) and their directories reduced to their last component, then any other
-   * space-free path to its file name.
+   * space-free path to its file name. URLs (the ingest URL in a transport error) are left whole.
    */
   private sanitize(msg: string): string {
+    // URLs first, whole, so no path substitution below can reach into one. (A file:// URL is a
+    // local path and is cleaned like one.)
+    return msg
+      .split(/((?<![a-z0-9])(?!file:)[a-z][a-z0-9+.-]*:\/\/\S+)/i)
+      .map((part, i) => (i % 2 ? part : this.sanitizePaths(part)))
+      .join("");
+  }
+
+  private sanitizePaths(msg: string): string {
     // Longest first, so a directory nested in another known one is stripped whole.
     const byLength = (a: string, b: string) => b.length - a.length;
     for (const p of [this.cfg.dbPath, this.cfg.statePath].sort(byLength)) msg = msg.split(p).join(basename(p));

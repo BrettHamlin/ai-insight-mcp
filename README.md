@@ -209,10 +209,14 @@ and delete their env files once every machine runs the sender below.
   database missing or unreadable, a failing `data_version` poll or extraction) are sync failures:
   an error heartbeat at once (file name only), the upload backoff, error heartbeats every
   `HEARTBEAT_SECONDS`, and a retry on the next poll as soon as a missing database appears. Before
-  each poll the sender checks the database file's identity (dev + inode): if T3 replaced it (a
-  restored backup), or after any poll or extraction error, it reopens the connection and syncs. A successful sync clears it, and if that sync uploaded
-  nothing it sends a clean heartbeat at once, so freshness turns ok within one poll. 60 s request timeout, single-instance lock file (pid plus that process's start time, so a pid reused after
-  a reboot doesn't block startup) (`<state>.lock`), clean exit on SIGTERM/SIGINT, one log line
+  each poll the sender checks the database file's identity (dev, inode, size and mtime, so a file
+  copied over in place counts too): if T3 replaced or rewrote it (a restored backup), it logs a
+  `reopen` line, and after that or any poll or extraction error it reopens the connection and
+  syncs. A WAL checkpoint also moves the mtime, which costs one extra local scan; unchanged rows
+  aren't uploaded. A successful sync clears it, and if that sync uploaded
+  nothing it sends a clean heartbeat at once, so freshness turns ok within one poll. 60 s request timeout, single-instance lock (an exclusive `flock` on `<state>.lock`,
+  which the kernel releases whenever the process exits, so a crash or reboot never leaves a stale
+  lock), state written with fsync of both the file and its directory, clean exit on SIGTERM/SIGINT, one log line
   per sync. `--once` runs one sync plus a heartbeat and exits; `--dry-run` prints counts only.
   The sender has no machine label and no ClickHouse password; rows are extracted with the
   placeholder machine `server-assigned`, which the server replaces.
@@ -278,6 +282,38 @@ sudo install -m0644 deploy/t3-thread-sender.service /etc/systemd/system/
 sudo systemctl daemon-reload && sudo systemctl enable --now t3-thread-sender
 journalctl -u t3-thread-sender -f
 ```
+
+### Updating a sender
+
+Stop the sender, update the checkout (on the Macs, `~/.local/share/ai-insight-mcp`, the `__REPO__`
+in the plist), then start it, so the old and new code never run at once.
+Each step runs only if the one before it succeeded, and the stop also succeeds when the sender is
+already stopped (`launchctl print` exits 113 only for a service that isn't loaded; any other
+failure stops the sequence), so it can be rerun after a failed update. `bootout --wait` returns
+only once the old process has exited. launchd sends SIGTERM, and if the sender is still inside a
+request after launchd's exit timeout (5 s by default) it sends SIGKILL; the kernel drops the lock
+either way, and the interrupted upload is resent from `pending` by the new sender. `systemctl stop`
+also waits (SIGKILL after its 90 s default).
+
+```sh
+# macOS
+L=gui/$(id -u)/com.ai-insight.t3-thread-sender
+{ launchctl bootout --wait $L || { launchctl print $L >/dev/null 2>&1; [ $? -eq 113 ]; }; } &&
+  git -C ~/.local/share/ai-insight-mcp fetch -q &&
+  git -C ~/.local/share/ai-insight-mcp checkout -q --detach origin/main &&
+  launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.ai-insight.t3-thread-sender.plist
+# omarchy
+sudo systemctl stop t3-thread-sender &&
+  /srv/stack/mcp/app/deploy/deploy.sh main &&
+  sudo systemctl start t3-thread-sender
+```
+
+**Once, when moving from a PR #5 sender to the `flock` lock:** PR #5 senders used a pid file at
+the same path, which the new lock doesn't see. With the sender stopped (after the stop step, before
+the start step), delete that file: `<STATE_PATH>.lock`, by default
+`~/.config/ai-insight-mcp/t3-sender-state.json.lock` on the Macs and
+`/home/neo/.config/ai-insight-mcp/t3-sender-state.json.lock` on omarchy. Don't delete it in later
+updates: a sender started by hand could still hold the lock on it.
 
 ### Rotating a machine's token
 
