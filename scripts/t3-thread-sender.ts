@@ -204,17 +204,25 @@ export const syncStats = { fullFsyncs: 0 };
 export function acquireLock(lockPath: string): () => void {
   mkdirSync(dirname(lockPath), { recursive: true, mode: 0o700 });
   const fd = openSync(lockPath, "a+", 0o600);
-  if (flock(fd, LOCK_EX | LOCK_NB) !== 0) {
-    let owner = "";
-    try {
-      owner = readFileSync(lockPath, "utf8").trim();
-    } catch {}
+  try {
+    if (flock(fd, LOCK_EX | LOCK_NB) !== 0) {
+      let owner = "";
+      try {
+        owner = readFileSync(lockPath, "utf8").trim();
+      } catch {}
+      throw new Error(`another t3-thread-sender is running (pid ${owner || "unknown"}, lock ${lockPath})`);
+    }
+    ftruncateSync(fd, 0);
+    writeSync(fd, String(process.pid));
+  } catch (e) {
     closeSync(fd);
-    throw new Error(`another t3-thread-sender is running (pid ${owner || "unknown"}, lock ${lockPath})`);
+    throw e;
   }
-  ftruncateSync(fd, 0);
-  writeSync(fd, String(process.pid));
-  return () => closeSync(fd);
+  let open = true;
+  return () => {
+    if (open) closeSync(fd);
+    open = false;
+  };
 }
 
 /**
@@ -313,10 +321,11 @@ export class T3Sender {
    * file over it): if the path now names a different file, or none, drop the old connection.
    */
   private reopenIfReplaced(): void {
-    if (this.db && fileIdent(this.cfg.dbPath) !== this.dbIdent) {
-      this.close();
-      this.log(JSON.stringify({ event: "reopen", reason: "database file replaced or rewritten" }));
-    }
+    if (!this.db) return;
+    const ident = fileIdent(this.cfg.dbPath);
+    if (ident === this.dbIdent) return;
+    this.close();
+    this.log(JSON.stringify({ event: "reopen", reason: ident === null ? "database file missing" : "database file replaced or rewritten" }));
   }
 
   /** PRAGMA data_version: changes whenever another connection commits to the database. */
@@ -388,9 +397,10 @@ export class T3Sender {
    * space-free path to its file name. URLs (the ingest URL in a transport error) are left whole.
    */
   private sanitize(msg: string): string {
-    // URLs first, whole, so no path substitution below can reach into one.
+    // http(s) URLs first, whole, so no path substitution below can reach into one. (A file:// URL
+    // is a local path and is cleaned like one.)
     return msg
-      .split(/([a-z][a-z0-9+.-]*:\/\/\S+)/i)
+      .split(/(https?:\/\/\S+)/i)
       .map((part, i) => (i % 2 ? part : this.sanitizePaths(part)))
       .join("");
   }

@@ -938,8 +938,17 @@ export async function assertIngest(): Promise<void> {
     // PR #6 R1-03: a URL whose path contains the state directory is still left whole.
     const overlapUrl = `http://omarchy:8687${dirname(cfg2.statePath)}/ingest/t3-threads`;
     expect(sanitize14(`fetch ${overlapUrl} failed; see ${cfg2.statePath}`)).toBe(`fetch ${overlapUrl} failed; see state.json`);
+    // ...but a file:// URL is a local path and is cleaned like one.
+    expect(sanitize14("open file:///Users/someone/private/notes.db failed")).toBe("open file://notes.db failed");
     expect(airBeats().slice(beatsH).map((h) => [h.ok, h.error, h.rows_received])).toEqual([[1, "", 1]]);
     expect(ch.latest("macbook-air", "t-root")!.title).toBe("Restored backup edit");
+    // PR #6 round 1: a database that disappears under the open connection logs "missing", not "replaced".
+    const aside = join(dir2, "aside.sqlite");
+    renameSync(cfg2.dbPath, aside);
+    now += 10_000;
+    await s14.tick();
+    expect(logs14.map((l) => JSON.parse(l)).filter((l) => l.event === "reopen").map((l) => l.reason)).toEqual(["database file replaced or rewritten", "database file missing"]);
+    renameSync(aside, cfg2.dbPath);
     s14.close();
 
     // Round 7 F4: the state file is fsynced, renamed into place, and then its directory is fsynced.
@@ -1127,12 +1136,21 @@ export async function assertIngest(): Promise<void> {
       `try { acquireLock(${JSON.stringify(lockPath)}); console.log("won ${tag}"); } catch (e) { console.log("refused ${tag}"); }` +
       `setTimeout(() => process.exit(0), ${holdMs});`;
     const holder = Bun.spawn([process.execPath, "-e", holderSrc("h", 60_000)], { stdout: "pipe" });
-    const holderReader = holder.stdout.getReader();
-    expect(new TextDecoder().decode((await holderReader.read()).value)).toBe("won h\n");
-    expect(() => acquireLock(lockPath)).toThrow(`another t3-thread-sender is running (pid ${holder.pid}, lock ${lockPath})`);
-    holder.kill(9);
+    try {
+      const holderReader = holder.stdout.getReader();
+      expect(new TextDecoder().decode((await holderReader.read()).value)).toBe("won h\n");
+      expect(() => acquireLock(lockPath)).toThrow(`another t3-thread-sender is running (pid ${holder.pid}, lock ${lockPath})`);
+    } finally {
+      holder.kill(9);
+    }
     expect(await holder.exited).toBe(137);
-    acquireLock(lockPath)();
+    // PR #6 round 1: release is idempotent, and a refused attempt leaves no descriptor open.
+    const fdsBefore = readdirSync(process.platform === "darwin" ? "/dev/fd" : "/proc/self/fd").length;
+    const releaseTwice = acquireLock(lockPath);
+    expect(() => acquireLock(lockPath)).toThrow(`another t3-thread-sender is running (pid ${process.pid}, lock ${lockPath})`);
+    releaseTwice();
+    releaseTwice();
+    expect(readdirSync(process.platform === "darwin" ? "/dev/fd" : "/proc/self/fd").length).toBe(fdsBefore);
     // Round 7 F1: two senders starting together over a stale lock file: exactly one wins.
     writeFileSync(lockPath, String(deadPid));
     const racers = ["a", "b"].map((tag) => Bun.spawn([process.execPath, "-e", holderSrc(tag, 3_000)], { stdout: "pipe" }));
