@@ -28,32 +28,46 @@ export type Row = Record<string, unknown>;
 export class ClickHouse {
   constructor(private readonly cfg: ChConfig) {}
 
-  /** Run a SELECT and return rows. `params` become ClickHouse query parameters ({name:Type} in SQL). */
-  async query<T extends Row = Row>(sql: string, params: Record<string, string | number> = {}, timeoutMs = 35_000): Promise<T[]> {
+  /**
+   * Run a SELECT and return rows. `params` become ClickHouse query parameters
+   * ({name:Type} in SQL). The response is read incrementally and the request
+   * is aborted once it exceeds `maxBytes`, so one query can't exhaust memory.
+   */
+  async query<T extends Row = Row>(sql: string, params: Record<string, string | number> = {}, opts: { timeoutMs?: number; maxBytes?: number } = {}): Promise<T[]> {
+    const { timeoutMs = 35_000, maxBytes = 64 * 1024 * 1024 } = opts;
     const u = new URL(this.cfg.url);
     u.searchParams.set("database", this.cfg.database);
-    for (const [k, v] of Object.entries(params)) u.searchParams.set(`param_${k}`, String(v));
-    const res = await fetch(u, {
-      method: "POST",
-      headers: {
-        "X-ClickHouse-User": this.cfg.user,
-        "X-ClickHouse-Key": this.cfg.password,
-        "X-ClickHouse-Format": "JSONEachRow",
-        "Content-Type": "text/plain; charset=utf-8",
-      },
-      body: sql,
-      signal: AbortSignal.timeout(timeoutMs),
-    });
-    const text = await res.text();
-    if (!res.ok) throw new ChError(cleanChError(text), res.status);
-    // ClickHouse can report an exception mid-stream after a 200.
-    if (text.includes("Code: ") && text.includes("DB::Exception")) {
-      const idx = text.indexOf("Code: ");
-      throw new ChError(cleanChError(text.slice(idx)), 500);
+    for (const [k, v] of Object.entries(params)) u.searchParams.set(`param_${k}`, typeof v === "string" ? escapeParam(v) : String(v));
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(new Error(`query timed out after ${timeoutMs} ms`)), timeoutMs);
+    let text: string;
+    let res: Response;
+    try {
+      res = await fetch(u, {
+        method: "POST",
+        headers: {
+          "X-ClickHouse-User": this.cfg.user,
+          "X-ClickHouse-Key": this.cfg.password,
+          "X-ClickHouse-Format": "JSONEachRow",
+          "Content-Type": "text/plain; charset=utf-8",
+        },
+        body: sql,
+        signal: ctrl.signal,
+      });
+      text = await readCapped(res, maxBytes, ctrl);
+    } finally {
+      clearTimeout(timer);
     }
+    if (!res.ok) throw new ChError(cleanChError(text), res.status);
     const rows: T[] = [];
     for (const line of text.split("\n")) {
-      if (line.trim()) rows.push(JSON.parse(line) as T);
+      if (!line.trim()) continue;
+      try {
+        rows.push(JSON.parse(line) as T);
+      } catch {
+        // ClickHouse can append an exception mid-stream after a 200; it is not a JSON record.
+        throw new ChError(cleanChError(line), 500);
+      }
     }
     return rows;
   }
@@ -62,4 +76,27 @@ export class ClickHouse {
 function cleanChError(text: string): string {
   // Keep the useful part of the error and never echo huge payloads.
   return text.replace(/\s+/g, " ").trim().slice(0, 600);
+}
+
+/** ClickHouse parses HTTP query parameters as escaped text: escape backslash, tab, newline, CR. */
+export function escapeParam(v: string): string {
+  return v.replace(/\\/g, "\\\\").replace(/\t/g, "\\t").replace(/\n/g, "\\n").replace(/\r/g, "\\r");
+}
+
+async function readCapped(res: Response, maxBytes: number, ctrl: AbortController): Promise<string> {
+  if (!res.body) return "";
+  const reader = res.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    total += value.byteLength;
+    if (total > maxBytes) {
+      ctrl.abort();
+      throw new ChError(`result exceeded ${Math.round(maxBytes / 1048576)} MB; select fewer/narrower columns (e.g. substring(request_body, 1, 2000))`, 413);
+    }
+    chunks.push(value);
+  }
+  return Buffer.concat(chunks).toString("utf8");
 }

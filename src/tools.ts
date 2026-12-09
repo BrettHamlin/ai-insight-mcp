@@ -1,7 +1,7 @@
 import { z } from "zod";
 import type { ClickHouse, Row } from "./ch.ts";
 import { answerText, conversation, latestUserText } from "./bodies.ts";
-import { CORRECTION_RE, ERROR_CAUSE_EXPR, LAST_MSG, MSG_KEY, PREV_ASSISTANT_TEXT, SESSION_EXPR, lit, msgRole, msgText } from "./sql.ts";
+import { CORRECTION_RE, ERROR_CAUSE_EXPR, LAST_MSG, PREV_ASSISTANT_TEXT, SESSION_EXPR, lit, msgRole, msgText } from "./sql.ts";
 import { MAX_QUERY_ROWS, cut, range, validateReadOnlySql } from "./util.ts";
 
 export interface ToolDef {
@@ -28,6 +28,12 @@ FROM (SELECT *, sum(brk) OVER (PARTITION BY client, sid0 ORDER BY ts ROWS UNBOUN
   FROM (SELECT *,
       if(dateDiff('second', lagInFrame(ts, 1, toDateTime64(0, 3, 'UTC')) OVER (PARTITION BY client, sid0 ORDER BY ts ROWS BETWEEN 1 PRECEDING AND CURRENT ROW), ts) > ${GAP_SECONDS}, 1, 0) AS brk
     FROM (SELECT ts, client, ${cols}, ${SESSION_EXPR} AS sid0 FROM proxy_requests WHERE ${RANGE_WHERE} AND ${where})))`;
+}
+
+/** Longest piece of `text` that JSON encodes unchanged, for a cheap raw-body prefilter. */
+export function jsonSafeToken(text: string): string {
+  const parts = text.split(/["\\\u0000-\u001f]/).sort((a, b) => b.length - a.length);
+  return parts[0] ?? "";
 }
 
 const pct = (n: number, d: number) => (d ? Math.round((1000 * n) / d) / 10 : null);
@@ -92,7 +98,7 @@ const query: ToolDef = {
   schema: { sql: z.string().describe("A single SELECT or WITH statement. No FORMAT/SETTINGS.") },
   async run(ch, { sql }) {
     const s = validateReadOnlySql(sql);
-    const rows = await ch.query(`SELECT * FROM (\n${s}\n) LIMIT ${MAX_QUERY_ROWS + 1}`);
+    const rows = await ch.query(`SELECT * FROM (\n${s}\n) LIMIT ${MAX_QUERY_ROWS + 1}`, {}, { maxBytes: 16 * 1024 * 1024 });
     const more = rows.length > MAX_QUERY_ROWS;
     return { rows: rows.slice(0, MAX_QUERY_ROWS), row_count: Math.min(rows.length, MAX_QUERY_ROWS), more_rows_available: more };
   },
@@ -123,7 +129,7 @@ const getRequest: ToolDef = {
     const out: Record<string, unknown> = {
       ...meta,
       latest_user_prompt: cut(latestUserText(body)),
-      final_answer: cut(answerText(resp) || (Number(r.is_error) ? resp.slice(0, 500) : "")),
+      final_answer: cut(answerText(resp) || (Number(r.is_error) ? `[error] HTTP ${r.status}` : "")),
     };
     const turns = conversation(body);
     out.conversation_turns = turns.length;
@@ -145,12 +151,12 @@ const searchPrompts: ToolDef = {
   async run(ch, { text, from, to, limit = 20 }) {
     const rg = range(from, to, 30);
     const rows = await ch.query(`SELECT trace_id, ts, client, model, session_id, u,
-        substring(u, greatest(1, toInt64(positionCaseInsensitiveUTF8(u, {q:String})) - 120), 360) AS snippet
+        substringUTF8(u, greatest(1, toInt64(positionCaseInsensitiveUTF8(u, {q:String})) - 120), 360) AS snippet
       FROM (SELECT *, ${msgText("last")} AS u FROM (SELECT ts, trace_id, client, model, ${SESSION_EXPR} AS session_id, ${LAST_MSG} AS last FROM proxy_requests
-            WHERE ${RANGE_WHERE} AND positionCaseInsensitive(request_body, {q:String}) > 0)
+            WHERE ${RANGE_WHERE} AND positionCaseInsensitive(request_body, {pre:String}) > 0)
         WHERE ${msgRole("last")} = 'user')
       WHERE positionCaseInsensitiveUTF8(u, {q:String}) > 0
-      ORDER BY ts DESC LIMIT 1 BY cityHash64(u) LIMIT {lim:UInt32}`, { ...rg, q: text, lim: limit });
+      ORDER BY ts DESC LIMIT 1 BY cityHash64(u) LIMIT {lim:UInt32}`, { ...rg, q: text, pre: jsonSafeToken(text), lim: limit });
     return { range: rg, hits: rows.map(({ u: _u, ...r }) => r), note: "Matches only turn-start requests (the prompt as first sent)." };
   },
 };
@@ -186,16 +192,19 @@ const getConversation: ToolDef = {
     }
     const stats = await ch.query(`SELECT count() requests, min(ts) first, max(ts) last, groupUniqArray(model) models, any(client) AS session_client,
         sum(input_tokens) AS input_sum, sum(output_tokens) AS output_sum, sum(cached_tokens) AS cached_sum,
-        argMax(trace_id, (JSONLength(request_body, ${MSG_KEY}), ts)) AS richest
+        topKWeighted(1)(model, 1)[1] AS main_model
       FROM proxy_requests WHERE ${where}`, params);
     const st = stats[0];
     if (!st || Number(st.requests) === 0) throw new Error(`no requests for session ${sid}`);
-    const r = await fetchRequest(ch, String(st.richest));
+    // Latest request of the session's main model: after compaction it holds the summary plus newer turns,
+    // and it skips sidecar requests (titles, branch names) on other models.
+    const latest = await ch.query(`SELECT trace_id FROM proxy_requests WHERE ${where} AND model = {mm:String} AND NOT is_error ORDER BY ts DESC LIMIT 1`, { ...params, mm: String(st.main_model) });
+    const r = await fetchRequest(ch, String(latest[0]?.trace_id ?? ""));
     const turns = conversation(String(r.request_body ?? ""));
     const ans = answerText(String(r.response_body ?? ""));
     if (ans) turns.push({ role: "assistant", text: ans });
-    const { richest, ...rest } = st;
-    return { session_id: sid, ...rest, rebuilt_from_trace: richest, total_turns: turns.length, ...pageOf(turns, page, page_size) };
+    const { main_model, ...rest } = st;
+    return { session_id: sid, ...rest, main_model, rebuilt_from_trace: r.trace_id, total_turns: turns.length, ...pageOf(turns, page, page_size) };
   },
 };
 
@@ -262,10 +271,12 @@ function turnStarts(extra = ""): string {
     WHERE u != ''`;
 }
 
+/** One scan: per model, user turns, corrections, and the correction rows themselves (rare, so collected whole). */
 async function correctionStats(ch: ClickHouse, rg: { from: string; to: string }) {
   return ch.query(`SELECT model, uniqExact(sid, cityHash64(u)) user_turns,
-      uniqExactIf((sid, cityHash64(u)), match(u, ${lit(CORRECTION_RE)})) corrections
-    FROM (${turnStarts()}) GROUP BY model ORDER BY user_turns DESC LIMIT 50`, rg);
+      uniqExactIf((sid, cityHash64(u)), is_corr) corrections,
+      groupArrayIf(300)((toString(ts), trace_id, client, sid, substringUTF8(u, 1, 400)), is_corr) hits
+    FROM (SELECT *, match(u, ${lit(CORRECTION_RE)}) AS is_corr FROM (${turnStarts()})) GROUP BY model ORDER BY user_turns DESC LIMIT 50`, rg);
 }
 
 const findCorrections: ToolDef = {
@@ -274,10 +285,14 @@ const findCorrections: ToolDef = {
   schema: { ...fromTo, model: z.string().optional(), limit: z.number().int().min(1).max(30).optional() },
   async run(ch, { from, to, model, limit = 10 }) {
     const rg = range(from, to);
-    const statsP = correctionStats(ch, rg);
-    const hits = await ch.query(`SELECT ts, trace_id, model, client, sid AS session_id, substring(u, 1, 400) AS correction
-      FROM (${turnStarts()}) WHERE match(u, ${lit(CORRECTION_RE)}) ${model ? "AND model = {m:String}" : ""}
-      ORDER BY ts DESC LIMIT 1 BY sid, cityHash64(u) LIMIT {lim:UInt32}`, { ...rg, m: model ?? "", lim: limit });
+    const stats = await correctionStats(ch, rg);
+    const seen = new Set<string>();
+    const hits = stats
+      .filter((r) => !model || r.model === model)
+      .flatMap((r) => (r.hits as [string, string, string, string, string][]).map(([ts, trace_id, client, sid, correction]) => ({ ts, trace_id, model: r.model, client, session_id: sid, correction })))
+      .sort((x, y) => (x.ts < y.ts ? 1 : -1))
+      .filter((h) => { const k = `${h.session_id}\u0000${h.correction}`; if (seen.has(k)) return false; seen.add(k); return true; })
+      .slice(0, limit);
     // The assistant turn before each correction, parsed only for the hits.
     const prev = new Map<string, string>();
     if (hits.length) {
@@ -285,7 +300,7 @@ const findCorrections: ToolDef = {
       for (const r of await ch.query(`SELECT trace_id, substring(${PREV_ASSISTANT_TEXT}, 1, 600) AS prev FROM proxy_requests WHERE ${RANGE_WHERE} AND trace_id IN (${ids})`, rg)) prev.set(String(r.trace_id), String(r.prev));
     }
     const examples = hits.map((h) => ({ ...h, assistant_before: prev.get(String(h.trace_id)) ?? "" }));
-    const per = (await statsP).map((r) => ({ ...r, correction_rate_pct: pct(Number(r.corrections), Number(r.user_turns)) }));
+    const per = stats.map(({ hits: _h, ...r }) => ({ ...r, correction_rate_pct: pct(Number(r.corrections), Number(r.user_turns)) }));
     return { range: rg, rate_per_model: per, examples, matcher: "start of the user's message; prompt deduped per session" };
   },
 };
@@ -341,8 +356,7 @@ const contextWaste: ToolDef = {
 
 const SKILL_EXPR = `arrayDistinct(arrayConcat(
     extractAll(request_body, 'Launching skill: ([A-Za-z0-9_:.-]+)'),
-    extractAll(request_body, '/skills/([A-Za-z0-9_.-]+)/SKILL\\\\.md'),
-    if(positionCaseInsensitive(request_body, 'full send') > 0, ['full-send'], [])))`;
+    extractAll(request_body, '/skills/([A-Za-z0-9_.-]+)/SKILL\\\\.md')))`;
 
 const skillOutcomes: ToolDef = {
   name: "skill_outcomes",
@@ -353,7 +367,7 @@ const skillOutcomes: ToolDef = {
     // Per session: skills seen, and its last request (classified below).
     const sessions = await ch.query(`SELECT sid, arrayDistinct(arrayFlatten(groupArray(skills))) skills, count() requests, max(ts) last_ts, argMax(trace_id, ts) last_trace, argMax(is_error, ts) last_is_error
       FROM (SELECT ts, trace_id, is_error, ${SESSION_EXPR} AS sid, ${SKILL_EXPR} AS skills FROM proxy_requests
-            WHERE ${RANGE_WHERE} AND (position(request_body, 'skill') > 0 OR positionCaseInsensitive(request_body, 'full send') > 0) AND client != 'google-genai-sdk')
+            WHERE ${RANGE_WHERE} AND (position(request_body, 'Launching skill: ') > 0 OR position(request_body, '/SKILL.md') > 0) AND client != 'google-genai-sdk')
       WHERE sid != '' GROUP BY sid HAVING notEmpty(skills) ${skill ? "AND has(skills, {sk:String})" : ""} ORDER BY last_ts DESC LIMIT {lim:UInt32}`,
       { ...rg, sk: skill ?? "", lim: limit });
     const per: Record<string, { sessions: number; finished: number; question: number; error: number; last_seen: string; example_session: string }> = {};

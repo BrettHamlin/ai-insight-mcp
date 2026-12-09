@@ -47,8 +47,15 @@ export function fit(value: unknown, budget = OUTPUT_BUDGET): string {
     arr.arr.length = keep;
     s = JSON.stringify(Array.isArray(root) ? root : { ...root, _truncated: notes });
   }
-  if (s.length > budget) return JSON.stringify({ error: "result too large even after truncation; narrow the request", preview: s.slice(0, budget - 200) });
-  return s;
+  if (s.length <= budget) return s;
+  // Last resort: a preview whose *serialized* size fits (escaping can grow it).
+  let n = budget - 200;
+  let out = "";
+  do {
+    out = JSON.stringify({ error: "result too large even after truncation; narrow the request", preview: s.slice(0, n) });
+    n = Math.floor(n * 0.8);
+  } while (out.length > budget && n > 0);
+  return out;
 }
 
 function largestArray(v: unknown, path = "$"): { arr: unknown[]; path: string } | null {
@@ -66,14 +73,41 @@ function largestArray(v: unknown, path = "$"): { arr: unknown[]; path: string } 
   return best;
 }
 
-/** Strip comments and string literals so keyword checks can't be fooled. */
-function stripSqlNoise(sql: string): string {
-  return sql
-    .replace(/--[^\n]*/g, " ")
-    .replace(/\/\*[\s\S]*?\*\//g, " ")
-    .replace(/'(?:[^'\\]|\\.|'')*'/g, "''")
-    .replace(/"(?:[^"\\]|\\.)*"/g, '""')
-    .replace(/`(?:[^`\\]|\\.)*`/g, "``");
+/**
+ * Replace comments, string literals and quoted identifiers with placeholders in
+ * one left-to-right pass, so keyword and `;` checks only see real SQL tokens.
+ */
+export function stripSqlNoise(sql: string): string {
+  let out = "";
+  let i = 0;
+  while (i < sql.length) {
+    const c = sql[i]!;
+    const two = sql.slice(i, i + 2);
+    if (two === "--" || c === "#") {
+      const j = sql.indexOf("\n", i);
+      i = j < 0 ? sql.length : j;
+      out += " ";
+    } else if (two === "/*") {
+      const j = sql.indexOf("*/", i + 2);
+      i = j < 0 ? sql.length : j + 2;
+      out += " ";
+    } else if (c === "'" || c === '"' || c === "`") {
+      let j = i + 1;
+      while (j < sql.length) {
+        if (sql[j] === "\\") j += 2;
+        else if (sql[j] === c && sql[j + 1] === c) j += 2;
+        else if (sql[j] === c) break;
+        else j++;
+      }
+      if (j >= sql.length) throw new Error("unterminated quote in SQL");
+      out += c + c;
+      i = j + 1;
+    } else {
+      out += c;
+      i++;
+    }
+  }
+  return out;
 }
 
 /**
@@ -81,7 +115,7 @@ function stripSqlNoise(sql: string): string {
  * SELECT on ai.* only, so this is a second fence, not the only one.
  */
 export function validateReadOnlySql(sql: string): string {
-  let s = sql.trim().replace(/;\s*$/, "");
+  const s = sql.trim().replace(/;\s*$/, "");
   const bare = stripSqlNoise(s);
   if (bare.includes(";")) throw new Error("only one statement is allowed");
   if (!/^\s*(select|with)\b/i.test(bare)) throw new Error("only SELECT / WITH queries are allowed");

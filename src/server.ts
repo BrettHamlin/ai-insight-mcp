@@ -48,6 +48,8 @@ Bun.serve({
     const url = new URL(req.url);
     if (url.pathname === "/healthz") return new Response("ok\n");
     if (url.pathname !== "/mcp") return new Response("not found\n", { status: 404 });
+    // Stateless JSON-only endpoint: no standalone SSE stream (the SDK client handles 405).
+    if (req.method !== "POST") return new Response(null, { status: 405, headers: { allow: "POST" } });
     if (!authorized(req.headers.get("authorization"))) {
       return new Response(JSON.stringify({ error: "unauthorized" }), { status: 401, headers: { "content-type": "application/json", "www-authenticate": "Bearer" } });
     }

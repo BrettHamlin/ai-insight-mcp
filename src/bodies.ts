@@ -29,7 +29,8 @@ export function stripReminders(s: string): string {
 export function conversation(body: string): Turn[] {
   let j: J;
   try { j = JSON.parse(body); } catch { return []; }
-  const arr: J[] = Array.isArray(j.messages) ? j.messages : Array.isArray(j.input) ? j.input : Array.isArray(j.contents) ? j.contents : [];
+  const arr: J[] = Array.isArray(j.messages) ? j.messages : Array.isArray(j.input) ? j.input
+    : typeof j.input === "string" ? [{ role: "user", content: j.input }] : Array.isArray(j.contents) ? j.contents : [];
   const out: Turn[] = [];
   for (const m of arr) {
     if (!m || typeof m !== "object") continue;
@@ -69,7 +70,10 @@ export function latestUserText(body: string): string {
   const turns = conversation(body);
   for (let i = turns.length - 1; i >= 0; i--) {
     const t = turns[i]!;
-    if (t.role === "user" && !/^\[tool result\]/.test(t.text)) return t.text;
+    if (t.role !== "user") continue;
+    // Drop tool markers; a message mixing tool results and new text still counts.
+    const text = t.text.split("\n").filter((l) => !/^\[tool (result|call)/.test(l)).join("\n").trim();
+    if (text) return text;
   }
   return "";
 }

@@ -44,3 +44,16 @@ test("answerText reads Anthropic SSE, Responses SSE and Gemini JSON", () => {
   expect(answerText(resp)).toBe("Done.");
   expect(answerText(JSON.stringify({ candidates: [{ content: { parts: [{ text: "hi" }] } }] }))).toBe("hi");
 });
+
+test("review regressions: quoted literals, param escaping, mixed tool_result prompts, string input, fit budget", async () => {
+  expect(validateReadOnlySql("SELECT 'a;--b' AS value")).toBe("SELECT 'a;--b' AS value");
+  expect(() => validateReadOnlySql("SELECT 1 /* x */; SELECT 2")).toThrow();
+  const { escapeParam } = await import("../src/ch.ts");
+  expect(escapeParam("C:\\new\tx\n")).toBe("C:\\\\new\\tx\\n");
+  const mixed = JSON.stringify({ messages: [{ role: "user", content: "old" }, { role: "assistant", content: "ok" },
+    { role: "user", content: [{ type: "tool_result", content: "r" }, { type: "text", text: "new question" }] }] });
+  expect(latestUserText(mixed)).toBe("new question");
+  expect(latestUserText(JSON.stringify({ input: "plain input" }))).toBe("plain input");
+  const nasty = Object.fromEntries(Array.from({ length: 250 }, (_, i) => [`c${i}`, "\\".repeat(3000)]));
+  expect(fit({ rows: [nasty] }, 24_000).length).toBeLessThanOrEqual(24_000);
+});
