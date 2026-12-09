@@ -59,7 +59,7 @@ export function conversation(body: string): Turn[] {
 }
 
 function mergeMarkers(a: string, b: string): string {
-  const m = /^(.*?)( ×(\d+))?$/.exec(a)!;
+  const m = /^([\s\S]*?)( ×(\d+))?$/.exec(a)!;
   if (m[1] === b) return `${b} ×${Number(m[3] ?? 1) + 1}`;
   return `${a}; ${b}`.slice(0, 300);
 }
