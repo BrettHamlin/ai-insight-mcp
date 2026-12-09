@@ -11,12 +11,12 @@
       {
         "label": "gh pr create",
         "target": "exec",
-        "regex": "\\bgh\\s+pr\\s+create\\b"
+        "regex": "\\bgh\\s+pr\\s+create\\b(?![^\\n;|&]*(?:^|\\s)(?:--help|-h)(?:$|\\s))"
       },
       {
         "label": "gh api pulls",
         "target": "exec",
-        "regex": "\\bgh\\s+api\\s+repos/[^\\s\"'`]+/pulls\\b"
+        "regex": "\\bgh\\s+api\\b[^\\n;|&]*(?:(?:-X\\s*POST|--method(?:=|\\s+)POST|\\s-[fF]\\s|--(?:raw-)?field\\b|--input\\b)[^\\n;|&]*repos/[^\\s\"'`]+/pulls\\b|repos/[^\\s\"'`]+/pulls\\b[^\\n;|&]*(?:-X\\s*POST|--method(?:=|\\s+)POST|\\s-[fF]\\s|--(?:raw-)?field\\b|--input\\b))"
       },
       {
         "label": "pull_request_create",

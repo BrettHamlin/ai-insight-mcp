@@ -6,11 +6,11 @@
 // ClickHouse memory discipline:
 //   1. Pre-filter on narrow time ranges with cheap position(request_body, ...)
 //      predicates; never window over bodies or retain request_body in GROUP BY.
-//   2. Resolve each candidate session's richest (max Content-Length) and latest
-//      trace_id from headers only.
+//   2. Resolve each candidate session's richest (max Content-Length), latest,
+//      and matched trace IDs from headers/scalars only.
 //   3. Fetch only those selected traces in small batches and parse request_body
-//      inside ClickHouse.query's streaming `mapRow`, discarding raw bodies
-//      immediately so heap stays tiny.
+//      inside ClickHouse.query's streaming `mapRow`, matching bypass patterns
+//      inline and discarding raw bodies & shell command texts immediately.
 
 import { readFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
@@ -37,17 +37,17 @@ export interface SkillCallEvent {
   via: SkillCallVia;
 }
 
-export interface ToolCallEvent {
+export interface BypassHitEvent {
   index: number;
-  toolName: string;
-  wrappedToolName?: string;
-  isExec: boolean;
-  commandText: string;
+  /** Child skill name for which this bypass pattern matched ("" for per-parent custom key). */
+  child: string;
+  label: string;
 }
 
 export interface SessionSignals {
   skillCalls: SkillCallEvent[];
-  toolCalls: ToolCallEvent[];
+  /** Compact matched bypass hits evaluated inline during streaming (no raw commandText retained). */
+  bypassHits: BypassHitEvent[];
   nextIndex: number;
 }
 
@@ -58,9 +58,8 @@ export interface AnalyzedSession {
   model: string;
   day: string;
   last_ts: string;
-  signals: SessionSignals;
-  /** Optional post-compaction later trace signals (evaluated without shifting pre-parent calls after parent). */
-  laterSignals?: SessionSignals;
+  /** Chronologically ordered deduplicated request snapshots for this session (typically 1-2). */
+  snapshots: SessionSignals[];
   /** Optional signals from delegated child sessions linked via ChildSessionResolver. */
   childSignals?: SessionSignals[];
 }
@@ -134,9 +133,17 @@ const READ_TOOL_NAMES = new Set([
 
 const LAUNCHING_SKILL_RE = /Launching skill:\s*([A-Za-z0-9_:.-]+)/g;
 const RAW_SKILL_CALL_RE = /"name"\s*:\s*"Skill"\s*,\s*"input"\s*:\s*\{[^}]{0,250}"skill"\s*:\s*"([A-Za-z0-9_:.-]+)"/g;
-const SKILL_MD_PATH_RE = /\/skills\/([A-Za-z0-9_.-]+)\/SKILL\.md\b/g;
+// Require SKILL.md to end at path/token boundary so SKILL.md.bak does not match; allow relative `skills/<name>/SKILL.md`.
+const SKILL_MD_PATH_RE = /(?:^|\/)skills\/([A-Za-z0-9_.-]+)\/SKILL\.md(?=$|[\s"'`),;:|&])/g;
+// Anchor shell reader commands to command start or shell operator so `echo "cat ..."` does not match.
 const SHELL_READ_SKILL_MD_RE =
-  /(?:\bcat|\bsed\s+-n\s+'[^']*'|\bsed\s+-n\s+"[^"]*"|\bhead(?:\s+-n\s*\d+)?|\btail(?:\s+-n\s*\d+)?|\bnl\s+-ba|\bbat|\bless)\s+[^\n;|&]*\/skills\/([A-Za-z0-9_.-]+)\/SKILL\.md\b/g;
+  /(?:^|[;&|\n]\s*)(?:cat|sed\s+-n\s+'[^']*'|sed\s+-n\s+"[^"]*"|head(?:\s+-n\s*\d+)?|tail(?:\s+-n\s*\d+)?|nl\s+-ba|bat|less)\s+(?:[^\s"'`;&|\n]*\/)?skills\/([A-Za-z0-9_.-]+)\/SKILL\.md(?=$|[\s"'`),;:|&])/g;
+
+// ClickHouse RE2 patterns matching actual SKILL.md file/shell reads (not system-prompt catalog listings).
+const CH_SKILL_MD_READ_RES = [
+  String.raw`(?:^|[;&|\n]\s*)(?:cat|sed -n '[^']*'|head(?: -n ?\d+)?|tail(?: -n ?\d+)?|nl -ba|bat|less) +[^ "\\;\n]*skills/([A-Za-z0-9_.-]+)/SKILL\.md(?:$|[ "'` + "`" + `);|&\n])`,
+  String.raw`"(?:file_path|path|Path|file|target_file)":\s*"[^"]*skills/([A-Za-z0-9_.-]+)/SKILL\.md"`,
+];
 
 const DEFAULT_CONFIG_PATH = resolve(dirname(import.meta.dir), "skills.expect.json");
 let cachedConfig: SkillExpectConfig | null = null;
@@ -177,15 +184,17 @@ function normalizeDeclaredExpected(
 
 /**
  * Resolve expected child skills for `parentSkill`.
- * Declared entries override auto; skills without a declared entry fall back to auto.
+ * Declared entries override auto — including an explicit `expected: []` which
+ * suppresses noisy auto-seeded entries. Skills absent from `declared` fall back to `auto`.
  */
 export function resolveExpectations(
   parentSkill: string,
   config: SkillExpectConfig,
 ): ResolvedExpectation | null {
   const sharedBypass = config.bypass_patterns ?? {};
-  const decl = config.declared?.[parentSkill];
-  if (decl && decl.expected.length > 0) {
+  if (config.declared && Object.prototype.hasOwnProperty.call(config.declared, parentSkill)) {
+    const decl = config.declared[parentSkill]!;
+    if (!decl.expected.length) return null;
     return {
       skill: parentSkill,
       source: "declared",
@@ -206,6 +215,41 @@ export function resolveExpectations(
     };
   }
   return null;
+}
+
+interface CompiledBypassRule {
+  child: string;
+  label: string;
+  target: "exec" | "tool_name";
+  re: RegExp;
+}
+
+function compileAllBypassRules(config: SkillExpectConfig): CompiledBypassRule[] {
+  const rules: CompiledBypassRule[] = [];
+  const seen = new Set<string>();
+  const add = (child: string, p: BypassPattern) => {
+    const target = p.target ?? "exec";
+    const key = `${child}\u0000${p.label}\u0000${target}\u0000${p.regex}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    try {
+      rules.push({ child, label: p.label, target, re: new RegExp(p.regex, "i") });
+    } catch {
+      // Skip malformed regex in user config rather than failing the whole query.
+    }
+  };
+
+  for (const [child, patterns] of Object.entries(config.bypass_patterns ?? {})) {
+    for (const p of patterns) add(child, p);
+  }
+  for (const [parent, spec] of Object.entries(config.declared ?? {})) {
+    for (const entry of spec.expected) {
+      if (typeof entry !== "string" && entry.bypass_patterns?.length) {
+        for (const p of entry.bypass_patterns) add(`${parent}>${entry.skill}`, p);
+      }
+    }
+  }
+  return rules;
 }
 
 function collectTriggerMatchers(config: SkillExpectConfig): Array<{ skill: string; re: RegExp }> {
@@ -306,15 +350,25 @@ function recordToolInvocation(
   toolName: string,
   rawInput: unknown,
   index: number,
+  bypassRules: CompiledBypassRule[],
   skillCalls: SkillCallEvent[],
-  toolCalls: ToolCallEvent[],
+  bypassHits: BypassHitEvent[],
 ) {
   const parsed = parseMaybeJson(rawInput);
   const wrappedToolName = extractWrappedToolName(toolName, parsed);
   const exec = isExecTool(toolName, wrappedToolName);
   const commandText = exec ? extractCommandText(parsed) : "";
 
-  toolCalls.push({ index, toolName, wrappedToolName, isExec: exec, commandText });
+  // Evaluate bypass rules immediately and discard `commandText` so large patches/scripts are never retained in heap.
+  for (const rule of bypassRules) {
+    if (rule.target === "tool_name") {
+      if (rule.re.test(toolName) || (wrappedToolName && rule.re.test(wrappedToolName))) {
+        bypassHits.push({ index, child: rule.child, label: rule.label });
+      }
+    } else if (exec && rule.re.test(commandText)) {
+      bypassHits.push({ index, child: rule.child, label: rule.label });
+    }
+  }
 
   // 1. Claude Code Skill tool call (high confidence).
   if (toolName === "Skill" && parsed && typeof parsed === "object") {
@@ -341,7 +395,7 @@ function recordToolInvocation(
   }
 
   // 3. Shell read of .../skills/<name>/SKILL.md (low confidence).
-  if (exec && commandText.includes("/SKILL.md")) {
+  if (exec && commandText.includes("SKILL.md")) {
     SHELL_READ_SKILL_MD_RE.lastIndex = 0;
     let m: RegExpExecArray | null;
     while ((m = SHELL_READ_SKILL_MD_RE.exec(commandText)) !== null) {
@@ -352,20 +406,20 @@ function recordToolInvocation(
 }
 
 /**
- * Parse one proxy request_body into ordered skill calls and assistant tool calls.
+ * Parse one proxy request_body into ordered skill calls and compact bypass hits.
  * Handles Anthropic Messages (`messages`), OpenAI Responses (`input`), and Gemini (`contents`).
  */
 export function extractSessionSignals(body: string, config: SkillExpectConfig): SessionSignals {
   const skillCalls: SkillCallEvent[] = [];
-  const toolCalls: ToolCallEvent[] = [];
+  const bypassHits: BypassHitEvent[] = [];
   const triggerMatchers = collectTriggerMatchers(config);
+  const bypassRules = compileAllBypassRules(config);
   let idx = 0;
 
   let j: any;
   try {
     j = JSON.parse(body);
   } catch {
-    // Fallback for malformed/truncated bodies: extract high-confidence markers only.
     RAW_SKILL_CALL_RE.lastIndex = 0;
     let m: RegExpExecArray | null;
     while ((m = RAW_SKILL_CALL_RE.exec(body)) !== null) {
@@ -373,7 +427,7 @@ export function extractSessionSignals(body: string, config: SkillExpectConfig): 
       if (sk) skillCalls.push({ skill: sk, index: idx++, confidence: "high", via: "skill_tool" });
     }
     scanLaunchingMarkers(body, idx++, skillCalls);
-    return { skillCalls, toolCalls, nextIndex: idx };
+    return { skillCalls, bypassHits, nextIndex: idx };
   }
 
   const checkUserText = (text: string, eventIndex: number) => {
@@ -414,11 +468,10 @@ export function extractSessionSignals(body: string, config: SkillExpectConfig): 
   for (const m of arr) {
     if (!m || typeof m !== "object") continue;
 
-    // OpenAI Responses top-level tool items.
     if (m.type === "function_call" || m.type === "custom_tool_call" || m.type === "local_shell_call") {
       const name = String(m.name ?? (m.type === "local_shell_call" ? "local_shell_call" : ""));
       const input = m.arguments ?? m.input ?? m.action;
-      recordToolInvocation(name, input, idx++, skillCalls, toolCalls);
+      recordToolInvocation(name, input, idx++, bypassRules, skillCalls, bypassHits);
       continue;
     }
     if (m.type === "function_call_output" || m.type === "custom_tool_call_output" || m.type === "local_shell_call_output") {
@@ -431,15 +484,15 @@ export function extractSessionSignals(body: string, config: SkillExpectConfig): 
 
     if (typeof content === "string") {
       const eventIndex = idx++;
+      // Only match user triggers in plain user prompts (never count quoted "Launching skill:" in user prose).
       if (role === "user") checkUserText(content, eventIndex);
-      if (content.includes("Launching skill:")) scanLaunchingMarkers(content, eventIndex, skillCalls);
+      else if (role === "assistant" && content.includes("Launching skill:")) scanLaunchingMarkers(content, eventIndex, skillCalls);
       continue;
     }
 
     if (!Array.isArray(content)) continue;
 
     if (role === "user") {
-      // Combine text blocks in a user message for trigger detection (skipping tool_result blocks).
       const userTexts: string[] = [];
       const userIdx = idx++;
       for (const b of content) {
@@ -450,7 +503,6 @@ export function extractSessionSignals(body: string, config: SkillExpectConfig): 
           scanToolResultContent(JSON.stringify(b.functionResponse.response ?? ""), idx++);
         } else if (typeof b.text === "string" && (b.type === undefined || b.type === "text" || b.type === "input_text")) {
           userTexts.push(b.text);
-          if (b.text.includes("Launching skill:")) scanLaunchingMarkers(b.text, userIdx, skillCalls);
         }
       }
       if (userTexts.length) checkUserText(userTexts.join("\n"), userIdx);
@@ -461,9 +513,9 @@ export function extractSessionSignals(body: string, config: SkillExpectConfig): 
       for (const b of content) {
         if (!b || typeof b !== "object") continue;
         if (b.type === "tool_use" || b.type === "function_call" || b.type === "custom_tool_call") {
-          recordToolInvocation(String(b.name ?? ""), b.input ?? b.arguments, idx++, skillCalls, toolCalls);
+          recordToolInvocation(String(b.name ?? ""), b.input ?? b.arguments, idx++, bypassRules, skillCalls, bypassHits);
         } else if (b.functionCall) {
-          recordToolInvocation(String(b.functionCall.name ?? ""), b.functionCall.args, idx++, skillCalls, toolCalls);
+          recordToolInvocation(String(b.functionCall.name ?? ""), b.functionCall.args, idx++, bypassRules, skillCalls, bypassHits);
         } else if (typeof b.text === "string" && !b.thought) {
           if (b.text.includes("Launching skill:")) scanLaunchingMarkers(b.text, idx++, skillCalls);
         }
@@ -471,59 +523,26 @@ export function extractSessionSignals(body: string, config: SkillExpectConfig): 
     }
   }
 
-  return { skillCalls, toolCalls, nextIndex: idx };
+  return { skillCalls, bypassHits, nextIndex: idx };
 }
 
-/** Append a later trace's signals (e.g. post-compaction latest trace) with monotonically increasing indexes. */
-export function appendSequentialSignals(base: SessionSignals, later: SessionSignals): SessionSignals {
-  const offset = base.nextIndex;
-  return {
-    skillCalls: [
-      ...base.skillCalls,
-      ...later.skillCalls.map((e) => ({ ...e, index: e.index + offset })),
-    ],
-    toolCalls: [
-      ...base.toolCalls,
-      ...later.toolCalls.map((e) => ({ ...e, index: e.index + offset })),
-    ],
-    nextIndex: offset + later.nextIndex,
-  };
-}
-
-function compileBypassPatterns(patterns: BypassPattern[]): Array<{ label: string; target: "exec" | "tool_name"; re: RegExp }> {
-  const compiled: Array<{ label: string; target: "exec" | "tool_name"; re: RegExp }> = [];
-  for (const p of patterns) {
-    try {
-      compiled.push({
-        label: p.label,
-        target: p.target ?? "exec",
-        re: new RegExp(p.regex, "i"),
-      });
-    } catch {
-      // Skip malformed regex in user config rather than failing the whole query.
-    }
+/** True when `candidate` is an exact prefix/rollback subset of an earlier snapshot `prior` (no new post-compaction events). */
+function isPrefixSnapshot(prior: SessionSignals, candidate: SessionSignals): boolean {
+  if (candidate.nextIndex > prior.nextIndex) return false;
+  if (candidate.skillCalls.length > prior.skillCalls.length || candidate.bypassHits.length > prior.bypassHits.length) {
+    return false;
   }
-  return compiled;
-}
-
-function matchBypass(
-  toolCalls: ToolCallEvent[],
-  minIndex: number,
-  patterns: Array<{ label: string; target: "exec" | "tool_name"; re: RegExp }>,
-): string | null {
-  for (const tc of toolCalls) {
-    if (tc.index < minIndex) continue;
-    for (const p of patterns) {
-      if (p.target === "tool_name") {
-        if (p.re.test(tc.toolName) || (tc.wrappedToolName && p.re.test(tc.wrappedToolName))) {
-          return p.label;
-        }
-      } else if (tc.isExec && p.re.test(tc.commandText)) {
-        return p.label;
-      }
-    }
+  for (let i = 0; i < candidate.skillCalls.length; i++) {
+    const a = prior.skillCalls[i]!;
+    const b = candidate.skillCalls[i]!;
+    if (a.skill !== b.skill || a.index !== b.index || a.confidence !== b.confidence || a.via !== b.via) return false;
   }
-  return null;
+  for (let i = 0; i < candidate.bypassHits.length; i++) {
+    const a = prior.bypassHits[i]!;
+    const b = candidate.bypassHits[i]!;
+    if (a.child !== b.child || a.label !== b.label || a.index !== b.index) return false;
+  }
+  return true;
 }
 
 const pct = (n: number, d: number): number | null => (d ? Math.round((1000 * n) / d) / 10 : null);
@@ -608,12 +627,11 @@ export function evaluateSessionChains(
   const limit = opts.limit ?? 10;
   const examplesLimit = opts.examples ?? 3;
 
-  // Sort newest first so example arrays naturally capture the most recent sessions.
   const ordered = [...sessions].sort((a, b) => (a.last_ts < b.last_ts ? 1 : a.last_ts > b.last_ts ? -1 : 0));
 
   interface ChildAcc {
     child: string;
-    compiledBypass: Array<{ label: string; target: "exec" | "tool_name"; re: RegExp }>;
+    customBypassKey: string | null;
     called: number;
     called_low_confidence: number;
     bypassed: number;
@@ -644,22 +662,28 @@ export function evaluateSessionChains(
   const getOrInitParent = (skill: string, spec: ResolvedExpectation): ParentAcc => {
     let acc = parents.get(skill);
     if (!acc) {
+      const declEntries = config.declared?.[skill]?.expected ?? [];
       acc = {
         skill,
         source: spec.source,
         sessions: 0,
         high_confidence_sessions: 0,
         low_confidence_sessions: 0,
-        children: spec.expected.map((e) => ({
-          child: e.skill,
-          compiledBypass: compileBypassPatterns(e.bypassPatterns),
-          called: 0,
-          called_low_confidence: 0,
-          bypassed: 0,
-          missing: 0,
-          bypass_matches: {},
-          examples: { called: [], bypassed: [], missing: [] },
-        })),
+        children: spec.expected.map((e) => {
+          const hasCustom = declEntries.some(
+            (de) => typeof de !== "string" && de.skill === e.skill && (de.bypass_patterns?.length ?? 0) > 0,
+          );
+          return {
+            child: e.skill,
+            customBypassKey: hasCustom ? `${skill}>${e.skill}` : null,
+            called: 0,
+            called_low_confidence: 0,
+            bypassed: 0,
+            missing: 0,
+            bypass_matches: {},
+            examples: { called: [], bypassed: [], missing: [] },
+          };
+        }),
         byModel: new Map(),
         byDay: new Map(),
         example_sessions: [],
@@ -670,23 +694,30 @@ export function evaluateSessionChains(
   };
 
   for (const s of ordered) {
-    const eligibleParentCalls = s.signals.skillCalls.filter((c) => includeLow || c.confidence === "high");
-    const parentInfo = new Map<string, { firstIndex: number; confidence: SkillConfidence }>();
-    for (const c of eligibleParentCalls) {
-      const prev = parentInfo.get(c.skill);
-      if (!prev) {
-        parentInfo.set(c.skill, { firstIndex: c.index, confidence: c.confidence });
-      } else {
-        if (c.index < prev.firstIndex) prev.firstIndex = c.index;
-        if (c.confidence === "high") prev.confidence = "high";
+    // Drop later rollback/prefix snapshots so an earlier pre-parent call cannot masquerade as post-parent.
+    const snapshots: SessionSignals[] = [];
+    for (const snap of s.snapshots) {
+      if (snapshots.length > 0 && snapshots.some((prev) => isPrefixSnapshot(prev, snap))) continue;
+      snapshots.push(snap);
+    }
+
+    // Discover parent skills across ALL snapshots in chronological order.
+    const parentInfo = new Map<string, { snapIdx: number; firstIndex: number; confidence: SkillConfidence }>();
+    for (let si = 0; si < snapshots.length; si++) {
+      for (const c of snapshots[si]!.skillCalls) {
+        if (!includeLow && c.confidence !== "high") continue;
+        const prev = parentInfo.get(c.skill);
+        if (!prev) {
+          parentInfo.set(c.skill, { snapIdx: si, firstIndex: c.index, confidence: c.confidence });
+        } else {
+          if (c.confidence === "high") prev.confidence = "high";
+        }
       }
     }
 
     const linkedChildSignals = s.childSignals ?? [];
-    const laterSignals = s.laterSignals;
     const distinctCalledInSession = [...new Set([
-      ...eligibleParentCalls.map((c) => c.skill),
-      ...(laterSignals ? laterSignals.skillCalls.filter((c) => includeLow || c.confidence === "high").map((c) => c.skill) : []),
+      ...snapshots.flatMap((sn) => sn.skillCalls.filter((c) => includeLow || c.confidence === "high").map((c) => c.skill)),
       ...linkedChildSignals.flatMap((cs) => cs.skillCalls.filter((c) => includeLow || c.confidence === "high").map((c) => c.skill)),
     ])];
 
@@ -729,36 +760,46 @@ export function evaluateSessionChains(
         });
       }
 
+      const originSnap = snapshots[info.snapIdx]!;
+
       for (const ch of acc.children) {
         let mc = mBucket.children.get(ch.child);
         if (!mc) { mc = { called: 0, bypassed: 0, missing: 0 }; mBucket.children.set(ch.child, mc); }
         let dc = dBucket.children.get(ch.child);
         if (!dc) { dc = { called: 0, bypassed: 0, missing: 0 }; dBucket.children.set(ch.child, dc); }
 
-        // For a post-compaction later trace: if it still contains the parent skill, require index >= its
-        // index in that trace; if compaction dropped the parent, any index in the later trace is after parent.
-        let laterMinIndex = 0;
-        if (laterSignals) {
-          let foundInLater = Infinity;
-          for (const ev of laterSignals.skillCalls) {
-            if (!includeLow && ev.confidence !== "high") continue;
-            if (ev.skill === parentSkill && ev.index < foundInLater) foundInLater = ev.index;
-          }
-          laterMinIndex = Number.isFinite(foundInLater) ? foundInLater : 0;
-        }
+        // Check origin snapshot at index >= parentFirstIndex, plus strictly later non-prefix snapshots
+        // (guarding against pre-parent carry-over if parent was dropped in a branch/retry snapshot).
+        const preParentOriginCalls = originSnap.skillCalls.filter(
+          (ev) => (includeLow || ev.confidence === "high") && ev.skill === ch.child && ev.index < info.firstIndex,
+        );
 
         let childConfidence: SkillConfidence | null = null;
-        for (const ev of eligibleParentCalls) {
+        for (const ev of originSnap.skillCalls) {
+          if (!includeLow && ev.confidence !== "high") continue;
           if (ev.skill === ch.child && ev.index >= info.firstIndex) {
             if (childConfidence === null || ev.confidence === "high") childConfidence = ev.confidence;
           }
         }
-        if (laterSignals) {
-          for (const ev of laterSignals.skillCalls) {
+        for (let si = info.snapIdx + 1; si < snapshots.length; si++) {
+          const snap = snapshots[si]!;
+          let parentInSnap = Infinity;
+          for (const ev of snap.skillCalls) {
             if (!includeLow && ev.confidence !== "high") continue;
-            if (ev.skill === ch.child && ev.index >= laterMinIndex) {
-              if (childConfidence === null || ev.confidence === "high") childConfidence = ev.confidence;
-            }
+            if (ev.skill === parentSkill && ev.index < parentInSnap) parentInSnap = ev.index;
+          }
+          const minIdx = Number.isFinite(parentInSnap) ? parentInSnap : 0;
+          const matching = snap.skillCalls.filter(
+            (ev) => (includeLow || ev.confidence === "high") && ev.skill === ch.child && ev.index >= minIdx,
+          );
+          // If parent is absent from a later snapshot, ignore events whose (index, via) exactly match pre-parent calls in origin.
+          const postParentMatches = Number.isFinite(parentInSnap)
+            ? matching
+            : matching.filter(
+                (ev) => !preParentOriginCalls.some((pre) => pre.index === ev.index && pre.via === ev.via),
+              );
+          for (const ev of postParentMatches) {
+            if (childConfidence === null || ev.confidence === "high") childConfidence = ev.confidence;
           }
         }
         for (const cs of linkedChildSignals) {
@@ -787,14 +828,37 @@ export function evaluateSessionChains(
           continue;
         }
 
-        let bypassVia = matchBypass(s.signals.toolCalls, info.firstIndex, ch.compiledBypass);
-        if (!bypassVia && laterSignals) {
-          bypassVia = matchBypass(laterSignals.toolCalls, laterMinIndex, ch.compiledBypass);
+        const bypassKey = ch.customBypassKey ?? ch.child;
+        const preParentOriginBypasses = originSnap.bypassHits.filter(
+          (bh) => bh.child === bypassKey && bh.index < info.firstIndex,
+        );
+
+        let bypassVia: string | null =
+          originSnap.bypassHits.find((bh) => bh.child === bypassKey && bh.index >= info.firstIndex)?.label ?? null;
+
+        if (!bypassVia) {
+          for (let si = info.snapIdx + 1; si < snapshots.length; si++) {
+            const snap = snapshots[si]!;
+            let parentInSnap = Infinity;
+            for (const ev of snap.skillCalls) {
+              if (!includeLow && ev.confidence !== "high") continue;
+              if (ev.skill === parentSkill && ev.index < parentInSnap) parentInSnap = ev.index;
+            }
+            const minIdx = Number.isFinite(parentInSnap) ? parentInSnap : 0;
+            const hit = snap.bypassHits.find(
+              (bh) =>
+                bh.child === bypassKey &&
+                bh.index >= minIdx &&
+                (Number.isFinite(parentInSnap) ||
+                  !preParentOriginBypasses.some((pre) => pre.index === bh.index && pre.label === bh.label)),
+            );
+            if (hit) { bypassVia = hit.label; break; }
+          }
         }
         if (!bypassVia) {
           for (const cs of linkedChildSignals) {
-            bypassVia = matchBypass(cs.toolCalls, 0, ch.compiledBypass);
-            if (bypassVia) break;
+            const hit = cs.bypassHits.find((bh) => bh.child === bypassKey);
+            if (hit) { bypassVia = hit.label; break; }
           }
         }
 
@@ -906,19 +970,29 @@ export function buildCandidateWhereSql(
     `position(request_body, 'Launching skill: ') > 0`,
   ];
   if (opts.includeLowConfidence) {
-    markers.push(`position(request_body, '/SKILL.md') > 0`);
+    // Cheap position() short-circuit followed by actual read/shell-read check so catalog listings don't fill max_sessions.
+    const readChecks = CH_SKILL_MD_READ_RES.map((re) => `match(request_body, ${lit(re)})`).join(" OR ");
+    markers.push(`(position(request_body, '/SKILL.md') > 0 AND (${readChecks}))`);
   }
 
   const triggerPhrases = new Set<string>();
-  if (opts.skillFilter) {
-    for (const tr of config.declared?.[opts.skillFilter]?.triggers ?? []) {
-      if (tr.trim()) triggerPhrases.add(tr.trim());
-    }
-  } else {
-    for (const spec of Object.values(config.declared ?? {})) {
-      for (const tr of spec.triggers ?? []) {
-        if (tr.trim()) triggerPhrases.add(tr.trim());
+  const addSpecTriggers = (skill: string, triggers?: string[]) => {
+    let added = false;
+    for (const tr of triggers ?? []) {
+      const clean = tr.trim();
+      if (clean) {
+        triggerPhrases.add(clean);
+        added = true;
       }
+    }
+    if (added) triggerPhrases.add(`/${skill}`);
+  };
+
+  if (opts.skillFilter) {
+    addSpecTriggers(opts.skillFilter, config.declared?.[opts.skillFilter]?.triggers);
+  } else {
+    for (const [skill, spec] of Object.entries(config.declared ?? {})) {
+      addSpecTriggers(skill, spec.triggers);
     }
   }
 
@@ -932,6 +1006,13 @@ export function buildCandidateWhereSql(
   const skillNeedles = [opts.skillFilter, ...triggerPhrases];
   const needleCond = `(${skillNeedles.map((n) => `positionCaseInsensitive(request_body, ${lit(n)}) > 0`).join(" OR ")})`;
   return `${baseMarker} AND ${needleCond}`;
+}
+
+interface CandidateRow extends Row {
+  sid: string;
+  last_ts: string;
+  matched_trace: string;
+  matched_ts: string;
 }
 
 interface SessionMetaRow extends Row {
@@ -1021,10 +1102,13 @@ export async function runSkillChains(
   const examples = args.examples ?? 3;
 
   const preWhere = buildCandidateWhereSql(config, { skillFilter, includeLowConfidence: includeLow });
-  const candidates = await ch.query<{ sid: string; last_ts: string }>(
-    `SELECT sid, max(ts) AS last_ts
+  const candidates = await ch.query<CandidateRow>(
+    `SELECT sid,
+        max(ts) AS last_ts,
+        argMax(trace_id, (NOT is_error, req_bytes, ts)) AS matched_trace,
+        argMax(ts, (NOT is_error, req_bytes, ts)) AS matched_ts
       FROM (
-        SELECT ts, ${SESSION_EXPR} AS sid
+        SELECT ts, trace_id, is_error, ${REQ_BYTES} AS req_bytes, ${SESSION_EXPR} AS sid
         FROM proxy_requests
         WHERE ${RANGE_WHERE} AND client != 'google-genai-sdk' AND ${preWhere}
       )
@@ -1046,47 +1130,56 @@ export async function runSkillChains(
     });
   }
 
+  const candidateBySid = new Map(candidates.map((c) => [String(c.sid), c]));
   const childMap = await resolveChildSessions(ch, parentSids, rg);
   const allChildSids = [...new Set([...childMap.values()].flat().filter(Boolean))];
   const allSids = [...new Set([...parentSids, ...allChildSids])];
 
   const metaBySid = await fetchSessionMeta(ch, allSids, rg);
 
-  const traceIdsToFetch: string[] = [];
-  for (const sid of allSids) {
+  // Collect chronological deduplicated trace IDs per session (richest, matched, latest).
+  const collectSessionTraces = (sid: string): Array<{ id: string; ts: string }> => {
     const m = metaBySid.get(sid);
-    if (!m) continue;
-    if (m.richest_trace) traceIdsToFetch.push(String(m.richest_trace));
-    if (m.latest_trace && m.latest_trace !== m.richest_trace && String(m.latest_ts) > String(m.richest_ts)) {
-      traceIdsToFetch.push(String(m.latest_trace));
+    const c = candidateBySid.get(sid);
+    const seen = new Map<string, string>();
+    const add = (id?: unknown, ts?: unknown) => {
+      const sId = String(id ?? "");
+      if (sId && !seen.has(sId)) seen.set(sId, String(ts ?? ""));
+    };
+    if (m) {
+      add(m.richest_trace, m.richest_ts);
+      add(m.latest_trace, m.latest_ts);
     }
+    if (c) add(c.matched_trace, c.matched_ts);
+    return [...seen.entries()]
+      .map(([id, ts]) => ({ id, ts }))
+      .sort((a, b) => (a.ts < b.ts ? -1 : a.ts > b.ts ? 1 : 0));
+  };
+
+  const traceIdsToFetch: string[] = [];
+  const tracesBySid = new Map<string, Array<{ id: string; ts: string }>>();
+  for (const sid of allSids) {
+    const list = collectSessionTraces(sid);
+    tracesBySid.set(sid, list);
+    for (const item of list) traceIdsToFetch.push(item.id);
   }
   const signalsByTrace = await fetchParsedSignalsByTrace(ch, traceIdsToFetch, rg, config);
-
-  const getLaterSignals = (m: SessionMetaRow): SessionSignals | undefined => {
-    if (m.latest_trace && m.latest_trace !== m.richest_trace && String(m.latest_ts) > String(m.richest_ts)) {
-      return signalsByTrace.get(String(m.latest_trace));
-    }
-    return undefined;
-  };
-
-  const buildChildMergedSignals = (m: SessionMetaRow): SessionSignals => {
-    const richest = signalsByTrace.get(String(m.richest_trace)) ?? { skillCalls: [], toolCalls: [], nextIndex: 0 };
-    const later = getLaterSignals(m);
-    return later ? appendSequentialSignals(richest, later) : richest;
-  };
 
   const analyzed: AnalyzedSession[] = [];
   for (const sid of parentSids) {
     const m = metaBySid.get(sid);
     if (!m) continue;
-    const richest = signalsByTrace.get(String(m.richest_trace)) ?? { skillCalls: [], toolCalls: [], nextIndex: 0 };
-    const laterSignals = getLaterSignals(m);
+    const snapshots = (tracesBySid.get(sid) ?? [])
+      .map((item) => signalsByTrace.get(item.id))
+      .filter((sig): sig is SessionSignals => Boolean(sig));
+    if (!snapshots.length) continue;
+
     const linkedIds = childMap.get(sid) ?? [];
-    const childSignals = linkedIds
-      .map((cid) => metaBySid.get(cid))
-      .filter((cm): cm is SessionMetaRow => Boolean(cm))
-      .map((cm) => buildChildMergedSignals(cm));
+    const childSignals = linkedIds.flatMap((cid) =>
+      (tracesBySid.get(cid) ?? [])
+        .map((item) => signalsByTrace.get(item.id))
+        .filter((sig): sig is SessionSignals => Boolean(sig)),
+    );
 
     analyzed.push({
       session_id: sid,
@@ -1095,8 +1188,7 @@ export async function runSkillChains(
       model: String(m.primary_model ?? ""),
       day: String(m.first_ts ?? m.last_ts).slice(0, 10),
       last_ts: String(m.last_ts ?? ""),
-      signals: richest,
-      ...(laterSignals ? { laterSignals } : {}),
+      snapshots,
       ...(childSignals.length ? { childSignals } : {}),
     });
   }

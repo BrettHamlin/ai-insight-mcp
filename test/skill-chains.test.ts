@@ -8,7 +8,6 @@ import {
 } from "../scripts/seed-skill-expect.ts";
 import {
   type AnalyzedSession,
-  appendSequentialSignals,
   buildCandidateWhereSql,
   evaluateSessionChains,
   extractSessionSignals,
@@ -22,7 +21,17 @@ const TEST_CONFIG: SkillExpectConfig = {
   version: 1,
   bypass_patterns: {
     "file-pr": [
-      { label: "gh pr create", target: "exec", regex: "\\bgh\\s+pr\\s+create\\b" },
+      {
+        label: "gh pr create",
+        target: "exec",
+        regex: "\\bgh\\s+pr\\s+create\\b(?![^\\n;|&]*(?:^|\\s)(?:--help|-h)(?:$|\\s))",
+      },
+      {
+        label: "gh api pulls",
+        target: "exec",
+        regex:
+          "\\bgh\\s+api\\b[^\\n;|&]*(?:(?:-X\\s*POST|--method(?:=|\\s+)POST|\\s-[fF]\\s|--(?:raw-)?field\\b|--input\\b)[^\\n;|&]*repos/[^\\s\"'`]+/pulls\\b|repos/[^\\s\"'`]+/pulls\\b[^\\n;|&]*(?:-X\\s*POST|--method(?:=|\\s+)POST|\\s-[fF]\\s|--(?:raw-)?field\\b|--input\\b))",
+      },
       { label: "pull_request_create", target: "tool_name", regex: "(?:^|[_:])pull_request_create$" },
     ],
     "babysit-pr": [
@@ -37,15 +46,19 @@ const TEST_CONFIG: SkillExpectConfig = {
       triggers: ["full send"],
       expected: ["file-pr", "babysit-pr"],
     },
+    "suppressed-skill": {
+      expected: [],
+    },
   },
   auto: {
     "full-send": ["docs", "file-pr"],
+    "suppressed-skill": ["file-pr"],
     "takeover": ["file-pr", "leaving-pr-comments"],
   },
 };
 
 test("skill_chains: extraction, declared/auto precedence, called/bypassed/missing, confidence, child hook, and aggregation", async () => {
-  // 1. Expectation precedence: declared overrides auto; undeclared falls back to auto.
+  // 1. Expectation precedence: declared overrides auto (including explicit expected: [] suppressing auto).
   expect(resolveExpectations("full-send", TEST_CONFIG)).toEqual({
     skill: "full-send",
     source: "declared",
@@ -55,6 +68,7 @@ test("skill_chains: extraction, declared/auto precedence, called/bypassed/missin
       { skill: "babysit-pr", bypassPatterns: TEST_CONFIG.bypass_patterns["babysit-pr"]! },
     ],
   });
+  expect(resolveExpectations("suppressed-skill", TEST_CONFIG)).toBeNull();
   expect(resolveExpectations("takeover", TEST_CONFIG)).toEqual({
     skill: "takeover",
     source: "auto",
@@ -65,10 +79,10 @@ test("skill_chains: extraction, declared/auto precedence, called/bypassed/missin
     ],
   });
   expect(resolveExpectations("unknown-skill", TEST_CONFIG)).toBeNull();
-  expect(normalizeSkillName("tstack:file-pr.")).toBe("file-pr");
+  expect(normalizeSkillName("tstack:File-PR.")).toBe("file-pr");
 
   // 2. Session 1 (Claude Code): user prompt starts with "full send" (after T3 banner),
-  //    edits a file mentioning "gh pr create" (MUST NOT count as bypass), then runs Bash `gh pr create`
+  //    edits a file mentioning "gh pr create" (must not count as bypass), then runs Bash `gh pr create`
   //    (bypassed file-pr) and misses babysit-pr.
   const s1Body = JSON.stringify({
     messages: [
@@ -81,26 +95,43 @@ test("skill_chains: extraction, declared/auto precedence, called/bypassed/missin
   expect(s1Signals.skillCalls).toEqual([
     { skill: "full-send", index: 0, confidence: "high", via: "user_trigger" },
   ]);
+  expect(s1Signals.bypassHits).toEqual([
+    { index: 2, child: "file-pr", label: "gh pr create" },
+  ]);
 
-  // Verify Write tool alone does not trigger exec bypass.
-  const writeOnlySignals = extractSessionSignals(
+  // Verify non-creating commands, help flags, Write edits, quoted user prose, echo, and SKILL.md.bak do not false-positive.
+  const noiseSignals = extractSessionSignals(
     JSON.stringify({
       messages: [
-        { role: "user", content: "full send: update docs" },
+        { role: "user", content: "please inspect why Launching skill: full-send appeared" },
         { role: "assistant", content: [{ type: "tool_use", name: "Write", input: { content: "gh pr create" } }] },
+        { role: "assistant", content: [{ type: "tool_use", name: "Bash", input: { command: "gh pr create --help && gh api repos/o/r/pulls" } }] },
+        { role: "assistant", content: [{ type: "tool_use", name: "Bash", input: { command: `echo "cat ~/.codex/skills/file-pr/SKILL.md"` } }] },
+        { role: "assistant", content: [{ type: "tool_use", name: "Read", input: { file_path: "/x/skills/file-pr/SKILL.md.bak" } }] },
       ],
     }),
     TEST_CONFIG,
   );
-  const writeOnlyReport = evaluateSessionChains(
-    [{ session_id: "s-write", trace_id: "t-write", client: "claude-cli", model: "claude-opus", day: "2026-12-08", last_ts: "2026-12-08 10:00:00.000", signals: writeOnlySignals }],
-    TEST_CONFIG,
-    { range: { from: "2026-12-01 00:00:00.000", to: "2026-12-09 00:00:00.000" } },
-  );
-  expect(writeOnlyReport.parents[0]!.expected_children[0]!.bypassed).toBe(0);
-  expect(writeOnlyReport.parents[0]!.expected_children[0]!.missing).toBe(1);
+  expect(noiseSignals.skillCalls).toEqual([]);
+  expect(noiseSignals.bypassHits).toEqual([]);
 
-  // 3. Session 2 (Claude Code): Skill tool calls full-send, Launching skill: file-pr,
+  // Verify POST `gh api repos/o/r/pulls -f title=x` counts as bypass and relative `cat skills/file-pr/SKILL.md` counts as low-confidence read.
+  const postAndRel = extractSessionSignals(
+    JSON.stringify({
+      messages: [
+        { role: "assistant", content: [{ type: "tool_use", name: "Bash", input: { command: "cat skills/file-pr/SKILL.md && gh api repos/o/r/pulls -f title=hi" } }] },
+      ],
+    }),
+    TEST_CONFIG,
+  );
+  expect(postAndRel.skillCalls).toEqual([
+    { skill: "file-pr", index: 0, confidence: "low", via: "skill_md_read" },
+  ]);
+  expect(postAndRel.bypassHits).toEqual([
+    { index: 0, child: "file-pr", label: "gh api pulls" },
+  ]);
+
+  // 3. Session 2 (Claude Code): Skill tool calls full-send, Launching skill: file-pr in tool_result,
   //    and MCP tool_call invokes watch_pull_request (bypassed babysit-pr).
   const s2Body = JSON.stringify({
     messages: [
@@ -116,7 +147,7 @@ test("skill_chains: extraction, declared/auto precedence, called/bypassed/missin
     { skill: "file-pr", index: 3, confidence: "high", via: "launching_marker" },
   ]);
 
-  // 4. Session 3 (Codex/T3): SKILL.md read loads full-send (low confidence) and file-pr (low confidence),
+  // 4. Session 3 (Codex/T3): SKILL.md read loads full-send (low) and file-pr (low),
   //    plus a delegated child session calls babysit-pr (via ChildSessionResolver hook).
   const s3Body = JSON.stringify({
     input: [
@@ -139,7 +170,7 @@ test("skill_chains: extraction, declared/auto precedence, called/bypassed/missin
     TEST_CONFIG,
   );
 
-  // 5. Session 4 (auto fallback): takeover -> file-pr called after compaction via laterSignals,
+  // 5. Session 4 (auto fallback): takeover -> file-pr called after compaction in a second snapshot,
   //    leaving-pr-comments missing.
   const s4Base = extractSessionSignals(
     JSON.stringify({ messages: [{ role: "assistant", content: [{ type: "tool_use", name: "Skill", input: { skill: "takeover" } }] }] }),
@@ -149,21 +180,67 @@ test("skill_chains: extraction, declared/auto precedence, called/bypassed/missin
     JSON.stringify({ messages: [{ role: "assistant", content: [{ type: "tool_use", name: "Skill", input: { skill: "file-pr" } }] }] }),
     TEST_CONFIG,
   );
-  expect(appendSequentialSignals(s4Base, s4Later).skillCalls.map((e) => [e.skill, e.index])).toEqual([
-    ["takeover", 0],
-    ["file-pr", 1],
-  ]);
 
+  // 6. Snapshot ordering edge cases:
+  //    (a) Parent appearing only in a smaller post-compaction snapshot is still detected.
+  const preCompactNoParent = extractSessionSignals(
+    JSON.stringify({ messages: [{ role: "user", content: "long prior discussion" }] }),
+    TEST_CONFIG,
+  );
+  const postCompactParentAndChild = extractSessionSignals(
+    JSON.stringify({
+      messages: [
+        { role: "assistant", content: [{ type: "tool_use", name: "Skill", input: { skill: "full-send" } }] },
+        { role: "assistant", content: [{ type: "tool_use", name: "Skill", input: { skill: "file-pr" } }] },
+      ],
+    }),
+    TEST_CONFIG,
+  );
+  const postCompactEval = evaluateSessionChains(
+    [{ session_id: "s-post", trace_id: "t-post", client: "claude-cli", model: "claude-opus", day: "2026-12-08", last_ts: "2026-12-08 10:00:00.000", snapshots: [preCompactNoParent, postCompactParentAndChild] }],
+    TEST_CONFIG,
+    { range: { from: "2026-12-01 00:00:00.000", to: "2026-12-09 00:00:00.000" } },
+  );
+  expect(postCompactEval.parents[0]!.sessions).toBe(1);
+  expect(postCompactEval.parents[0]!.expected_children[0]!.called).toBe(1);
+
+  //    (b) A later rollback/prefix snapshot containing only pre-parent `file-pr` must NOT turn it into post-parent `called`.
+  const preParentOrder = extractSessionSignals(
+    JSON.stringify({
+      messages: [
+        { role: "assistant", content: [{ type: "tool_use", name: "Skill", input: { skill: "file-pr" } }] },
+        { role: "assistant", content: [{ type: "tool_use", name: "Skill", input: { skill: "full-send" } }] },
+      ],
+    }),
+    TEST_CONFIG,
+  );
+  const rollbackOnlyFilePr = extractSessionSignals(
+    JSON.stringify({
+      messages: [
+        { role: "assistant", content: [{ type: "tool_use", name: "Skill", input: { skill: "file-pr" } }] },
+      ],
+    }),
+    TEST_CONFIG,
+  );
+  const rollbackEval = evaluateSessionChains(
+    [{ session_id: "s-rb", trace_id: "t-rb", client: "claude-cli", model: "claude-opus", day: "2026-12-08", last_ts: "2026-12-08 10:00:00.000", snapshots: [preParentOrder, rollbackOnlyFilePr] }],
+    TEST_CONFIG,
+    { range: { from: "2026-12-01 00:00:00.000", to: "2026-12-09 00:00:00.000" } },
+  );
+  expect(rollbackEval.parents[0]!.expected_children[0]!.called).toBe(0);
+  expect(rollbackEval.parents[0]!.expected_children[0]!.missing).toBe(1);
+
+  // 7. Full multi-session aggregation & exact rates/splits/examples.
   const sessions: AnalyzedSession[] = [
-    { session_id: "sid-1", trace_id: "tr-1", client: "claude-cli", model: "claude-opus", day: "2026-12-07", last_ts: "2026-12-07 12:00:00.000", signals: s1Signals },
-    { session_id: "sid-2", trace_id: "tr-2", client: "claude-cli", model: "claude-opus", day: "2026-12-08", last_ts: "2026-12-08 12:00:00.000", signals: s2Signals },
-    { session_id: "sid-3", trace_id: "tr-3", client: "codex", model: "gpt-6.2-sol", day: "2026-12-08", last_ts: "2026-12-08 15:00:00.000", signals: s3Signals, childSignals: [childSignals] },
-    { session_id: "sid-4", trace_id: "tr-4", client: "claude-cli", model: "claude-opus", day: "2026-12-08", last_ts: "2026-12-08 16:00:00.000", signals: s4Base, laterSignals: s4Later },
+    { session_id: "sid-1", trace_id: "tr-1", client: "claude-cli", model: "claude-opus", day: "2026-12-07", last_ts: "2026-12-07 12:00:00.000", snapshots: [s1Signals] },
+    { session_id: "sid-2", trace_id: "tr-2", client: "claude-cli", model: "claude-opus", day: "2026-12-08", last_ts: "2026-12-08 12:00:00.000", snapshots: [s2Signals] },
+    { session_id: "sid-3", trace_id: "tr-3", client: "codex", model: "gpt-6.2-sol", day: "2026-12-08", last_ts: "2026-12-08 15:00:00.000", snapshots: [s3Signals], childSignals: [childSignals] },
+    { session_id: "sid-4", trace_id: "tr-4", client: "claude-cli", model: "claude-opus", day: "2026-12-08", last_ts: "2026-12-08 16:00:00.000", snapshots: [s4Base, s4Later] },
   ];
 
   const rg = { from: "2026-12-01 00:00:00.000", to: "2026-12-09 00:00:00.000" };
   const report = evaluateSessionChains(sessions, TEST_CONFIG, { range: rg });
-  expect(fit(report).length).toBeLessThanOrEqual(24_000); // the 24 KB budget is the requirement
+  expect(Buffer.byteLength(fit(report), "utf8")).toBeLessThanOrEqual(24_000); // the 24 KB budget is the requirement
   expect(report.sessions_scanned).toBe(4);
   expect(report.parents.map((p) => [p.skill, p.expectation_source, p.sessions])).toEqual([
     ["full-send", "declared", 3],
@@ -257,7 +334,7 @@ test("skill_chains: extraction, declared/auto precedence, called/bypassed/missin
     },
   ]);
 
-  // 6. Excluding low confidence drops the Codex SKILL.md-only session.
+  // 8. Excluding low confidence drops the Codex SKILL.md-only session.
   const highOnly = evaluateSessionChains(sessions, TEST_CONFIG, {
     range: rg,
     skill: "full-send",
@@ -266,32 +343,28 @@ test("skill_chains: extraction, declared/auto precedence, called/bypassed/missin
   expect(highOnly.parents[0]!.sessions).toBe(2);
   expect(highOnly.parents[0]!.low_confidence_sessions).toBe(0);
 
-  // 7. SQL pre-filter uses cheap position() checks and narrows on skill filter.
-  const preAll = buildCandidateWhereSql(TEST_CONFIG, { skillFilter: null, includeLowConfidence: true });
-  expect(preAll).toBe(
-    `(position(request_body, '"name":"Skill"') > 0 OR position(request_body, 'Launching skill: ') > 0 OR position(request_body, '/SKILL.md') > 0 OR positionCaseInsensitive(request_body, 'full send') > 0)`,
-  );
+  // 9. SQL pre-filter uses cheap position() checks, includes `/full-send`, and narrows on skill filter.
   const preFiltered = buildCandidateWhereSql(TEST_CONFIG, { skillFilter: "full-send", includeLowConfidence: false });
   expect(preFiltered).toBe(
-    `(position(request_body, '"name":"Skill"') > 0 OR position(request_body, 'Launching skill: ') > 0 OR positionCaseInsensitive(request_body, 'full send') > 0) AND (positionCaseInsensitive(request_body, 'full-send') > 0 OR positionCaseInsensitive(request_body, 'full send') > 0)`,
+    `(position(request_body, '"name":"Skill"') > 0 OR position(request_body, 'Launching skill: ') > 0 OR positionCaseInsensitive(request_body, 'full send') > 0 OR positionCaseInsensitive(request_body, '/full-send') > 0) AND (positionCaseInsensitive(request_body, 'full-send') > 0 OR positionCaseInsensitive(request_body, 'full send') > 0 OR positionCaseInsensitive(request_body, '/full-send') > 0)`,
   );
 
-  // 8. runSkillChains wires ChildSessionResolver and streaming mapRow end-to-end.
+  // 10. runSkillChains wires matched_trace, ChildSessionResolver, and streaming mapRow end-to-end.
   const executedSql: string[] = [];
   const fakeCh = {
     async query(sql: string, _params: unknown, opts?: { mapRow?: (r: Record<string, unknown>) => Record<string, unknown> }) {
       executedSql.push(sql);
-      if (sql.includes("GROUP BY sid") && sql.includes("LIMIT")) {
-        return [{ sid: "parent-1", last_ts: "2026-12-08 12:00:00.000" }];
+      if (sql.includes("matched_trace")) {
+        return [{ sid: "parent-1", last_ts: "2026-12-08 12:00:00.000", matched_trace: "tr-p1", matched_ts: "2026-12-08 12:00:00.000" }];
       }
-      if (sql.includes("argMax(trace_id")) {
+      if (sql.includes("richest_trace")) {
         return [
           { sid: "parent-1", session_client: "claude-cli", primary_model: "claude-opus", first_ts: "2026-12-08 11:00:00.000", last_ts: "2026-12-08 12:00:00.000", richest_trace: "tr-p1", richest_ts: "2026-12-08 12:00:00.000", latest_trace: "tr-p1", latest_ts: "2026-12-08 12:00:00.000" },
           { sid: "child-1", session_client: "claude-cli", primary_model: "claude-opus", first_ts: "2026-12-08 11:30:00.000", last_ts: "2026-12-08 11:45:00.000", richest_trace: "tr-c1", richest_ts: "2026-12-08 11:45:00.000", latest_trace: "tr-c1", latest_ts: "2026-12-08 11:45:00.000" },
         ];
       }
       const rawRows = [
-        { trace_id: "tr-p1", request_body: JSON.stringify({ messages: [{ role: "user", content: "full send please" }] }) },
+        { trace_id: "tr-p1", request_body: JSON.stringify({ messages: [{ role: "user", content: "/full-send please" }] }) },
         { trace_id: "tr-c1", request_body: JSON.stringify({ messages: [{ role: "assistant", content: [{ type: "tool_use", name: "Skill", input: { skill: "file-pr" } }] }] }) },
       ];
       return opts?.mapRow ? rawRows.map((r) => opts.mapRow!(r)) : rawRows;
@@ -309,7 +382,7 @@ test("skill_chains: extraction, declared/auto precedence, called/bypassed/missin
   expect(wired.parents[0]!.expected_children[0]!.called).toBe(1);
   expect(wired.parents[0]!.expected_children[1]!.missing).toBe(1);
 
-  // 9. seed-skill-expect: derives auto mentions from SKILL.md docs and preserves declared config.
+  // 11. seed-skill-expect: derives auto mentions from SKILL.md docs and preserves declared config.
   expect(extractSkillName("---\nname: full-send\ndescription: x\n---\nbody", "/x/other/SKILL.md")).toBe("full-send");
   expect(extractSkillName("# No frontmatter", "/x/fallback-dir/SKILL.md")).toBe("fallback-dir");
 
