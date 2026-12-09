@@ -16,6 +16,7 @@ import {
 } from "./gemini-sessions.ts";
 import { MAX_QUERY_ROWS, OUTPUT_BUDGET, STRING_CAP, capStrings, cut, range, validateReadOnlySql } from "./util.ts";
 import { threadTreeTool } from "./thread-tree.ts";
+import { ingestFreshness } from "./ingest.ts";
 import { skillChains } from "./skill-chains.ts";
 
 export interface ToolDef {
@@ -62,6 +63,7 @@ const describeData: ToolDef = {
     const counts = await ch.query(`SELECT 'proxy_requests' t, count() n, min(ts) first, max(ts) last FROM proxy_requests
       UNION ALL SELECT 't3_events', count(), min(timestamp), max(timestamp) FROM t3_events
       UNION ALL SELECT 'cliproxy_usage', count(), min(ts), max(ts) FROM cliproxy_usage`);
+    const t3ThreadIngest = await ingestFreshness(ch);
     return {
       tables: {
         proxy_requests: {
@@ -91,8 +93,11 @@ const describeData: ToolDef = {
           },
         },
         cliproxy_usage: { about: "Historical per-request usage rows from the Air's old proxy: latency_ms, ttft_ms, failed, failure_status, provider, model, tokens (input/output/reasoning/cached/cache_read/cache_creation)." },
+        t3_threads: { about: "T3 thread metadata per (machine, thread_id): lineage, provider session ids, status. ReplacingMergeTree(updated_at): read with FINAL. Use the thread_tree tool." },
+        t3_ingest_heartbeats: { about: "One row per T3 thread ingest request per machine (seen_at, rows_received/written/scanned, sender_version, error, ok); 30-day TTL." },
       },
       row_counts: counts,
+      t3_thread_ingest: t3ThreadIngest,
       example_questions: [
         "Which model had the most errors this week, and why? (errors, compare_models)",
         "How many tokens did each machine use per day? (usage_summary group_by=day / machine)",

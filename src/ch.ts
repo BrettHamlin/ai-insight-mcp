@@ -25,8 +25,17 @@ export class ChError extends Error {
 
 export type Row = Record<string, unknown>;
 
+/** ClickHouse's numeric error code in an error message ("Code: 60. DB::Exception: ..."), if any. */
+export function chErrorCode(e: unknown): number | undefined {
+  const m = /\bCode: (\d+)\b/.exec(e instanceof Error ? e.message : String(e));
+  return m ? Number(m[1]) : undefined;
+}
+
 export class ClickHouse {
-  constructor(private readonly cfg: ChConfig) {}
+  constructor(
+    private readonly cfg: ChConfig,
+    private readonly fetchFn: typeof fetch = ((input, init) => fetch(input, init)) as typeof fetch,
+  ) {}
 
   /**
    * Run a SELECT and return rows. `params` become ClickHouse query parameters
@@ -36,17 +45,18 @@ export class ClickHouse {
   async query<T extends Row = Row>(
     sql: string,
     params: Record<string, string | number> = {},
-    opts: { timeoutMs?: number; maxBytes?: number; mapRow?: (r: Row) => Row } = {},
+    opts: { timeoutMs?: number; maxBytes?: number; mapRow?: (r: Row) => Row; queryId?: string } = {},
   ): Promise<T[]> {
     const { timeoutMs = 35_000, maxBytes = 64 * 1024 * 1024, mapRow } = opts;
     const u = new URL(this.cfg.url);
     u.searchParams.set("database", this.cfg.database);
+    if (opts.queryId) u.searchParams.set("query_id", opts.queryId);
     for (const [k, v] of Object.entries(params)) u.searchParams.set(`param_${k}`, typeof v === "string" ? escapeParam(v) : String(v));
     const ctrl = new AbortController();
     const timer = setTimeout(() => ctrl.abort(new Error(`query timed out after ${timeoutMs} ms`)), timeoutMs);
     const rows: T[] = [];
     try {
-      const res = await fetch(u, {
+      const res = await this.fetchFn(u, {
         method: "POST",
         headers: {
           "X-ClickHouse-User": this.cfg.user,
