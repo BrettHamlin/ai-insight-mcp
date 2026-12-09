@@ -2,6 +2,7 @@
 // response sizes. Usage: MCP_URL=http://omarchy:8687/mcp TOKEN_FILE=~/.config/ai-insight-mcp/bearer_token bun scripts/prove.ts
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+import { SESSION_EXPR } from "../src/sql.ts";
 
 const url = process.env.MCP_URL ?? "http://omarchy:8687/mcp";
 const token = (await Bun.file(process.env.TOKEN_FILE!.replace(/^~/, process.env.HOME!)).text()).trim();
@@ -39,6 +40,72 @@ await call("t3_activity");
 await call("find_corrections", { limit: 5 });
 await call("compare_models");
 await call("context_waste", { limit: 8 });
+// Gemini sessions on a fixed, settled real-data window: every gemini:* session context_waste
+// returns must have exactly the request count an independent query computes for it.
+const WIN = { from: "2026-12-08T00:00:00Z", to: "2026-12-09T00:00:00Z" };
+const winSql = "ts >= toDateTime64('2026-12-08 00:00:00', 3, 'UTC') AND ts < toDateTime64('2026-12-09 00:00:00', 3, 'UTC')";
+const cwWin = await call("context_waste", { ...WIN, limit: 30 });
+if (!Array.isArray(cwWin.largest_sessions)) failures.push("context_waste: largest_sessions missing");
+const gemSessions = (cwWin.largest_sessions ?? []).filter((x: any) => String(x.session_id).startsWith("gemini:"));
+if (!gemSessions.length) failures.push("context_waste: no gemini:* sessions in the fixed window");
+// Gap sessions may only hold rows that have no fingerprint: an unsplit Gemini blob fails here.
+const unfp = await call("query", { sql: `SELECT count() n FROM proxy_requests WHERE ${winSql} AND client = 'google-genai-sdk' AND gemini_sid = '' AND ${SESSION_EXPR} = ''` });
+const unfpN = Number(unfp.rows?.[0]?.n);
+for (const x of (cwWin.largest_sessions ?? []).filter((x: any) => String(x.session_id).startsWith("gap:google-genai-sdk:"))) {
+  if (Number(x.requests) > unfpN) failures.push(`context_waste ${x.session_id}: ${x.requests} requests, but only ${unfpN} unfingerprinted Gemini rows exist in the window`);
+}
+for (const x of gemSessions) {
+  const ind = await call("query", { sql: `SELECT count() n FROM proxy_requests WHERE ${winSql} AND client = 'google-genai-sdk' AND gemini_sid = '${x.session_id}' AND ${SESSION_EXPR} = ''` });
+  if (Number(ind.rows?.[0]?.n) !== Number(x.requests)) failures.push(`context_waste ${x.session_id}: requests ${x.requests}, independent count ${ind.rows?.[0]?.n}`);
+}
+// Required live Gemini lookup on a session idle for 6+ hours, counted over all time (no ts filter),
+// exactly like the lookup, so its count can't change mid-proof or differ by window.
+const gq = await call("query", { sql: `SELECT gemini_sid, count() AS n, argMax(trace_id, (NOT is_error, ts)) AS latest FROM proxy_requests WHERE client = 'google-genai-sdk' AND gemini_sid != '' AND ${SESSION_EXPR} = '' GROUP BY gemini_sid HAVING max(ts) < now() - INTERVAL 6 HOUR ORDER BY max(ts) DESC LIMIT 1` });
+const gSid = String(gq.rows?.[0]?.gemini_sid ?? "");
+const gTrace = String(gq.rows?.[0]?.latest ?? "");
+if (!gTrace || !/^gemini:[0-9a-f]{16}$/.test(gSid)) failures.push("gemini: no fingerprinted google-genai-sdk session idle for 6+ hours");
+else {
+  const want = Number(gq.rows?.[0]?.n);
+  const gr = await call("get_request", { trace_id: gTrace });
+  if (gr.session_id !== gSid) failures.push(`get_request(gemini): session_id ${gr.session_id}, want ${gSid}`);
+  const gcById = await call("get_conversation", { session_id: gSid, page_size: 5 });
+  const gcByTrace = await call("get_conversation", { trace_id: gTrace, page_size: 5 });
+  for (const [label, gc] of [["by id", gcById], ["by trace", gcByTrace]] as const) {
+    if (gc.session_id !== gSid) failures.push(`get_conversation(gemini ${label}): session_id ${gc.session_id}, want ${gSid}`);
+    if (typeof gc.requests !== "number" || gc.requests !== want) failures.push(`get_conversation(gemini ${label}): requests ${gc.requests}, want ${want}`);
+    if (gc.rebuilt_from_trace !== gTrace) failures.push(`get_conversation(gemini ${label}): rebuilt_from_trace ${gc.rebuilt_from_trace}, want ${gTrace}`);
+  }
+}
+// thread_tree on real shipped T3 metadata: pick a shipped thread that has a provider session id and
+// 2-15 direct children (scoped by the parent's machine and environment), check the tool returns
+// exactly those children, then look the same thread up by its session id and require that exact
+// (machine, thread_id) node to be the matched seed.
+const tq = await call("query", { sql: `SELECT p.machine AS machine, p.thread_id AS parent, p.provider_session_id AS psid,
+    arraySort(groupArray(concat(c.machine, '/', c.thread_id))) AS kids, count() AS n
+  FROM (SELECT machine, environment_id, thread_id, provider_session_id FROM t3_threads FINAL WHERE provider_session_id != '') AS p
+  INNER JOIN (SELECT machine, thread_id, parent_thread_id, delegated_from_env_id, delegated_from_thread_id, handoff_source_env_id, handoff_source_thread_id FROM t3_threads FINAL) AS c
+    -- Each child counts under exactly one parent link, in thread_tree's precedence:
+    -- local parent, else delegated_from, else handoff source.
+    ON (c.parent_thread_id = p.thread_id AND c.machine = p.machine)
+    OR (c.parent_thread_id = '' AND c.delegated_from_thread_id = p.thread_id AND c.delegated_from_env_id = p.environment_id)
+    OR (c.parent_thread_id = '' AND c.delegated_from_thread_id = '' AND c.handoff_source_thread_id = p.thread_id AND c.handoff_source_env_id = p.environment_id)
+  GROUP BY machine, parent, psid HAVING n BETWEEN 2 AND 15 ORDER BY n DESC, parent LIMIT 1` });
+const parent = String(tq.rows?.[0]?.parent ?? "");
+const pMachine = String(tq.rows?.[0]?.machine ?? "");
+const psid = String(tq.rows?.[0]?.psid ?? "");
+if (!parent || !psid) failures.push("thread_tree: no shipped thread with a session id and 2-15 children in ai.t3_threads");
+else {
+  const wantKids = tq.rows[0].kids as string[];
+  const findNode = (nodes: any[]): any => { for (const n of nodes ?? []) { if (n.thread_id === parent && n.machine === pMachine) return n; const f = findNode(n.children); if (f) return f; } return null; };
+  const tt = await call("thread_tree", { thread_id: parent, machine: pMachine, max_depth: 1 });
+  const node = tt.found ? findNode(tt.roots) : null;
+  const gotKids = (node?.children ?? []).map((c: any) => `${c.machine}/${c.thread_id}`).sort();
+  if (!node) failures.push(`thread_tree(${pMachine}/${parent}): thread not in returned tree`);
+  else if (JSON.stringify(gotKids) !== JSON.stringify(wantKids)) failures.push(`thread_tree(${pMachine}/${parent}): children ${JSON.stringify(gotKids)} != independent ${JSON.stringify(wantKids)}`);
+  const bySid = await call("thread_tree", { session_id: psid, max_depth: 1 });
+  const seed = bySid.found ? findNode(bySid.roots) : null;
+  if (!seed || seed.matched_seed !== true) failures.push(`thread_tree(session ${psid}): ${pMachine}/${parent} is not the matched seed`);
+}
 await call("skill_outcomes", { limit: 15 });
 const chains = await call("skill_chains", { limit: 10 });
 if (!Array.isArray(chains.parents)) failures.push("skill_chains: missing parents array");

@@ -5,8 +5,10 @@ import { answerText, conversation, latestUserText } from "../src/bodies.ts";
 import { escapeParam } from "../src/ch.ts";
 import { lit } from "../src/sql.ts";
 import { cut, fit, validateReadOnlySql } from "../src/util.ts";
+import { assertGeminiSessions } from "./gemini-sessions.helpers.ts";
+import { assertShipT3Threads, assertThreadTree } from "./thread-tree.helpers.ts";
 
-test("server logic: read-only SQL validation, small output, body parsing, ClickHouse escaping", () => {
+test("server logic: read-only SQL validation, small output, body parsing, ClickHouse escaping", async () => {
   // query validator: one read-only SELECT; literals, heredocs and comments can't fool it
   expect(validateReadOnlySql("SELECT 1;")).toBe("SELECT 1");
   expect(validateReadOnlySql("with x as (select 1) select * from x")).toBe("with x as (select 1) select * from x");
@@ -69,4 +71,9 @@ test("server logic: read-only SQL validation, small output, body parsing, ClickH
   // ClickHouse escaping: SQL literals and HTTP query parameters
   expect(lit(String.raw`it's \b`)).toBe(String.raw`'it\'s \\b'`);
   expect(escapeParam("C:\\new\tx\n")).toBe("C:\\\\new\\tx\\n");
+
+  // Gemini session fingerprinting and memory-safe SQL helpers
+  assertGeminiSessions();
+  await assertShipT3Threads();
+  await assertThreadTree();
 });

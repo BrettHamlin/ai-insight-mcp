@@ -24,6 +24,7 @@ reports. The fixed tools never return bodies; `query` returns whatever you selec
 | `compare_models` | Per model: requests, error rate, latency, tokens per request and per user turn, cache hit rate, correction rate. |
 | `context_waste` | Cache hit rate (`cached_tokens / input_tokens`) per model and per session; largest sessions by request size. |
 | `skill_outcomes` | Skills loaded (from proxy bodies) and how those sessions end: finished / ended in a question / error; T3 turn terminal statuses. |
+| `thread_tree` | Parent/child tree of T3 threads (across machines, delegations, and subagents) for a `thread_id`, `session_id`, or `trace_id`, with linked proxy session ids. |
 | `skill_chains` | When a parent skill runs, counts and rates of expected child skills (`called` / `bypassed` / `missing`) split by model and day, with example session and trace IDs. |
 
 Time ranges: `from` / `to` take ISO times or relative values like `7d`, `24h`
@@ -33,10 +34,16 @@ Time ranges: `from` / `to` take ISO times or relative values like `7d`, `24h`
 
 - **Sessions:** Claude Code `X-Claude-Code-Session-Id` header (= `metadata.user_id.session_id`);
   Codex/T3 `Session-Id` header or `X-Codex-Turn-Metadata.session_id` (≈ `prompt_cache_key`).
-  Headers only, so aggregate queries never read the multi-GB body column.
-  Gemini/grok/curl have no id; they are grouped by 30-minute gaps as `gap:<client>:<startMs>`.
-  Concurrent Gemini agents rarely leave a 30-minute gap, so today that yields a few very large
-  gap sessions; splitting them by first-message fingerprint would need a body read per row (follow-up).
+  Non-Gemini aggregate queries use headers only, so they never read the multi-GB body column.
+  Gemini (`google-genai-sdk`) has no session header; it is split into stable `gemini:<16-hex>`
+  sessions by hashing the canonical text of the first `contents` item plus `systemInstruction`.
+  The hash is stored per row in the `gemini_sid` MATERIALIZED column on `ai.proxy_requests`
+  (computed at insert; DDL in `sql/gemini_sid.sql`, regenerate with
+  `bun scripts/gen-gemini-sid-sql.ts` if the fingerprint changes, then `MATERIALIZE COLUMN`),
+  so no tool parses Gemini bodies to group sessions. `skill_outcomes` skips Gemini rows (scanning
+  their ~1 MB bodies for skill markers exceeds the memory cap). Content-less Gemini rows and `grok`/`curl` still fall back to
+  30-minute gaps as `gap:<client>:<startMs>`, and `get_conversation` accepts both `gemini:*`
+  and `gap:*` ids.
 - **User turn:** a request whose conversation ends with a user message that has text (tool-loop
   follow-ups end in tool results). Deduped per session + prompt text.
 - **Request size:** the `Content-Length` header.
@@ -100,3 +107,31 @@ curl -s http://omarchy:8687/mcp -H "Authorization: Bearer $TOKEN" \
 ```
 
 In T3 Code it is registered as the `ai-insight` MCP server (URL above + bearer header).
+
+## T3 thread metadata ingest (`ai.t3_threads`)
+
+Each T3 Code machine stores its thread lineage and provider session bindings locally in `~/.t3/userdata/statev2.sqlite`. `scripts/ship-t3-threads.ts` reads that DB read-only and ships **thread metadata only** (ids, machine/environment, project title, thread title capped at 256 chars, provider/model/status, timestamps, parent/delegation/handoff links, and provider session ids — never message bodies, tool outputs, or secrets). Note: T3 often titles a thread from the start of its first prompt, so a title can contain up to 256 characters of prompt text; the same database already stores every full prompt in `proxy_requests.request_body` into `ai.t3_threads` (`ReplacingMergeTree(updated_at)` ordered by `(machine, thread_id)`).
+
+1. **Create table and insert-only user (once, on omarchy as ClickHouse admin):**
+   - Apply the table + read grant verbatim: `clickhouse-client --multiquery < sql/t3_threads.sql`.
+   - Create one insert-only user per machine with the commented block at the bottom of `sql/t3_threads.sql`. Deployed today: `t3_ship_omarchy`, `t3_ship_macbook_air`, `t3_ship_mac_mini` (each `GRANT INSERT ON ai.t3_threads` only, hosts 127.0.0.1/::1/100.64.0.0/10). Generate each password **on that machine** and send only its sha256 to omarchy (`IDENTIFIED WITH sha256_hash BY '<hex>'`), so no password ever leaves the machine that uses it.
+2. **Dry-run locally (counts + field coverage only):**
+   ```sh
+   bun scripts/ship-t3-threads.ts --dry-run
+   ```
+3. **Ship from each reachable machine:**
+   Create an owner-only env file (`chmod 600 ~/.config/ai-insight-mcp/ship-t3-threads.env`):
+   ```sh
+   CH_URL=http://omarchy:8123
+   CH_USER=t3_ship_<machine>
+   CH_PASSWORD=...
+   CH_DATABASE=ai
+   ```
+   Then run (idempotent; safe to re-run anytime). Pass `--machine` with the same names `t3_events` uses (`macbook-air`, `mac-mini`, `omarchy`):
+   ```sh
+   bun scripts/ship-t3-threads.ts --machine macbook-air --env-file ~/.config/ai-insight-mcp/ship-t3-threads.env
+   ```
+   First ship (2026-12-09): omarchy 18 threads, macbook-air 626. mac-mini (4,722 threads in its dry run) has its user and env file ready; its first ship is waiting on Brett's confirmation on the mini. Karen's Mac isn't linked to omarchy, so it isn't shipped.
+4. **Schedule periodic shipping (optional, e.g. every 5 minutes):**
+   - **macOS (`launchd`):** add a LaunchAgent plist in `~/Library/LaunchAgents/com.ai-insight.ship-t3-threads.plist` with `StartInterval` `300` invoking `bun <repo>/scripts/ship-t3-threads.ts --env-file ~/.config/ai-insight-mcp/ship-t3-threads.env`, then `launchctl load -w <plist>`.
+   - **Linux (`systemd` user timer on omarchy):** create `~/.config/systemd/user/ship-t3-threads.{service,timer}` (`OnUnitActiveSec=5m`, `ExecStart=/usr/bin/env bun /srv/stack/mcp/app/scripts/ship-t3-threads.ts --env-file %h/.config/ai-insight-mcp/ship-t3-threads.env`), then `systemctl --user enable --now ship-t3-threads.timer`.
