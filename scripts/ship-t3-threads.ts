@@ -1,7 +1,7 @@
 #!/usr/bin/env bun
 /**
  * Idempotent T3 thread metadata shipper: reads the local T3 SQLite database
- * read-only (metadata only — never message text, prompts, tool outputs, or
+ * read-only (metadata only — never message bodies, tool outputs, or
  * secrets) and inserts rows into ClickHouse `ai.t3_threads`.
  *
  * Usage:
@@ -11,7 +11,8 @@
  *     T3_MACHINE=macbook-air bun scripts/ship-t3-threads.ts
  */
 import { Database } from "bun:sqlite";
-import { existsSync, readFileSync, statSync } from "node:fs";
+import { closeSync, existsSync, fstatSync, openSync, readFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
 import { hostname, homedir } from "node:os";
 import { dirname, join } from "node:path";
 
@@ -121,6 +122,19 @@ export function extractThreadsFromDb(
   db: Database,
   opts: { machine: string; environmentId?: string; since?: string },
 ): { rows: T3ThreadRow[]; stats: ShipStats } {
+  // Read every projection inside one read transaction, so all joined tables come from one snapshot.
+  db.exec("BEGIN");
+  try {
+    return extractInSnapshot(db, opts);
+  } finally {
+    db.exec("COMMIT");
+  }
+}
+
+function extractInSnapshot(
+  db: Database,
+  opts: { machine: string; environmentId?: string; since?: string },
+): { rows: T3ThreadRow[]; stats: ShipStats } {
   const machine = opts.machine.trim();
   const environmentId = (opts.environmentId ?? "").trim();
   const sinceMs = opts.since ? Date.parse(opts.since) : NaN;
@@ -185,16 +199,26 @@ export function extractThreadsFromDb(
 
     // 2. Latest run status per thread (metadata only — never reads payload_json).
     const latestRunStatus = new Map<string, string>();
+    // Newest change to any joined projection, per thread: a run or provider-thread update changes the
+    // shipped row, so it must also advance the row's version (updated_at) and pass --since.
+    const lastChange = new Map<string, number>();
+    const bump = (threadId: string, ts: string | null | undefined) => {
+      const ms = ts ? Date.parse(ts) : NaN;
+      if (!Number.isNaN(ms) && ms > (lastChange.get(threadId) ?? -Infinity)) lastChange.set(threadId, ms);
+    };
+    for (const [threadId, list] of ptsByThread) for (const pt of list) bump(threadId, pt.updatedAt);
     if (tableExists(db, "orchestration_v2_projection_runs")) {
       const runRows = db
         .query(
-          `SELECT thread_id, status
+          `SELECT thread_id, status, requested_at, completed_at
            FROM orchestration_v2_projection_runs
            ORDER BY thread_id, ordinal DESC, requested_at DESC`,
         )
-        .all() as { thread_id: string; status: string }[];
+        .all() as { thread_id: string; status: string; requested_at: string | null; completed_at: string | null }[];
       for (const r of runRows) {
         if (!latestRunStatus.has(r.thread_id)) latestRunStatus.set(r.thread_id, str(r.status));
+        bump(r.thread_id, r.requested_at);
+        bump(r.thread_id, r.completed_at);
       }
     }
 
@@ -203,7 +227,7 @@ export function extractThreadsFromDb(
     if (tableExists(db, "orchestration_v2_projection_subagents")) {
       const saRows = db
         .query(
-          `SELECT thread_id, child_thread_id, status, driver, provider
+          `SELECT thread_id, child_thread_id, status, driver, provider, updated_at
            FROM orchestration_v2_projection_subagents
            WHERE child_thread_id IS NOT NULL AND child_thread_id != ''
            ORDER BY updated_at DESC`,
@@ -214,8 +238,10 @@ export function extractThreadsFromDb(
         status: string;
         driver: string | null;
         provider: string;
+        updated_at: string | null;
       }[];
       for (const sa of saRows) {
+        bump(sa.child_thread_id, sa.updated_at);
         if (!subagentByChild.has(sa.child_thread_id)) {
           subagentByChild.set(sa.child_thread_id, {
             parentThreadId: str(sa.thread_id),
@@ -254,10 +280,9 @@ export function extractThreadsFromDb(
     for (const t of tRows) {
       // Mark v2 thread seen before --since filtering so a skipped v2 row cannot fall back to stale v1 data.
       seenThreadIds.add(t.thread_id);
-      if (!Number.isNaN(sinceMs)) {
-        const uMs = Date.parse(t.updated_at);
-        if (!Number.isNaN(uMs) && uMs < sinceMs) continue;
-      }
+      bump(t.thread_id, t.updated_at);
+      const effectiveMs = lastChange.get(t.thread_id);
+      if (!Number.isNaN(sinceMs) && effectiveMs !== undefined && effectiveMs < sinceMs) continue;
       const p = safeJson(t.payload_json);
       const activePtId = str(t.active_provider_thread_id);
       const activePt = activePtId ? ptById.get(activePtId) : undefined;
@@ -318,7 +343,7 @@ export function extractThreadsFromDb(
         provider_session_id: primarySid,
         provider_session_ids: sessionIds,
         created_at: toChDateTime(t.created_at),
-        updated_at: toChDateTime(t.updated_at, toChDateTime(t.created_at)),
+        updated_at: effectiveMs !== undefined ? toChDateTime(new Date(effectiveMs).toISOString()) : toChDateTime(t.updated_at, toChDateTime(t.created_at)),
         archived_at: toNullableChDateTime(t.archived_at),
         deleted_at: toNullableChDateTime(t.deleted_at),
       });
@@ -503,14 +528,25 @@ export function formatDryRunReport(stats: ShipStats): string {
 /** Load a KEY=VALUE env file (owner-only 0600 required unless skipped). Never prints values. */
 export function loadEnvFile(filePath: string, opts: { checkPermissions?: boolean } = {}): Record<string, string> {
   const resolved = filePath.replace(/^~/, homedir());
-  if (opts.checkPermissions !== false && process.platform !== "win32") {
-    const st = statSync(resolved);
-    if ((st.mode & 0o077) !== 0) {
-      throw new Error(`env file ${resolved} is readable by group/others; run chmod 600 on it first`);
+  // Check and read through one file descriptor so the file can't be swapped between the two.
+  const fd = openSync(resolved, "r");
+  let text: string;
+  try {
+    if (opts.checkPermissions !== false && process.platform !== "win32") {
+      const st = fstatSync(fd);
+      if ((st.mode & 0o077) !== 0) {
+        throw new Error(`env file ${resolved} is readable by group/others; run chmod 600 on it first`);
+      }
+      if (process.platform === "darwin" && hasMacAcl(resolved)) {
+        throw new Error(`env file ${resolved} has an ACL that can grant access; remove it with chmod -N first`);
+      }
     }
+    text = readFileSync(fd, "utf8");
+  } finally {
+    closeSync(fd);
   }
   const out: Record<string, string> = {};
-  for (const rawLine of readFileSync(resolved, "utf8").split(/\r?\n/)) {
+  for (const rawLine of text.split(/\r?\n/)) {
     const line = rawLine.trim();
     if (!line || line.startsWith("#")) continue;
     const eq = line.indexOf("=");
@@ -523,6 +559,13 @@ export function loadEnvFile(filePath: string, opts: { checkPermissions?: boolean
     out[key] = val;
   }
   return out;
+}
+
+/** macOS: true when `ls -le` lists any ACL entry on the file (mode bits alone can't show them). */
+export function hasMacAcl(path: string): boolean {
+  const r = spawnSync("/bin/ls", ["-led", path], { encoding: "utf8" });
+  if (r.status !== 0) throw new Error(`could not inspect ACLs on ${path}`);
+  return String(r.stdout).split("\n").slice(1).some((l) => /^\s*\d+:/.test(l));
 }
 
 /** Insert extracted thread rows into ClickHouse `ai.t3_threads` in batches via JSONEachRow. */
@@ -542,6 +585,8 @@ export async function shipRows(
     const u = new URL(ch.url);
     u.searchParams.set("database", ch.database);
     u.searchParams.set("query", "INSERT INTO t3_threads FORMAT JSONEachRow");
+    // Make ClickHouse finish the insert before answering, so a failure can't arrive after a 200.
+    u.searchParams.set("wait_end_of_query", "1");
     const body = batch.map((r) => JSON.stringify(r)).join("\n") + "\n";
     const res = await fetchFn(u, {
       method: "POST",
@@ -552,9 +597,15 @@ export async function shipRows(
       },
       body,
     });
-    if (!res.ok) {
-      const errText = (await res.text()).replace(/\s+/g, " ").trim().slice(0, 400);
-      throw new Error(`ClickHouse insert failed (HTTP ${res.status}): ${errText}`);
+    // Consume the whole response; a 200 can still carry an exception.
+    const text = await res.text();
+    const code = /Code: (\d+)/.exec(text)?.[1];
+    if (!res.ok || code !== undefined) {
+      // Never echo the response body: ClickHouse errors can quote row data.
+      throw new Error(
+        `ClickHouse insert failed on batch ${batches + 1} (HTTP ${res.status}${code ? `, ClickHouse code ${code}` : ""}); ` +
+          `${inserted} rows in ${batches} batches were confirmed before it. Re-running is safe (rows replace by machine + thread_id).`,
+      );
     }
     inserted += batch.length;
     batches++;

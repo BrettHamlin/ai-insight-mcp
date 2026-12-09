@@ -92,7 +92,7 @@ In T3 Code it is registered as the `ai-insight` MCP server (URL above + bearer h
 
 ## T3 thread metadata ingest (`ai.t3_threads`)
 
-Each T3 Code machine stores its thread lineage and provider session bindings locally in `~/.t3/userdata/statev2.sqlite`. `scripts/ship-t3-threads.ts` reads that DB read-only and ships **thread metadata only** (ids, machine/environment, project title, thread title capped at 256 chars, provider/model/status, timestamps, parent/delegation/handoff links, and provider session ids — never message text, prompts, tool outputs, or secrets) into `ai.t3_threads` (`ReplacingMergeTree(updated_at)` ordered by `(machine, thread_id)`).
+Each T3 Code machine stores its thread lineage and provider session bindings locally in `~/.t3/userdata/statev2.sqlite`. `scripts/ship-t3-threads.ts` reads that DB read-only and ships **thread metadata only** (ids, machine/environment, project title, thread title capped at 256 chars, provider/model/status, timestamps, parent/delegation/handoff links, and provider session ids — never message bodies, tool outputs, or secrets). Note: T3 often titles a thread from the start of its first prompt, so a title can contain up to 256 characters of prompt text; the same database already stores every full prompt in `proxy_requests.request_body` into `ai.t3_threads` (`ReplacingMergeTree(updated_at)` ordered by `(machine, thread_id)`).
 
 1. **Create table and insert-only user (once, on omarchy as ClickHouse admin):**
    - Apply the table + read grant verbatim: `clickhouse-client --multiquery < sql/t3_threads.sql`.

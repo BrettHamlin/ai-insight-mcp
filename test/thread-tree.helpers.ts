@@ -1,5 +1,6 @@
 import { expect } from "bun:test";
 import { Database } from "bun:sqlite";
+import { spawnSync } from "node:child_process";
 import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -53,7 +54,8 @@ function buildFixtureSqlite(): Database {
       thread_id TEXT NOT NULL,
       ordinal INTEGER NOT NULL,
       status TEXT NOT NULL,
-      requested_at TEXT NOT NULL
+      requested_at TEXT NOT NULL,
+      completed_at TEXT
     );
     CREATE TABLE orchestration_v2_projection_subagents (
       subagent_id TEXT PRIMARY KEY,
@@ -145,7 +147,7 @@ function buildFixtureSqlite(): Database {
     "2026-12-08T10:25:00.000Z",
     JSON.stringify({ nativeThreadRef: { driver: "claudeAgent", nativeId: "sess-root-new", strength: "strong" } }),
   );
-  db.query("INSERT INTO orchestration_v2_projection_runs VALUES (?,?,?,?,?)").run(
+  db.query("INSERT INTO orchestration_v2_projection_runs (run_id, thread_id, ordinal, status, requested_at) VALUES (?,?,?,?,?)").run(
     "run-1",
     "t-root",
     1,
@@ -279,7 +281,7 @@ function buildFixtureSqlite(): Database {
  */
 function fakeClickHouse(
   threads: Row[],
-  proxyReqs: { trace_id: string; ts: string; headers: string }[],
+  proxyReqs: { trace_id: string; ts: string; headers: string; gemini_sid?: string }[],
 ): { ch: ClickHouse; queries: string[] } {
   const queries: string[] = [];
   const parseQuotedList = (sql: string, re: RegExp): string[] | null => {
@@ -315,7 +317,9 @@ function fakeClickHouse(
         }
         const tid = String(params.t ?? "");
         const matches = proxyReqs.filter((r) => r.trace_id === tid).sort((a, b) => (a.ts < b.ts ? 1 : a.ts > b.ts ? -1 : 0));
-        return (matches[0] ? [{ session_id: extractHeaderSid(matches[0].headers) }] : []) as unknown as T[];
+        // Mirrors SESSION_WITH_GEMINI_EXPR: header session id, else the stored gemini_sid column.
+        if (!sql.includes("gemini_sid")) throw new Error(`trace lookup must fall back to gemini_sid: ${sql}`);
+        return (matches[0] ? [{ session_id: extractHeaderSid(matches[0].headers) || (matches[0].gemini_sid ?? "") }] : []) as unknown as T[];
       }
 
       if (!sql.includes("FROM t3_threads")) throw new Error(`unexpected table in SQL: ${sql}`);
@@ -432,6 +436,15 @@ export async function assertShipT3Threads(): Promise<void> {
     });
     expect(sinceRes.rows.map((r) => r.thread_id)).toEqual(["t-root"]);
 
+    // A joined-projection change (a run finishing) after the thread row's own updated_at still ships
+    // under --since, and becomes the row's ReplacingMergeTree version.
+    db.query("INSERT INTO orchestration_v2_projection_runs (run_id, thread_id, ordinal, status, requested_at, completed_at) VALUES (?,?,?,?,?,?)").run(
+      "run-late", "t-root", 2, "failed", "2026-12-08T11:00:00.000Z", "2026-12-08T11:05:00.000Z",
+    );
+    const lateRes = extractThreadsFromDb(db, { machine: "mac-mini", environmentId: "env-mini", since: "2026-12-08T11:01:00.000Z" });
+    expect(lateRes.rows.map((r) => [r.thread_id, r.status, r.updated_at])).toEqual([["t-root", "failed", "2026-12-08 11:05:00.000"]]);
+    db.query("DELETE FROM orchestration_v2_projection_runs WHERE run_id = 'run-late'").run();
+
     // Primary + all session ids on root (active pt wins primary, pending:* filtered out on deleg).
     const root = rows.find((r) => r.thread_id === "t-root")!;
     expect(root.provider_session_id).toBe("sess-root-new");
@@ -476,6 +489,12 @@ export async function assertShipT3Threads(): Promise<void> {
         CH_USER: "t3_thread_shipper",
         CH_PASSWORD: "secret",
       });
+      // macOS: a 0600 file with an ACL granting read is still rejected.
+      if (process.platform === "darwin") {
+        const acl = spawnSync("/bin/chmod", ["+a", "everyone allow read", envPath]);
+        expect(acl.status).toBe(0);
+        expect(() => loadEnvFile(envPath)).toThrow(`env file ${envPath} has an ACL that can grant access; remove it with chmod -N first`);
+      }
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
@@ -501,6 +520,25 @@ export async function assertShipT3Threads(): Promise<void> {
     expect(sent.map((s) => s.lines)).toEqual([2, 2]);
     expect(sent[0]!.user).toBe("t3_thread_shipper");
     expect(sent[0]!.url).toContain("INSERT+INTO+t3_threads+FORMAT+JSONEachRow");
+    expect(new URL(sent[0]!.url).searchParams.get("wait_end_of_query")).toBe("1");
+
+    // A 200 that carries a ClickHouse exception is a failure; the error names the batch and code,
+    // reports what was confirmed, and never echoes the response body (it can quote row data).
+    let call = 0;
+    const lateFail = (async () => {
+      call++;
+      return call === 1
+        ? new Response("", { status: 200 })
+        : new Response("Code: 27. DB::Exception: Cannot parse input: title=SYNTHETIC_PROMPT_LEAK", { status: 200 });
+    }) as unknown as typeof fetch;
+    const err = await shipRows(
+      rows,
+      { url: "http://omarchy:8123", user: "t3_thread_shipper", password: "pw", database: "ai" },
+      { batchSize: 2, fetchFn: lateFail },
+    ).then(() => null, (e: Error) => e.message);
+    expect(err).toBe(
+      "ClickHouse insert failed on batch 2 (HTTP 200, ClickHouse code 27); 2 rows in 1 batches were confirmed before it. Re-running is safe (rows replace by machine + thread_id).",
+    );
   } finally {
     db.close();
   }
@@ -645,6 +683,7 @@ export async function assertThreadTree(): Promise<void> {
     { trace_id: "trace-grandchild", ts: "2026-12-08 20:03:01.000", headers: "X-Claude-Code-Session-Id: sess-old-retry\n" },
     { trace_id: "trace-grandchild", ts: "2026-12-08 20:03:05.000", headers: "Host: proxy\nX-Claude-Code-Session-Id: sess-mini-sub\n" },
     { trace_id: "trace-gemini-no-sid", ts: "2026-12-08 20:04:00.000", headers: "Content-Type: application/json\n" },
+    { trace_id: "trace-gemini-fp", ts: "2026-12-08 20:05:00.000", headers: "Content-Type: application/json\n", gemini_sid: "gemini:0123456789abcdef" },
   ]);
 
   // 1. Lookup by trace_id in grandchild walks UP across machines to env-air's t-root (NOT env-other's t-root!), then DOWN.
@@ -722,10 +761,28 @@ export async function assertThreadTree(): Promise<void> {
   collectIds(cyc.roots);
   expect(cycIds.sort()).toEqual(["t-cyc-a", "t-cyc-b"]);
 
+  // 6b. A link that names an environment only attaches to a thread from exactly that environment:
+  // a same-id row with no environment id (old/p) can't capture mini/c, which was delegated from air/p.
+  const scoped = fakeClickHouse([
+    mkRow({ machine: "old-mac", environment_id: "", thread_id: "p" }),
+    mkRow({ machine: "macbook-air", environment_id: "env-air", thread_id: "p" }),
+    mkRow({ machine: "mac-mini", environment_id: "env-mini", thread_id: "c", delegated_from_env_id: "env-air", delegated_from_thread_id: "p" }),
+  ], []).ch;
+  const oldP = await resolveThreadTree(scoped, { thread_id: "p", machine: "old-mac" });
+  expect(oldP.roots.map((n) => [n.machine, n.thread_id, n.children.map((c) => c.thread_id)])).toEqual([["old-mac", "p", []]]);
+  const airP = await resolveThreadTree(scoped, { thread_id: "p", machine: "macbook-air" });
+  expect(airP.roots.map((n) => [n.machine, n.thread_id, n.children.map((c) => `${c.machine}/${c.thread_id}`)])).toEqual([["macbook-air", "p", ["mac-mini/c"]]]);
+
   // 7. Gemini/id-less trace returns helpful note; missing params throw.
   const noSid = await resolveThreadTree(ch, { trace_id: "trace-gemini-no-sid" });
   expect(noSid.found).toBe(false);
-  expect(noSid.note).toContain("no proxy session_id header");
+  expect(noSid.note).toBe("trace_id has no proxy session_id header (e.g. Gemini/Antigravity or curl); pass thread_id directly.");
+  const gem = await resolveThreadTree(ch, { trace_id: "trace-gemini-fp" });
+  expect([gem.found, gem.node_count, gem.note]).toEqual([
+    false,
+    0,
+    "trace_id is a Gemini request (session gemini:0123456789abcdef); Gemini requests carry no id that T3 records, so it can't be linked to a thread. Pass thread_id directly.",
+  ]);
   await expect(threadTreeTool.run(ch, {})).rejects.toThrow("provide at least one of");
 
   // 8. Output fits under the 24 KB MCP budget with retained root + children + truncation flag (never fit()'s error fallback).
@@ -744,12 +801,33 @@ export async function assertThreadTree(): Promise<void> {
   const wideCh = fakeClickHouse(wideRows, []).ch;
   const wideRes = await threadTreeTool.run(wideCh, { thread_id: "w-root" });
   const serialized = fit(wideRes);
-  expect(serialized.length).toBeLessThanOrEqual(24_000);
+  expect(Buffer.byteLength(serialized, "utf8")).toBeLessThanOrEqual(24_000); // the budget is UTF-8 bytes
   const parsed = JSON.parse(serialized);
   expect(parsed.found).toBe(true);
   expect(parsed.truncated).toBe(true);
   expect(parsed.roots[0].thread_id).toBe("w-root");
-  // The 50-node cap keeps the root plus 49 children; they come back in lexicographic id order.
-  const wantChildIds = Array.from({ length: 49 }, (_, i) => `w-child-${i}`).sort();
+  // The 50-node cap keeps the root plus 49 children (lexicographic id order); measured in UTF-8 bytes
+  // (each "…" truncation marker is 3 bytes), one 0.7 trim then leaves the first 34 of them.
+  const wantChildIds = Array.from({ length: 49 }, (_, i) => `w-child-${i}`).sort().slice(0, 34);
   expect(parsed.roots[0].children.map((c: { thread_id: string }) => c.thread_id)).toEqual(wantChildIds);
+
+  // Multi-byte text: 46 children with CJK titles/projects stay within 24,000 UTF-8 bytes.
+  const cjkRows: Row[] = [mkRow({ thread_id: "c-root", title: "根".repeat(300), project_title: "项目".repeat(100) })];
+  for (let i = 0; i < 46; i++) {
+    cjkRows.push(mkRow({ thread_id: `c-child-${String(i).padStart(2, "0")}`, parent_thread_id: "c-root", title: "子线程".repeat(150), project_title: "项目".repeat(100) }));
+  }
+  const cjkOut = fit(await threadTreeTool.run(fakeClickHouse(cjkRows, []).ch, { thread_id: "c-root" }));
+  expect(Buffer.byteLength(cjkOut, "utf8")).toBeLessThanOrEqual(24_000); // the budget is UTF-8 bytes
+  const cjk = JSON.parse(cjkOut);
+  expect(cjk.found).toBe(true);
+  expect(cjk.roots[0].thread_id).toBe("c-root");
+
+  // A single root with 650 historical session ids is trimmed, not turned into an error preview.
+  const manyIds = Array.from({ length: 650 }, (_, i) => `sess-hist-${String(i).padStart(4, "0")}-${"z".repeat(30)}`);
+  const manyOut = fit(await threadTreeTool.run(fakeClickHouse([mkRow({ thread_id: "m-root", provider_session_id: manyIds[0], provider_session_ids: manyIds })], []).ch, { thread_id: "m-root" }));
+  const many = JSON.parse(manyOut);
+  expect(many.error).toBeUndefined();
+  expect(many.found).toBe(true);
+  expect(many.truncated).toBe(true);
+  expect(many.linked_session_ids).toEqual(manyIds.slice(0, 50));
 }

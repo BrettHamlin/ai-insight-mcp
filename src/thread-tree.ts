@@ -7,7 +7,7 @@ import type { ClickHouse, Row } from "./ch.ts";
 import { lit } from "./sql.ts";
 import { SESSION_WITH_GEMINI_EXPR } from "./gemini-sessions.ts";
 import type { ToolDef } from "./tools.ts";
-import { OUTPUT_BUDGET, cut } from "./util.ts";
+import { OUTPUT_BUDGET, bytes, cut } from "./util.ts";
 
 export interface T3ThreadRecord {
   machine: string;
@@ -237,17 +237,23 @@ function findByThreadAndEnv(
   excludeKey: string,
   all: Map<string, T3ThreadRecord>,
 ): string | null {
+  // A link that names an environment only matches a thread from exactly that environment; a row
+  // with no environment id can't claim it (it may be a different machine's thread with the same id).
   let fallback: string | null = null;
   for (const [k, cand] of all) {
     if (k === excludeKey || cand.thread_id !== threadId) continue;
-    if (envId && cand.environment_id === envId) return k;
-    if (!envId || !cand.environment_id) fallback ??= k;
+    if (envId) {
+      if (cand.environment_id === envId) return k;
+      continue;
+    }
+    fallback ??= k;
   }
   return fallback;
 }
 
 function envMatches(childRefEnv: string, parentEnv: string): boolean {
-  return !childRefEnv || !parentEnv || childRefEnv === parentEnv;
+  // Same rule in both directions: a link with an environment id needs an exact match.
+  return !childRefEnv || childRefEnv === parentEnv;
 }
 
 function hasAnyParentRef(r: T3ThreadRecord): boolean {
@@ -526,7 +532,9 @@ export async function resolveThreadTree(ch: ClickHouse, input: ThreadTreeLookup)
     );
     if (!reqs[0]) throw new Error(`no request with trace_id ${traceId}`);
     sessionId = str(reqs[0].session_id) || undefined;
-    if (!sessionId) {
+    // Gemini traces resolve to a gemini:<hash> fingerprint, but T3 stores Antigravity's own
+    // conversation id; nothing in the proxy data links the two, so don't pretend to search.
+    if (!sessionId || sessionId.startsWith("gemini:")) {
       return {
         found: false,
         lookup,
@@ -537,7 +545,9 @@ export async function resolveThreadTree(ch: ClickHouse, input: ThreadTreeLookup)
         child_session_ids: [],
         unresolved_parents: [],
         roots: [],
-        note: "trace_id has no proxy session_id header (e.g. Gemini/Antigravity or curl); pass thread_id directly.",
+        note: sessionId
+          ? `trace_id is a Gemini request (session ${sessionId}); Gemini requests carry no id that T3 records, so it can't be linked to a thread. Pass thread_id directly.`
+          : "trace_id has no proxy session_id header (e.g. Gemini/Antigravity or curl); pass thread_id directly.",
       };
     }
   }
@@ -895,7 +905,23 @@ export async function resolveChildSessionsBatch(
 }
 
 function trimTreeToBudget(res: ThreadTreeResult, budget = OUTPUT_BUDGET - 400): ThreadTreeResult {
-  if (JSON.stringify(res).length <= budget) return res;
+  const size = () => bytes(JSON.stringify(res));
+  if (size() <= budget) return res;
+  // Session-id lists can be long (a thread can carry hundreds of historical ids): cap them first,
+  // keeping the lookup result and tree intact.
+  const capIds = (ids: string[] | undefined, n: number) => {
+    if (ids && ids.length > n) { ids.length = n; res.truncated = true; }
+  };
+  const capNodeIds = (nodes: ThreadTreeNode[], n: number) => {
+    for (const node of nodes) {
+      capIds(node.provider_session_ids, n);
+      capNodeIds(node.children, n);
+    }
+  };
+  capIds(res.linked_session_ids, 50);
+  capIds(res.child_session_ids, 50);
+  capNodeIds(res.roots, 10);
+  if (size() <= budget) return finish(res);
   // Shrink titles first, then trim the largest child array in the tree so `fit()` never hits its single-root fallback.
   const shrinkTitles = (nodes: ThreadTreeNode[], cap: number) => {
     for (const n of nodes) {
@@ -905,7 +931,7 @@ function trimTreeToBudget(res: ThreadTreeResult, budget = OUTPUT_BUDGET - 400): 
     }
   };
   shrinkTitles(res.roots, 80);
-  if (JSON.stringify(res).length <= budget) return res;
+  if (size() <= budget) return finish(res);
 
   const findLargestChildren = (nodes: ThreadTreeNode[]): ThreadTreeNode[] | null => {
     let best: ThreadTreeNode[] | null = null;
@@ -918,12 +944,22 @@ function trimTreeToBudget(res: ThreadTreeResult, budget = OUTPUT_BUDGET - 400): 
     visit(nodes);
     return best;
   };
-  for (let guard = 0; guard < 100 && JSON.stringify(res).length > budget; guard++) {
+  for (let guard = 0; guard < 100 && size() > budget; guard++) {
     const arr = findLargestChildren(res.roots);
     if (!arr) break;
     arr.length = Math.max(1, Math.floor(arr.length * 0.7));
     res.truncated = true;
   }
+  if (size() > budget) {
+    capIds(res.linked_session_ids, 5);
+    capIds(res.child_session_ids, 5);
+    capNodeIds(res.roots, 1);
+    shrinkTitles(res.roots, 24);
+  }
+  return finish(res);
+}
+
+function finish(res: ThreadTreeResult): ThreadTreeResult {
   if (res.truncated && !res.note) {
     res.note = "tree truncated to stay within the 24 KB MCP output budget; narrow with thread_id or max_depth.";
   }
