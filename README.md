@@ -217,7 +217,8 @@ credentials on the clients.
   aren't uploaded. A successful sync clears it, and if that sync uploaded
   nothing it sends a clean heartbeat at once, so freshness turns ok within one poll. 60 s request timeout, single-instance lock (an exclusive `flock` on `<state>.lock`,
   which the kernel releases whenever the process exits, so a crash or reboot never leaves a stale
-  lock), state written with fsync of both the file and its directory, clean exit on SIGTERM/SIGINT, one log line
+  lock; the holder's pid, shown when a second sender is refused, is published atomically in
+  `<state>.lock.pid`), state written with fsync of both the file and its directory, clean exit on SIGTERM/SIGINT, one log line
   per sync. `--once` runs one sync plus a heartbeat and exits; `--dry-run` prints counts only.
   The sender has no machine label and no ClickHouse password; rows are extracted with the
   placeholder machine `server-assigned`, which the server replaces.
