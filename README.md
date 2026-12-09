@@ -115,7 +115,7 @@ Each T3 Code machine stores its thread lineage and provider session bindings loc
 
 1. **Create table and insert-only user (once, on omarchy as ClickHouse admin):**
    - Apply the table + read grant verbatim: `clickhouse-client --multiquery < sql/t3_threads.sql`.
-   - Create one insert-only user per machine with the commented block at the bottom of `sql/t3_threads.sql`. Deployed today: `t3_ship_omarchy`, `t3_ship_macbook_air`, `t3_ship_mac_mini` (each `GRANT INSERT ON ai.t3_threads` only, hosts 127.0.0.1/::1/100.64.0.0/10). Generate each password **on that machine** and send only its sha256 to omarchy (`IDENTIFIED WITH sha256_hash BY '<hex>'`), so no password ever leaves the machine that uses it.
+   - For a backfill, create a temporary insert-only user for that machine with the commented block at the bottom of `sql/t3_threads.sql` (`GRANT INSERT ON ai.t3_threads` only, hosts 127.0.0.1/::1/100.64.0.0/10). Generate its password **on that machine** and send only its sha256 to omarchy (`IDENTIFIED WITH sha256_hash BY '<hex>'`), so no password ever leaves the machine that uses it. Drop the user when the backfill is done. The original `t3_ship_omarchy`, `t3_ship_macbook_air` and `t3_ship_mac_mini` users were retired on 2026-12-09, once every machine ran the resident sender.
 2. **Dry-run locally (counts + field coverage only):**
    ```sh
    bun scripts/ship-t3-threads.ts --dry-run
@@ -132,15 +132,16 @@ Each T3 Code machine stores its thread lineage and provider session bindings loc
    ```sh
    bun scripts/ship-t3-threads.ts --machine macbook-air --env-file ~/.config/ai-insight-mcp/ship-t3-threads.env
    ```
-   First ship (2026-12-09): omarchy 18 threads, macbook-air 626. mac-mini (4,722 threads in its dry run) has its user and env file ready; its first ship is waiting on Brett's confirmation on the mini. Karen's Mac isn't linked to omarchy, so it isn't shipped.
+   First ships (2026-12-09): omarchy 18 threads, macbook-air 626, mac-mini 4,724. Since then the resident sender keeps all four machines current, including Karen's Mac.
 4. **Keep it current:** don't schedule this script. Continuous ingest is the resident sender below;
    `ship-t3-threads.ts` stays as the one-shot backfill and repair tool. A real (non-dry) run now
    requires an explicit `--machine` (or `T3_MACHINE`) from `macbook-air`, `mac-mini`, `omarchy`,
    `karens-mac` and exits 1 otherwise, because the guessed label drifts (the Air's
    `~/.t3/usage-host-id` is `atlas.local`) and a drifted label duplicates every thread.
 
-The per-machine `t3_ship_*` ClickHouse users are **legacy**: retire them (`DROP USER t3_ship_<machine>`)
-and delete their env files once every machine runs the sender below.
+The per-machine `t3_ship_*` ClickHouse users were retired on 2026-12-09 (`DROP USER`), and their env
+files were removed. Every machine now writes through the ingest route below, with no ClickHouse
+credentials on the clients.
 
 ## Continuous T3 thread ingest
 

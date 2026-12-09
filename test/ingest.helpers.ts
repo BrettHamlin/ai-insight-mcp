@@ -1157,7 +1157,9 @@ export async function assertIngest(): Promise<void> {
     releaseTwice();
     expect(readdirSync(process.platform === "darwin" ? "/dev/fd" : "/proc/self/fd").length).toBe(fdsBefore);
     // Round 7 F1: two senders starting together over a stale lock file: exactly one wins.
-    writeFileSync(lockPath, String(deadPid));
+    // R4-01: the stale pid is padded past any real pid's length, so a read racing the winner's
+    // truncate-and-write can't splice old bytes onto the shorter new pid (the message is trimmed).
+    writeFileSync(lockPath, String(deadPid).padEnd(32));
     const racers = ["a", "b"].map((tag) => Bun.spawn([process.execPath, "-e", holderSrc(tag, 3_000)], { stdout: "pipe" }));
     const raceOut = await Promise.all(racers.map(async (p) => (await new Response(p.stdout).text()).trim()));
     const winner = racers[raceOut.findIndex((l) => l.startsWith("won "))];
