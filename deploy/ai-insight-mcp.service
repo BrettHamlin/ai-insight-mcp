@@ -1,0 +1,16 @@
+[Unit]
+Description=ai-insight MCP server (read-only ClickHouse insight tools)
+After=network-online.target docker.service
+Wants=network-online.target
+
+[Service]
+User=neo
+WorkingDirectory=/srv/stack/mcp/app
+EnvironmentFile=/srv/stack/mcp/.env
+ExecStart=/home/neo/.local/share/mise/installs/bun/1.2/bin/bun run src/server.ts
+Restart=always
+RestartSec=3
+NoNewPrivileges=true
+
+[Install]
+WantedBy=multi-user.target
