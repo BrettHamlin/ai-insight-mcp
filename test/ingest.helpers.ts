@@ -14,7 +14,7 @@ import { KNOWN_MACHINES, formatChTime, type T3ThreadRow } from "../src/t3-thread
 import { threadTreeTool } from "../src/thread-tree.ts";
 import { TOOLS } from "../src/tools.ts";
 import { KNOWN_MACHINES as SHIP_KNOWN_MACHINES, extractThreadsFromDb, resolveEnvironmentId, shipMachine } from "../scripts/ship-t3-threads.ts";
-import { FETCH_TIMEOUT_MS, SERVER_ASSIGNED_MACHINE, T3Sender, acquireLock, readState, rowHash, writeStateAtomic, type SenderConfig } from "../scripts/t3-thread-sender.ts";
+import { FETCH_TIMEOUT_MS, SERVER_ASSIGNED_MACHINE, T3Sender, acquireLock, durableSync, readState, syncStats, rowHash, writeStateAtomic, type SenderConfig } from "../scripts/t3-thread-sender.ts";
 import { buildFixtureSqlite } from "./thread-tree.helpers.ts";
 
 const sha = (s: string) => createHash("sha256").update(s).digest("hex");
@@ -935,6 +935,9 @@ export async function assertIngest(): Promise<void> {
     // Round 7 F5: error cleanup reduces paths to file names but leaves a URL whole.
     const sanitize14 = (m: string) => (s14 as unknown as { sanitize(m: string): string }).sanitize(m);
     expect(sanitize14("fetch http://omarchy:8687/ingest/t3-threads failed; see /var/tmp/run/log.txt")).toBe("fetch http://omarchy:8687/ingest/t3-threads failed; see log.txt");
+    // PR #6 R1-03: a URL whose path contains the state directory is still left whole.
+    const overlapUrl = `http://omarchy:8687${dirname(cfg2.statePath)}/ingest/t3-threads`;
+    expect(sanitize14(`fetch ${overlapUrl} failed; see ${cfg2.statePath}`)).toBe(`fetch ${overlapUrl} failed; see state.json`);
     expect(airBeats().slice(beatsH).map((h) => [h.ok, h.error, h.rows_received])).toEqual([[1, "", 1]]);
     expect(ch.latest("macbook-air", "t-root")!.title).toBe("Restored backup edit");
     s14.close();
@@ -943,10 +946,16 @@ export async function assertIngest(): Promise<void> {
     const synced: string[] = [];
     const durablePath = join(dir, "durable-state.json");
     writeStateAtomic(durablePath, { hashes: new Map([["t-1", "h1"]]), pending: new Set(["t-1"]) }, (fd) => {
-      synced.push(`${fstatSync(fd).isDirectory() ? "dir" : "file"} ${existsSync(durablePath)}`);
-      fsyncSync(fd);
+      synced.push(`${fstatSync(fd).isDirectory() ? "dir" : "file"} ${existsSync(durablePath)} ${durableSync(fd)}`);
     });
-    expect([synced, readState(durablePath)]).toEqual([["file false", "dir true"], { hashes: new Map([["t-1", "h1"]]), pending: new Set(["t-1"]) }]);
+    // PR #6 R1-02: on macOS each sync also flushes the drive cache (F_FULLFSYNC returns 0).
+    const full = process.platform === "darwin" ? "0" : "null";
+    expect([synced, readState(durablePath)]).toEqual([[`file false ${full}`, `dir true ${full}`], { hashes: new Map([["t-1", "h1"]]), pending: new Set(["t-1"]) }]);
+
+    // ...and the default sync is durableSync: on macOS each state write makes two full flushes.
+    const fullBefore = syncStats.fullFsyncs;
+    writeStateAtomic(durablePath, { hashes: new Map(), pending: new Set() });
+    expect(syncStats.fullFsyncs - fullBefore).toBe(process.platform === "darwin" ? 2 : 0);
 
     // Nit 1: an empty or invalid state file (unclean shutdown) is read as empty with one warning,
     // instead of crash-looping; the next sync resends everything and rewrites it as valid JSON.
@@ -1098,8 +1107,10 @@ export async function assertIngest(): Promise<void> {
     const second = spawnSync(process.execPath, [senderModule, "--config", envPath, "--once"], { encoding: "utf8", env: { PATH: process.env.PATH ?? "", HOME: dir } });
     expect([second.status, second.stderr]).toEqual([1, `another t3-thread-sender is running (pid ${process.pid}, lock ${lockPath})\n`]);
     release();
-    // Released: the file stays (it is never unlinked), and the next sender takes the lock.
+    // Released: the same file stays (it is never unlinked), and the next sender takes the lock on it.
+    const lockIno = statSync(lockPath).ino;
     acquireLock(lockPath)();
+    expect(statSync(lockPath).ino).toBe(lockIno);
     // R6-02, Round 7 F2: whatever a dead sender left in the file (its pid, a pid now reused by a live
     // process after a reboot, an empty or old-format start time) holds nothing; only the kernel lock counts.
     const deadPid = spawnSync("/usr/bin/true").pid;

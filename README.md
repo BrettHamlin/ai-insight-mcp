@@ -283,6 +283,22 @@ sudo systemctl daemon-reload && sudo systemctl enable --now t3-thread-sender
 journalctl -u t3-thread-sender -f
 ```
 
+### Updating a sender
+
+Stop the sender, update the checkout, then start it, so the old and new code never run at once:
+
+```sh
+# macOS
+launchctl bootout gui/$(id -u)/com.ai-insight.t3-thread-sender
+git -C ~/.local/share/ai-insight-mcp fetch -q && git -C ~/.local/share/ai-insight-mcp checkout -q --detach origin/main
+launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.ai-insight.t3-thread-sender.plist
+# omarchy: sudo systemctl stop t3-thread-sender; deploy/deploy.sh main; sudo systemctl start t3-thread-sender
+```
+
+Senders from before the `flock` lock (PR #5) used a pid file at the same path, which the new lock
+doesn't see. When moving from one to the other, also delete `<state>.lock` while the sender is
+stopped.
+
 ### Rotating a machine's token
 
 1. On the machine: generate a new token and hash it (as above).

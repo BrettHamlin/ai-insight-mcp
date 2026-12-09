@@ -133,10 +133,11 @@ export function readState(path: string, warn: (msg: string) => void = () => {}):
 
 /**
  * Write the state atomically: a 0600 temp file in the same directory, fsync, rename over the old
- * one, then fsync the directory so the rename itself survives a power loss (otherwise the pending
- * ids recorded before an upload could roll back after the server applied it). `sync` is a test seam.
+ * one, then sync the directory so the rename itself survives a power loss (otherwise the pending
+ * ids recorded before an upload could roll back after the server applied it). Both use durableSync.
+ * `sync` is a test seam.
  */
-export function writeStateAtomic(path: string, state: SenderState, sync: (fd: number) => void = fsyncSync): void {
+export function writeStateAtomic(path: string, state: SenderState, sync: (fd: number) => void = durableSync): void {
   mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
   const tmp = `${path}.tmp-${process.pid}`;
   const fd = openSync(tmp, "w", 0o600);
@@ -157,18 +158,41 @@ export function writeStateAtomic(path: string, state: SenderState, sync: (fd: nu
 
 const LOCK_EX = 2;
 const LOCK_NB = 4;
-let flockFn: ((fd: number, op: number) => number) | null = null;
+/** macOS fcntl command: flush the drive's write cache too (plain fsync on macOS doesn't). */
+const F_FULLFSYNC = 51;
+let libc: { flock(fd: number, op: number): number; fcntl(fd: number, cmd: number, arg: number): number } | null = null;
 
-/** flock(2) from the C library (the same LOCK_* values on macOS and Linux). */
-function flock(fd: number, op: number): number {
-  if (!flockFn) {
+/** flock(2) and fcntl(2) from the C library (the same LOCK_* values on macOS and Linux). */
+function cLib() {
+  if (!libc) {
     const lib = dlopen(process.platform === "darwin" ? "/usr/lib/libSystem.B.dylib" : "libc.so.6", {
       flock: { args: [FFIType.i32, FFIType.i32], returns: FFIType.i32 },
+      fcntl: { args: [FFIType.i32, FFIType.i32, FFIType.i32], returns: FFIType.i32 },
     });
-    flockFn = (f, o) => lib.symbols.flock(f, o) as number;
+    libc = { flock: (f, o) => lib.symbols.flock(f, o) as number, fcntl: (f, c, a) => lib.symbols.fcntl(f, c, a) as number };
   }
-  return flockFn(fd, op);
+  return libc;
 }
+
+function flock(fd: number, op: number): number {
+  return cLib().flock(fd, op);
+}
+
+/**
+ * fsync, then on macOS also F_FULLFSYNC, so the data reaches the disk itself and not only the
+ * drive's cache. Returns the F_FULLFSYNC result (0 ok, -1 where the filesystem doesn't support
+ * it, which leaves plain fsync), or null on Linux, where fsync already flushes the device.
+ */
+export function durableSync(fd: number): number | null {
+  fsyncSync(fd);
+  if (process.platform !== "darwin") return null;
+  const r = cLib().fcntl(fd, F_FULLFSYNC, 0);
+  if (r === 0) syncStats.fullFsyncs++;
+  return r;
+}
+
+/** Successful F_FULLFSYNC calls in this process (observability and tests). */
+export const syncStats = { fullFsyncs: 0 };
 
 /**
  * Single-instance lock: an exclusive flock(2) on `<state>.lock`, held on an open descriptor for the
@@ -364,16 +388,21 @@ export class T3Sender {
    * space-free path to its file name. URLs (the ingest URL in a transport error) are left whole.
    */
   private sanitize(msg: string): string {
+    // URLs first, whole, so no path substitution below can reach into one.
+    return msg
+      .split(/([a-z][a-z0-9+.-]*:\/\/\S+)/i)
+      .map((part, i) => (i % 2 ? part : this.sanitizePaths(part)))
+      .join("");
+  }
+
+  private sanitizePaths(msg: string): string {
     // Longest first, so a directory nested in another known one is stripped whole.
     const byLength = (a: string, b: string) => b.length - a.length;
     for (const p of [this.cfg.dbPath, this.cfg.statePath].sort(byLength)) msg = msg.split(p).join(basename(p));
     for (const d of [dirname(this.cfg.dbPath), dirname(this.cfg.statePath)].sort(byLength)) {
       msg = msg.split(d + "/").join("").split(d).join(basename(d));
     }
-    return msg
-      .split(/([a-z][a-z0-9+.-]*:\/\/\S+)/i)
-      .map((part, i) => (i % 2 ? part : part.replace(/(?:[A-Za-z]:)?(?:[\\/][^\s\\/:]+)*[\\/]([^\s\\/]+)/g, "$1")))
-      .join("");
+    return msg.replace(/(?:[A-Za-z]:)?(?:[\\/][^\s\\/:]+)*[\\/]([^\s\\/]+)/g, "$1");
   }
 
   private failed(msg: string): void {
