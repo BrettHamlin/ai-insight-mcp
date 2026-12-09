@@ -230,7 +230,8 @@ export class T3Sender {
 
   private async post(rows: T3ThreadRow[], snapshotAt?: string): Promise<{ written: number; bumped: number }> {
     const sender: { version: string; rows_scanned: number; error?: string } = { version: SENDER_VERSION, rows_scanned: this.lastScanned };
-    if (this.lastError) sender.error = this.lastError;
+    // Only heartbeats report errors: a data upload that succeeds must not mark the machine unhealthy.
+    if (this.lastError && rows.length === 0) sender.error = this.lastError;
     this.lastRequestAt = this.now();
     let res: Response;
     try {
@@ -288,6 +289,7 @@ export class T3Sender {
     const started = this.now();
     this.open();
     const dv = this.dataVersion();
+    const hadError = this.lastError !== "";
     // Rows without an environment id would blank the stored ids (and break environment-scoped
     // delegation/handoff links): send none, report it in a heartbeat, and retry on the next poll.
     const environmentId = this.environmentId();
@@ -324,7 +326,9 @@ export class T3Sender {
       writeStateAtomic(this.cfg.statePath, this.state);
       this.lastSyncedDataVersion = dv;
       if (opts.full) this.lastFullSyncAt = started;
-      this.succeeded();
+      this.succeeded(); // clears lastError
+      // Recovered without any upload to show it: report health now, not at the next interval.
+      if (hadError && out.batches === 0) await this.heartbeat();
     } catch (e) {
       if (e instanceof StaleSnapshot && retryStale) throw e;
       out.ok = false;

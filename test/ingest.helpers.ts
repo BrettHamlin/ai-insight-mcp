@@ -32,9 +32,9 @@ const EPOCH = "1970-01-01 00:00:00.000";
 function fakeClickHouseHttp() {
   const state = {
     threads: [] as Row[], heartbeats: [] as Row[], users: new Set<string>(), failThreadsInsert: false, failAll: false,
-    /** The next t3_threads insert "drops": the client sees a connection error, ClickHouse keeps running it. */
-    dropNextThreadsInsert: false,
-    running: new Map<string, Row[]>(),
+    /** The next insert into this table "drops": the client sees a connection error, ClickHouse keeps running it. */
+    dropNext: null as null | "t3_threads" | "t3_ingest_heartbeats",
+    running: new Map<string, { table: string; rows: Row[] }>(),
     failProcesses: 0,
     /** system.processes answers 0 for this many polls (the query hasn't registered there yet). */
     hiddenPolls: 0,
@@ -53,15 +53,29 @@ function fakeClickHouseHttp() {
     if (state.failAll) return new Response("Code: 210. DB::NetException: Connection refused", { status: 500 });
     const body = String(init?.body ?? "");
     const q = u.searchParams.get("query");
+    // Process-list polls come first: how many there are depends on timing, so they make no expect() calls.
+    if (body === "SELECT count() AS n FROM system.processes WHERE query_id = {id:String}") {
+      state.processPolls++;
+      if (state.hiddenPolls > 0) {
+        state.hiddenPolls--;
+        return new Response(JSON.stringify({ n: "0" }) + "\n", { status: 200 });
+      }
+      if (state.failProcesses > 0) {
+        state.failProcesses--;
+        return new Response("Code: 497. DB::Exception: not enough privileges", { status: 500 });
+      }
+      return new Response(JSON.stringify({ n: state.running.has(u.searchParams.get("param_id") ?? "") ? "1" : "0" }) + "\n", { status: 200 });
+    }
     expect(u.searchParams.get("database")).toBe("ai");
     if (q !== null) {
       expect(u.searchParams.get("wait_end_of_query")).toBe("1");
       const queryId = u.searchParams.get("query_id") ?? "";
       state.insertQueryIds.push(queryId);
       const rows = body.trim().split("\n").filter(Boolean).map((l) => JSON.parse(l) as Row);
-      if (q === "INSERT INTO t3_threads FORMAT JSONEachRow" && state.dropNextThreadsInsert) {
-        state.dropNextThreadsInsert = false;
-        state.running.set(queryId, rows);
+      const table = /^INSERT INTO (\w+) /.exec(q)?.[1] ?? "";
+      if (state.dropNext === table) {
+        state.dropNext = null;
+        state.running.set(queryId, { table, rows });
         throw new TypeError("connection reset");
       }
       if (q === "INSERT INTO t3_ingest_heartbeats FORMAT JSONEachRow" && state.hangFailureHeartbeats && rows.every((r) => r.ok === 0)) {
@@ -79,18 +93,6 @@ function fakeClickHouseHttp() {
       await state.stall?.("snapshot");
       const snaps = state.heartbeats.filter((h) => h.machine === u.searchParams.get("param_m")).map((h) => String(h.snapshot_at));
       return new Response(JSON.stringify({ s: snaps.length ? snaps.sort().at(-1) : EPOCH }) + "\n", { status: 200 });
-    }
-    if (body === "SELECT count() AS n FROM system.processes WHERE query_id = {id:String}") {
-      state.processPolls++;
-      if (state.hiddenPolls > 0) {
-        state.hiddenPolls--;
-        return new Response(JSON.stringify({ n: "0" }) + "\n", { status: 200 });
-      }
-      if (state.failProcesses > 0) {
-        state.failProcesses--;
-        return new Response("Code: 497. DB::Exception: not enough privileges", { status: 500 });
-      }
-      return new Response(JSON.stringify({ n: state.running.has(u.searchParams.get("param_id") ?? "") ? "1" : "0" }) + "\n", { status: 200 });
     }
     await state.stall?.("lookup");
     const m = /FROM t3_threads FINAL WHERE machine = \{m:String\} AND thread_id IN \(([^)]*)\)$/.exec(body);
@@ -111,7 +113,7 @@ function fakeClickHouseHttp() {
       .reduce<Row | undefined>((a, r) => (!a || String(r.updated_at) >= String(a.updated_at) ? r : a), undefined);
   /** ClickHouse finishes every "dropped" insert: its rows commit and it leaves system.processes. */
   const commitRunning = () => {
-    for (const rows of state.running.values()) state.threads.push(...rows);
+    for (const { table, rows } of state.running.values()) (table === "t3_threads" ? state.threads : state.heartbeats).push(...rows);
     state.running.clear();
   };
   return { state, fetchFn, latest, commitRunning };
@@ -300,7 +302,7 @@ export async function assertIngest(): Promise<void> {
   const h3 = handlerFor({ ...fresh(), drainPollMs: 5, drainGraceMs: 0, drainZeroGapMs: 10 });
   res = await postTo(h3, r2("preparing", "2026-12-09 12:00:00.000", "2026-12-09 12:50:00.000"));
   expect([res.status, await res.json()]).toEqual([200, { ok: true, machine: "mac-mini", received: 1, written: 1, bumped: 0 }]);
-  ch.state.dropNextThreadsInsert = true;
+  ch.state.dropNext = "t3_threads";
   ch.state.failProcesses = 1; // the first system.processes poll fails: keep polling, don't release
   res = await postTo(h3, r2("failed", "2026-12-09 12:05:00.000", "2026-12-09 12:51:00.000"));
   expect([res.status, await res.json(), ch.state.running.size]).toEqual([502, { error: "clickhouse write failed; retry later" }, 1]);
@@ -321,7 +323,7 @@ export async function assertIngest(): Promise<void> {
   // A query that never leaves system.processes releases the lock at the cap, with a logged error.
   const capLogs: string[] = [];
   const h4 = handlerFor({ ...fresh(), drainPollMs: 5, drainCapMs: 30, drainGraceMs: 0, drainZeroGapMs: 10, log: (l) => capLogs.push(l) });
-  ch.state.dropNextThreadsInsert = true;
+  ch.state.dropNext = "t3_threads";
   res = await postTo(h4, r2("capped", "2026-12-09 12:06:00.000", "2026-12-09 12:53:00.000"));
   expect(res.status).toBe(502);
   const stuckId = [...ch.state.running.keys()][0]!;
@@ -335,7 +337,7 @@ export async function assertIngest(): Promise<void> {
   // Follow-up 1: right after the failure, system.processes may not list the insert yet. Nothing is
   // polled during the grace period, and a first 0 (the query appears on the next poll) doesn't release.
   const h5 = handlerFor({ ...fresh(), drainPollMs: 5, drainGraceMs: 50, drainZeroGapMs: 20 });
-  ch.state.dropNextThreadsInsert = true;
+  ch.state.dropNext = "t3_threads";
   ch.state.hiddenPolls = 1;
   ch.state.processPolls = 0;
   res = await postTo(h5, r2("hidden", "2026-12-09 12:08:00.000", "2026-12-09 12:55:00.000"));
@@ -359,7 +361,7 @@ export async function assertIngest(): Promise<void> {
   const h6 = handlerFor({ ...fresh(), drainPollMs: 5, drainGraceMs: 0, drainZeroGapMs: 10 });
   ch.state.hangFailureHeartbeats = true;
   expect(await within(postTo(h6, race("too-old", "2026-12-09 12:00:30.000")))).toBe(409);
-  ch.state.dropNextThreadsInsert = true;
+  ch.state.dropNext = "t3_threads";
   expect(await within(postTo(h6, r2("hung", "2026-12-09 12:10:00.000", "2026-12-09 12:57:00.000")))).toBe(502);
   expect(ch.state.hung.length).toBe(2);
   ch.commitRunning();
@@ -385,6 +387,23 @@ export async function assertIngest(): Promise<void> {
   // The lock chain is intact afterwards.
   res = await postTo(h7, r2("z", "2026-12-09 12:13:00.000", "2026-12-09 13:00:00.000"));
   expect([res.status, await res.json()]).toEqual([200, { ok: true, machine: "mac-mini", received: 1, written: 1, bumped: 0 }]);
+
+  // R3-02: N (newer snapshot) writes its rows, but the heartbeat insert that records N's snapshot
+  // drops and commits later. After the drain releases the lock, older O must still get 409: the
+  // cached newest snapshot is dropped and reloaded from ClickHouse under the lock.
+  const h8 = handlerFor({ ...fresh(), drainPollMs: 5, drainGraceMs: 0, drainZeroGapMs: 10 });
+  const r3 = (status: string, snapshot_at: string) => ({ rows: [{ ...back, thread_id: "t-r3", status, updated_at: "2026-12-09 12:20:00.000" }], snapshot_at, sender });
+  res = await postTo(h8, r3("p", "2026-12-09 13:01:00.000"));
+  expect([res.status, await res.json()]).toEqual([200, { ok: true, machine: "mac-mini", received: 1, written: 1, bumped: 0 }]);
+  ch.state.dropNext = "t3_ingest_heartbeats";
+  res = await postTo(h8, r3("n", "2026-12-09 13:03:00.000"));
+  expect([res.status, await res.json()]).toEqual([502, { error: "clickhouse write failed; retry later" }]);
+  ch.commitRunning(); // N's heartbeat, with snapshot 13:03, lands after all
+  res = await postTo(h8, r3("o", "2026-12-09 13:02:00.000"));
+  expect([res.status, await res.json()]).toEqual([409, { stale_snapshot: true }]);
+  expect(ch.state.threads.filter((r) => r.thread_id === "t-r3").map((r) => [r.status, r.updated_at])).toEqual([
+    ["p", "2026-12-09 12:20:00.000"], ["n", "2026-12-09 12:20:00.001"],
+  ]);
 
   // The sender's timeout is above the server's whole-request deadline.
   expect([FETCH_TIMEOUT_MS, INGEST_DEADLINE_MS]).toEqual([60_000, 40_000]);
@@ -442,14 +461,15 @@ export async function assertIngest(): Promise<void> {
     const afterFail = readState(cfg.statePath);
     expect([[...afterFail.hashes.keys()], [...afterFail.pending]]).toEqual([["t-root", "t-deleg"], ["thread:subagent:sub1", "t-v1-legacy"]]);
     expect(ch.state.threads.filter((x) => x.machine === "macbook-air").length).toBe(before2 + 2);
-    // Backoff: nothing for 10 s, then the retry sends only the two unsent rows and carries the last error.
+    // Backoff: nothing for 10 s, then the retry sends only the two unsent rows. A data upload never
+    // carries the last error (only heartbeats report errors), so the server records it as healthy.
     now += 5_000;
     expect(await s2.tick()).toBe("backoff");
     now += 5_000;
     sent.length = 0;
     expect(await s2.tick()).toBe("sync");
-    expect(sent.map((b) => [b.rows.map((x) => x.thread_id), b.sender])).toEqual([[["thread:subagent:sub1", "t-v1-legacy"], { version: "t3-thread-sender/1", rows_scanned: 4, error: "HTTP 503: upstream down" }]]);
-    expect(ch.state.heartbeats.at(-1)!.error).toBe("HTTP 503: upstream down");
+    expect(sent.map((b) => [b.rows.map((x) => x.thread_id), b.sender])).toEqual([[["thread:subagent:sub1", "t-v1-legacy"], { version: "t3-thread-sender/1", rows_scanned: 4 }]]);
+    expect([ch.state.heartbeats.at(-1)!.ok, ch.state.heartbeats.at(-1)!.error]).toEqual([1, ""]);
     const state = readState(cfg.statePath);
     expect(Object.fromEntries(state.hashes)).toEqual(Object.fromEntries(rows.map((x) => [x.thread_id, rowHash({ ...x, machine: SERVER_ASSIGNED_MACHINE, environment_id: "env-fixture" })])));
     expect([...state.pending]).toEqual([]);
@@ -580,7 +600,7 @@ export async function assertIngest(): Promise<void> {
     sent.length = 0;
     now += 10_000;
     expect(await s7.tick()).toBe("sync");
-    expect(sent.map((b) => [b.rows.map((x) => [x.thread_id, x.environment_id, x.title]), b.sender.error])).toEqual([[[["t-root", "env-fixture", "No env id"]], "environment id unavailable"]]);
+    expect(sent.map((b) => [b.rows.map((x) => [x.thread_id, x.environment_id, x.title]), b.sender.error])).toEqual([[[["t-root", "env-fixture", "No env id"]], undefined]]);
     s7.close();
 
     // R2-02 (b): 20 minutes of persistent 409s. Uploads follow the backoff (10 s doubling to 5 min)
@@ -602,10 +622,10 @@ export async function assertIngest(): Promise<void> {
     }
     s8.close();
     const E = "HTTP 409: stale snapshot";
-    const upload = (t: number, err: string | null): [number, number, string | null][] => [[t, 1, err], [t, 1, err], [t, 1, err]]; // 2 re-extracts per sync
+    const upload = (t: number, err: string | null): [number, number, string | null][] => [[t, 1, err], [t, 1, err], [t, 1, err]]; // 2 re-extracts per sync; uploads never carry the error
     expect(posts).toEqual([
-      ...upload(0, null), ...upload(10, E), ...upload(30, E), ...upload(70, E), ...upload(150, E),
-      [300, 0, E], ...upload(310, E), [600, 0, E], ...upload(610, E), [900, 0, E], ...upload(910, E), [1200, 0, E],
+      ...upload(0, null), ...upload(10, null), ...upload(30, null), ...upload(70, null), ...upload(150, null),
+      [300, 0, E], ...upload(310, null), [600, 0, E], ...upload(610, null), [900, 0, E], ...upload(910, null), [1200, 0, E],
     ]);
     // Follow-up 4: those error heartbeats land as ok=0 with the error, so freshness reports the
     // machine as not ok even though each heartbeat request itself succeeded.
@@ -628,6 +648,49 @@ export async function assertIngest(): Promise<void> {
     } as unknown as ClickHouse;
     expect((await ingestFreshness(aggRead, { now, machines: ["macbook-air"], configured: [] })).map((x) => [x.machine, x.last_seen_at, x.ok, x.last_error, x.stale]))
       .toEqual([["macbook-air", at(1200), false, E, false]]);
+
+    // R3-01: after a transient outage the sender reports healthy at once. Uploads never carry the
+    // old error, and a recovery with nothing to upload sends a clean heartbeat immediately.
+    let outage = 0;
+    const flaky = (async (input: string | URL | Request, init?: RequestInit) => {
+      if (outage > 0) {
+        outage--;
+        return new Response(JSON.stringify({ error: "upstream down" }), { status: 503 });
+      }
+      return handler(new Request(String(input), init));
+    }) as typeof fetch;
+    const airBeats = () => ch.state.heartbeats.filter((h) => h.machine === "macbook-air");
+    const airFresh = async () => (await ingestFreshness(aggRead, { now, machines: ["macbook-air"], configured: [] })).map((x) => [x.ok, x.last_seen_at]);
+    const s9 = new T3Sender(cfg, { fetchFn: flaky, now: () => now, log: () => {} });
+    // With rows to send: three failed polls (10 s, 20 s, 40 s backoff), then the upload succeeds.
+    writer.query("UPDATE orchestration_v2_projection_threads SET title = 'Recovered' WHERE thread_id = 't-root'").run();
+    const beatsA = airBeats().length;
+    outage = 3;
+    const pollsA: string[] = [];
+    for (const wait of [10_000, 10_000, 20_000, 40_000]) {
+      now += wait;
+      pollsA.push(await s9.tick());
+    }
+    expect([pollsA, outage]).toEqual([["sync", "sync", "sync", "sync"], 0]);
+    expect(airBeats().slice(beatsA).map((h) => [h.ok, h.error, h.rows_received])).toEqual([[1, "", 1]]);
+    expect(await airFresh()).toEqual([[true, formatChTime(now)]]);
+    // Without rows to send: three polls during an environment-id outage, then recovery with no changes.
+    rmSync(join(dir, "environment-id"));
+    const beatsB = airBeats().length;
+    for (let i = 0; i < 3; i++) {
+      writer.query(`INSERT INTO orchestration_v2_projection_messages VALUES ('outage-${i}', 't-root', '{}')`).run();
+      now += 10_000;
+      expect(await s9.tick()).toBe("sync");
+    }
+    writeFileSync(join(dir, "environment-id"), "env-fixture\n");
+    writer.query("INSERT INTO orchestration_v2_projection_messages VALUES ('recovered', 't-root', '{}')").run();
+    now += 10_000;
+    expect(await s9.tick()).toBe("sync");
+    expect(await airFresh()).toEqual([[true, formatChTime(now)]]);
+    now += 10_000;
+    expect(await s9.tick()).toBe("idle");
+    expect(airBeats().slice(beatsB).map((h) => [h.ok, h.error, h.rows_received])).toEqual([[0, "environment id unavailable", 0], [1, "", 0]]);
+    s9.close();
     writer.close();
 
     // (g) single-instance lock.

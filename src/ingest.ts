@@ -331,8 +331,9 @@ export async function handleIngest(req: Request, cfg: IngestConfig): Promise<Res
   let plan = { write: [] as T3ThreadRow[], bumped: 0 };
   let stale = false;
   try {
-    // Newest accepted snapshot, read once per machine per process (durable in the heartbeats table).
-    if (rows.length && !st.newest.has(machine)) {
+    // Newest accepted snapshot, read once per machine per process (durable in the heartbeats table),
+    // and again under the lock if a drained uncertain insert invalidated it.
+    const loadNewest = async () => {
       const got = await ch.query(
         `SELECT max(snapshot_at) AS s FROM t3_ingest_heartbeats WHERE machine = {m:String}`,
         { m: machine },
@@ -340,11 +341,13 @@ export async function handleIngest(req: Request, cfg: IngestConfig): Promise<Res
       );
       const ms = parseChTime(String(got[0]?.s ?? EPOCH));
       st.newest.set(machine, Math.max(ms, st.newest.get(machine) ?? -Infinity));
-    }
+    };
+    if (rows.length && !st.newest.has(machine)) await loadNewest();
     // One request per machine at a time: lookup + insert can't interleave with another request's.
     // Waiting for the lock counts against the request budget.
     await withMachineLock(st, machine, left(), async (hold) => {
       left();
+      if (rows.length && !st.newest.has(machine)) await loadNewest();
       const snapMs = parseChTime(parsed.snapshotAt);
       if (rows.length && snapMs < (st.newest.get(machine) ?? -Infinity)) {
         stale = true;
@@ -360,7 +363,9 @@ export async function handleIngest(req: Request, cfg: IngestConfig): Promise<Res
       } catch (e) {
         // The insert may still commit: keep this machine locked until ClickHouse no longer runs it,
         // so the next request's lookup sees whatever landed. The 502 goes out now regardless.
-        if (e instanceof UncertainInsert) hold(drainQuery(ch, e.queryId, machine, cfg, log));
+        // Its heartbeat (with a newer snapshot_at) may have committed too: forget the cached newest
+        // snapshot, so the next request reloads it under the lock.
+        if (e instanceof UncertainInsert) hold(drainQuery(ch, e.queryId, machine, cfg, log).then(() => { st.newest.delete(machine); }));
         throw e;
       }
       if (rows.length) st.newest.set(machine, Math.max(snapMs, st.newest.get(machine) ?? -Infinity));

@@ -177,7 +177,9 @@ and delete their env files once every machine runs the sender below.
   stays locked until `system.processes` no longer lists that query: after a 2 s grace period it
   needs two zero counts in a row at least 1 s apart (polled every second, at most 10 minutes, then
   released with a logged error), so the next request's lookup sees whatever the interrupted insert
-  committed. A 409 also records an ok=0 heartbeat with error "stale snapshot". Failure heartbeats
+  committed; after the drain the cached newest snapshot is dropped and reloaded under the lock, in
+  case the interrupted request's heartbeat (with its newer snapshot) committed too. A 409 also
+  records an ok=0 heartbeat with error "stale snapshot". Failure heartbeats
   (409, 502) are written in the background and never delay the response.
 - **Heartbeats:** every request, including an empty `{"rows": []}`, adds a row to
   `ai.t3_ingest_heartbeats` (rows received/written/scanned, sender version, the sender's last
@@ -200,7 +202,9 @@ and delete their env files once every machine runs the sender below.
   already-acked value. A 409 drops the batch and re-extracts. Failures back off 10 s doubling to
   5 min. With nothing sent for `HEARTBEAT_SECONDS` (300) it posts an empty heartbeat carrying its
   last error, also after syncs that found nothing to send; while uploads keep failing it still sends
-  an error heartbeat every `HEARTBEAT_SECONDS` without touching the upload backoff. 60 s request timeout, single-instance lock file (`<state>.lock`), clean exit on SIGTERM/SIGINT, one log line
+  an error heartbeat every `HEARTBEAT_SECONDS` without touching the upload backoff. Only heartbeats
+  carry the error; data uploads never do. A successful sync clears it, and if that sync uploaded
+  nothing it sends a clean heartbeat at once, so freshness turns ok within one poll. 60 s request timeout, single-instance lock file (`<state>.lock`), clean exit on SIGTERM/SIGINT, one log line
   per sync. `--once` runs one sync plus a heartbeat and exits; `--dry-run` prints counts only.
   The sender has no machine label and no ClickHouse password; rows are extracted with the
   placeholder machine `server-assigned`, which the server replaces.
