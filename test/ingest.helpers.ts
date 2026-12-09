@@ -14,7 +14,7 @@ import { KNOWN_MACHINES, formatChTime, type T3ThreadRow } from "../src/t3-thread
 import { threadTreeTool } from "../src/thread-tree.ts";
 import { TOOLS } from "../src/tools.ts";
 import { KNOWN_MACHINES as SHIP_KNOWN_MACHINES, extractThreadsFromDb, resolveEnvironmentId, shipMachine } from "../scripts/ship-t3-threads.ts";
-import { FETCH_TIMEOUT_MS, SERVER_ASSIGNED_MACHINE, T3Sender, acquireLock, durableSync, readState, syncStats, rowHash, writeStateAtomic, type SenderConfig } from "../scripts/t3-thread-sender.ts";
+import { FETCH_TIMEOUT_MS, SERVER_ASSIGNED_MACHINE, T3Sender, acquireLock, durableSync, fdFlags, readState, syncStats, rowHash, writeStateAtomic, type SenderConfig } from "../scripts/t3-thread-sender.ts";
 import { buildFixtureSqlite } from "./thread-tree.helpers.ts";
 
 const sha = (s: string) => createHash("sha256").update(s).digest("hex");
@@ -1109,6 +1109,8 @@ export async function assertIngest(): Promise<void> {
     const senderModule = join(import.meta.dir, "..", "scripts", "t3-thread-sender.ts");
     const release = acquireLock(lockPath);
     expect(readFileSync(lockPath, "utf8")).toBe(String(process.pid));
+    // PR #6 round 1 (Grok): the lock descriptor is close-on-exec, so no child can inherit the lock.
+    expect(fdFlags(release.fd) & 1).toBe(1);
     expect(() => acquireLock(lockPath)).toThrow(`another t3-thread-sender is running (pid ${process.pid}, lock ${lockPath})`);
     const envPath = join(dir, "t3-sender.env");
     writeFileSync(envPath, `INGEST_URL=http://127.0.0.1:9/ingest/t3-threads\nINGEST_TOKEN=${AIR_TOKEN}\nT3_DB_PATH=${dbPath}\nSTATE_PATH=${cfg.statePath}\n`);

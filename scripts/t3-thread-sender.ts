@@ -160,7 +160,14 @@ const LOCK_EX = 2;
 const LOCK_NB = 4;
 /** macOS fcntl command: flush the drive's write cache too (plain fsync on macOS doesn't). */
 const F_FULLFSYNC = 51;
-let libc: { flock(fd: number, op: number): number; fcntl(fd: number, cmd: number, arg: number): number } | null = null;
+/** fcntl F_GETFD (the same on macOS and Linux). */
+const F_GETFD = 1;
+/**
+ * ioctl FIOCLEX sets close-on-exec with no third argument. (fcntl's third argument is variadic,
+ * which Apple arm64 passes on the stack, so fcntl(fd, F_SETFD, FD_CLOEXEC) through FFI drops it.)
+ */
+const FIOCLEX = process.platform === "darwin" ? 0x20006601 : 0x5451;
+let libc: { flock(fd: number, op: number): number; fcntl(fd: number, cmd: number, arg: number): number; ioctl(fd: number, req: number): number } | null = null;
 
 /** flock(2) and fcntl(2) from the C library (the same LOCK_* values on macOS and Linux). */
 function cLib() {
@@ -168,8 +175,13 @@ function cLib() {
     const lib = dlopen(process.platform === "darwin" ? "/usr/lib/libSystem.B.dylib" : "libc.so.6", {
       flock: { args: [FFIType.i32, FFIType.i32], returns: FFIType.i32 },
       fcntl: { args: [FFIType.i32, FFIType.i32, FFIType.i32], returns: FFIType.i32 },
+      ioctl: { args: [FFIType.i32, FFIType.u64], returns: FFIType.i32 },
     });
-    libc = { flock: (f, o) => lib.symbols.flock(f, o) as number, fcntl: (f, c, a) => lib.symbols.fcntl(f, c, a) as number };
+    libc = {
+      flock: (f, o) => lib.symbols.flock(f, o) as number,
+      fcntl: (f, c, a) => lib.symbols.fcntl(f, c, a) as number,
+      ioctl: (f, r) => lib.symbols.ioctl(f, BigInt(r)) as number,
+    };
   }
   return libc;
 }
@@ -191,6 +203,11 @@ export function durableSync(fd: number): number | null {
   return r;
 }
 
+/** A descriptor's fcntl F_GETFD flags (FD_CLOEXEC is bit 1). */
+export function fdFlags(fd: number): number {
+  return cLib().fcntl(fd, F_GETFD, 0);
+}
+
 /** Successful F_FULLFSYNC calls in this process (observability and tests). */
 export const syncStats = { fullFsyncs: 0 };
 
@@ -201,10 +218,12 @@ export const syncStats = { fullFsyncs: 0 };
  * can't both win. The file holds the owner's pid for the error message only; it is never unlinked,
  * since unlinking a locked path would let a third sender lock a new file at the same path.
  */
-export function acquireLock(lockPath: string): () => void {
+export function acquireLock(lockPath: string): (() => void) & { fd: number } {
   mkdirSync(dirname(lockPath), { recursive: true, mode: 0o700 });
   const fd = openSync(lockPath, "a+", 0o600);
   try {
+    // Close-on-exec: a child process must never inherit the descriptor and keep the lock alive.
+    if (cLib().ioctl(fd, FIOCLEX) !== 0) throw new Error(`cannot set close-on-exec on lock ${lockPath}`);
     if (flock(fd, LOCK_EX | LOCK_NB) !== 0) {
       let owner = "";
       try {
@@ -219,10 +238,11 @@ export function acquireLock(lockPath: string): () => void {
     throw e;
   }
   let open = true;
-  return () => {
+  const release = () => {
     if (open) closeSync(fd);
     open = false;
   };
+  return Object.assign(release, { fd });
 }
 
 /**
