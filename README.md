@@ -32,10 +32,13 @@ Time ranges: `from` / `to` take ISO times or relative values like `7d`, `24h`
 
 - **Sessions:** Claude Code `X-Claude-Code-Session-Id` header (= `metadata.user_id.session_id`);
   Codex/T3 `Session-Id` header or `X-Codex-Turn-Metadata.session_id` (≈ `prompt_cache_key`).
-  Headers only, so aggregate queries never read the multi-GB body column.
-  Gemini/grok/curl have no id; they are grouped by 30-minute gaps as `gap:<client>:<startMs>`.
-  Concurrent Gemini agents rarely leave a 30-minute gap, so today that yields a few very large
-  gap sessions; splitting them by first-message fingerprint would need a body read per row (follow-up).
+  Non-Gemini aggregate queries use headers only, so they never read the multi-GB body column.
+  Gemini (`google-genai-sdk`) has no session header; it is split into stable `gemini:<16-hex>`
+  sessions by hashing the canonical text of the first `contents` item plus `systemInstruction`
+  (isolated to `google-genai-sdk` rows and dropped before window/group stages to stay under the
+  4 GB ClickHouse memory cap). Content-less Gemini rows and `grok`/`curl` still fall back to
+  30-minute gaps as `gap:<client>:<startMs>`, and `get_conversation` accepts both `gemini:*`
+  and `gap:*` ids.
 - **User turn:** a request whose conversation ends with a user message that has text (tool-loop
   follow-ups end in tool results). Deduped per session + prompt text.
 - **Request size:** the `Content-Length` header.

@@ -38,7 +38,24 @@ await call("errors", { limit: 10 });
 await call("t3_activity");
 await call("find_corrections", { limit: 5 });
 await call("compare_models");
-await call("context_waste", { limit: 8 });
+const cw = await call("context_waste", { limit: 8 });
+for (const s of cw.largest_sessions ?? []) {
+  if (String(s.session_id ?? "").startsWith("gap:google-genai-sdk:") && Number(s.requests) > 50) {
+    failures.push(`context_waste: unsplit Gemini gap session ${s.session_id} (${s.requests} requests)`);
+  }
+}
+const gq = await call("query", { sql: "SELECT trace_id FROM proxy_requests WHERE ts >= now() - INTERVAL 30 DAY AND client = 'google-genai-sdk' AND position(request_body, '\"contents\"') > 0 ORDER BY ts DESC LIMIT 1" });
+const gTrace = gq.rows?.[0]?.trace_id;
+if (gTrace) {
+  const gr = await call("get_request", { trace_id: gTrace });
+  if (!/^gemini:[0-9a-f]{16}$/.test(String(gr.session_id ?? ""))) failures.push(`get_request(gemini): want gemini:<16-hex>, got ${gr.session_id}`);
+  else {
+    const gcById = await call("get_conversation", { session_id: gr.session_id, page_size: 5 });
+    const gcByTrace = await call("get_conversation", { trace_id: gTrace, page_size: 5 });
+    if (gcById.session_id !== gr.session_id || Number(gcById.requests) < 1) failures.push(`get_conversation(gemini id): bad result`);
+    if (gcByTrace.session_id !== gr.session_id) failures.push(`get_conversation(gemini trace): session mismatch ${gcByTrace.session_id} vs ${gr.session_id}`);
+  }
+}
 await call("skill_outcomes", { limit: 15 });
 if (!(q.rows?.length <= 200 && String(q.rows?.[0]?.request_body ?? "").includes("…[truncated"))) failures.push("query: rows > 200 or body not cut");
 const bad = await fetch(url, { method: "POST", headers: { "content-type": "application/json", accept: "application/json, text/event-stream" }, body: "{}" });
