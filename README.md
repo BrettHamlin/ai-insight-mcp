@@ -285,7 +285,8 @@ journalctl -u t3-thread-sender -f
 
 ### Updating a sender
 
-Stop the sender, update the checkout, then start it, so the old and new code never run at once.
+Stop the sender, update the checkout (on the Macs, `~/.local/share/ai-insight-mcp`, the `__REPO__`
+in the plist), then start it, so the old and new code never run at once.
 Each step runs only if the one before it succeeded, and the stop also succeeds when the sender is
 already stopped (`launchctl print` exits 113 only for a service that isn't loaded; any other
 failure stops the sequence), so it can be rerun after a failed update. `bootout --wait` returns

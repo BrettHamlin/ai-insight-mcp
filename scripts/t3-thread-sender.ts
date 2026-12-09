@@ -167,19 +167,20 @@ const F_GETFD = 1;
  * which Apple arm64 passes on the stack, so fcntl(fd, F_SETFD, FD_CLOEXEC) through FFI drops it.)
  */
 const FIOCLEX = process.platform === "darwin" ? 0x20006601 : 0x5451;
-let libc: { flock(fd: number, op: number): number; fcntl(fd: number, cmd: number, arg: number): number; ioctl(fd: number, req: number): number } | null = null;
+let libc: { flock(fd: number, op: number): number; fcntl(fd: number, cmd: number): number; ioctl(fd: number, req: number): number } | null = null;
 
-/** flock(2) and fcntl(2) from the C library (the same LOCK_* values on macOS and Linux). */
+/** flock(2), fcntl(2) and ioctl(2) from the C library (the same LOCK_* values on macOS and Linux). */
 function cLib() {
   if (!libc) {
     const lib = dlopen(process.platform === "darwin" ? "/usr/lib/libSystem.B.dylib" : "libc.so.6", {
       flock: { args: [FFIType.i32, FFIType.i32], returns: FFIType.i32 },
-      fcntl: { args: [FFIType.i32, FFIType.i32, FFIType.i32], returns: FFIType.i32 },
+      // Only commands that take no third argument (variadic arguments don't pass through FFI on Apple arm64).
+      fcntl: { args: [FFIType.i32, FFIType.i32], returns: FFIType.i32 },
       ioctl: { args: [FFIType.i32, FFIType.u64], returns: FFIType.i32 },
     });
     libc = {
       flock: (f, o) => lib.symbols.flock(f, o) as number,
-      fcntl: (f, c, a) => lib.symbols.fcntl(f, c, a) as number,
+      fcntl: (f, c) => lib.symbols.fcntl(f, c) as number,
       ioctl: (f, r) => lib.symbols.ioctl(f, BigInt(r)) as number,
     };
   }
@@ -198,14 +199,14 @@ function flock(fd: number, op: number): number {
 export function durableSync(fd: number): number | null {
   fsyncSync(fd);
   if (process.platform !== "darwin") return null;
-  const r = cLib().fcntl(fd, F_FULLFSYNC, 0);
+  const r = cLib().fcntl(fd, F_FULLFSYNC);
   if (r === 0) syncStats.fullFsyncs++;
   return r;
 }
 
 /** A descriptor's fcntl F_GETFD flags (FD_CLOEXEC is bit 1). */
 export function fdFlags(fd: number): number {
-  return cLib().fcntl(fd, F_GETFD, 0);
+  return cLib().fcntl(fd, F_GETFD);
 }
 
 /** Successful F_FULLFSYNC calls in this process (observability and tests). */
@@ -239,8 +240,9 @@ export function acquireLock(lockPath: string): (() => void) & { fd: number } {
   }
   let open = true;
   const release = () => {
-    if (open) closeSync(fd);
-    open = false;
+    if (!open) return;
+    open = false; // before closing, so a failed close is never retried on a reused descriptor
+    closeSync(fd);
   };
   return Object.assign(release, { fd });
 }
