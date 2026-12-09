@@ -168,17 +168,21 @@ and delete their env files once every machine runs the sender below.
 - **Ordering:** requests from one machine are serialized (a per-machine lock around lookup + insert),
   and a request whose `snapshot_at` is older than the newest one already accepted for that machine
   gets `409 {"stale_snapshot":true}`, so a late, older request can't overwrite an acknowledged
-  newer one. "Newest accepted" is `max(snapshot_at)` over the machine's `ok=1` heartbeat rows (read
-  once per process, then cached), so it survives restarts. Each request has a 40 s budget for the
-  lock wait and all ClickHouse calls; the sender's 60 s timeout is above it. Every insert has its
-  own `query_id`. If the connection drops mid-insert (not a clean ClickHouse error), the sender gets
-  `502` at once, but the machine stays locked until `system.processes` no longer lists that query
-  (polled every second, at most 10 minutes, then released with a logged error), so the next
-  request's lookup sees whatever the interrupted insert committed. A 409 also records an ok=0
-  heartbeat with error "stale snapshot".
+  newer one. "Newest accepted" is `max(snapshot_at)` over the machine's heartbeat rows (only
+  applied requests record their snapshot; read once per process, then cached), so it survives
+  restarts. Each request has a 40 s budget that includes waiting for the machine's lock; if it runs
+  out while waiting, the answer is `503 {"busy":true}` with nothing done (the sender backs off). The
+  sender's 60 s timeout is above the budget. Every insert has its own `query_id`. If the connection
+  drops mid-insert (not a clean ClickHouse error), the sender gets `502` at once, but the machine
+  stays locked until `system.processes` no longer lists that query: after a 2 s grace period it
+  needs two zero counts in a row at least 1 s apart (polled every second, at most 10 minutes, then
+  released with a logged error), so the next request's lookup sees whatever the interrupted insert
+  committed. A 409 also records an ok=0 heartbeat with error "stale snapshot". Failure heartbeats
+  (409, 502) are written in the background and never delay the response.
 - **Heartbeats:** every request, including an empty `{"rows": []}`, adds a row to
   `ai.t3_ingest_heartbeats` (rows received/written/scanned, sender version, the sender's last
-  error, `ok`). `200 {"ok":true,"machine","received","written","bumped"}` is sent only after
+  error, `ok`). `ok` is 0 when the server failed the request or when the sender reported an error
+  (its uploads are failing), so freshness shows it. `200 {"ok":true,"machine","received","written","bumped"}` is sent only after
   ClickHouse confirmed the insert; a ClickHouse failure is `502` plus a best-effort `ok=0`
   heartbeat. One JSON log line per request (machine, counts, ms, ok); never tokens or row contents.
 - **Sender** (`scripts/t3-thread-sender.ts`), one per machine, resident: keeps one read-only

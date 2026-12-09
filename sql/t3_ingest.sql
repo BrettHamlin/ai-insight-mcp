@@ -17,8 +17,10 @@ CREATE TABLE IF NOT EXISTS ai.t3_ingest_heartbeats
     sender_version  LowCardinality(String),
     error           String,
     ok              UInt8,
-    -- When the sender read SQLite for this request's rows (epoch for an empty heartbeat). The server
-    -- answers 409 to a request older than max(snapshot_at) over this machine's ok=1 rows.
+    -- When the sender read SQLite for this request's rows; epoch for an empty heartbeat and for any
+    -- request the server did not apply (409, 502). The server answers 409 to a request older than
+    -- max(snapshot_at) over this machine's rows. ok=0 also marks a request that carried a
+    -- sender-reported error, even if it was applied.
     snapshot_at     DateTime64(3, 'UTC') DEFAULT toDateTime64(0, 3, 'UTC')
 )
 ENGINE = MergeTree

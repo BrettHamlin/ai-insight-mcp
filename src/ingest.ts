@@ -25,6 +25,12 @@ const EPOCH = "1970-01-01 00:00:00.000";
 /** After an insert whose outcome is unknown, how often to ask system.processes, and for how long at most. */
 export const DRAIN_POLL_MS = 1_000;
 export const DRAIN_CAP_MS = 10 * 60_000;
+/**
+ * An interrupted INSERT may not be in system.processes yet when the first poll runs: wait this
+ * long after the failure, then require two zero counts in a row at least DRAIN_ZERO_GAP_MS apart.
+ */
+export const DRAIN_GRACE_MS = 2_000;
+export const DRAIN_ZERO_GAP_MS = 1_000;
 
 export interface IngestConfig {
   /** sha256 hex of each ingest token -> the machine it belongs to. */
@@ -33,9 +39,12 @@ export interface IngestConfig {
   fetchFn?: typeof fetch;
   now?: () => number;
   log?: (line: string) => void;
-  /** Overrides for tests: DRAIN_POLL_MS / DRAIN_CAP_MS. */
+  /** Overrides for tests: DRAIN_POLL_MS / DRAIN_CAP_MS / DRAIN_GRACE_MS / DRAIN_ZERO_GAP_MS / INGEST_DEADLINE_MS. */
   drainPollMs?: number;
   drainCapMs?: number;
+  drainGraceMs?: number;
+  drainZeroGapMs?: number;
+  deadlineMs?: number;
 }
 
 /** Parse INGEST_TOKENS_SHA256 (`{"<sha256 hex>": "<machine>"}`). Throws on anything malformed. */
@@ -290,7 +299,10 @@ export async function handleIngest(req: Request, cfg: IngestConfig): Promise<Res
 
   // The machine is the token's, whatever the body says.
   const rows = parsed.rows.map((r) => ({ ...r, machine }));
-  const heartbeat = (written: number, ok: boolean, serverError = ""): HeartbeatRow => ({
+  // accepted: the server applied the request. ok additionally needs no sender-reported error, so
+  // freshness shows a sender whose uploads are failing even when this request succeeded. Only
+  // accepted requests record their snapshot_at (the durable "newest accepted" is its max).
+  const heartbeat = (written: number, accepted: boolean, serverError = ""): HeartbeatRow => ({
     machine,
     seen_at: chTime(new Date(now())),
     rows_received: rows.length,
@@ -298,15 +310,21 @@ export async function handleIngest(req: Request, cfg: IngestConfig): Promise<Res
     rows_scanned: parsed.sender.rows_scanned,
     sender_version: parsed.sender.version,
     error: sanitizeError(serverError === STALE_ERROR ? STALE_ERROR : [parsed.sender.error, serverError].filter(Boolean).join(" | ")),
-    ok: ok ? 1 : 0,
-    snapshot_at: parsed.snapshotAt,
+    ok: accepted && !parsed.sender.error ? 1 : 0,
+    snapshot_at: accepted ? parsed.snapshotAt : EPOCH,
   });
+  // Failure heartbeats never delay the response or hold the lock: written in the background.
+  const failureHeartbeat = (serverError: string) => {
+    chInsert(cfg.writer, "t3_ingest_heartbeats", [heartbeat(0, false, serverError)], fetchFn).catch((e) =>
+      log(JSON.stringify({ route: INGEST_PATH, machine, error: sanitizeError(`failure heartbeat not recorded: ${e instanceof Error ? e.message : String(e)}`, 200) })));
+  };
 
   const st = stateOf(cfg);
-  const deadline = started + INGEST_DEADLINE_MS;
+  const deadlineMs = cfg.deadlineMs ?? INGEST_DEADLINE_MS;
+  const deadline = started + deadlineMs;
   const left = () => {
     const ms = deadline - Date.now();
-    if (ms <= 0) throw new Error(`ingest deadline of ${INGEST_DEADLINE_MS} ms passed`);
+    if (ms <= 0) throw new Error(`ingest deadline of ${deadlineMs} ms passed`);
     return ms;
   };
   const ch = new ClickHouse(cfg.writer, fetchFn);
@@ -316,7 +334,7 @@ export async function handleIngest(req: Request, cfg: IngestConfig): Promise<Res
     // Newest accepted snapshot, read once per machine per process (durable in the heartbeats table).
     if (rows.length && !st.newest.has(machine)) {
       const got = await ch.query(
-        `SELECT max(snapshot_at) AS s FROM t3_ingest_heartbeats WHERE machine = {m:String} AND ok = 1`,
+        `SELECT max(snapshot_at) AS s FROM t3_ingest_heartbeats WHERE machine = {m:String}`,
         { m: machine },
         { timeoutMs: left() },
       );
@@ -324,7 +342,8 @@ export async function handleIngest(req: Request, cfg: IngestConfig): Promise<Res
       st.newest.set(machine, Math.max(ms, st.newest.get(machine) ?? -Infinity));
     }
     // One request per machine at a time: lookup + insert can't interleave with another request's.
-    await withMachineLock(st, machine, async (hold) => {
+    // Waiting for the lock counts against the request budget.
+    await withMachineLock(st, machine, left(), async (hold) => {
       left();
       const snapMs = parseChTime(parsed.snapshotAt);
       if (rows.length && snapMs < (st.newest.get(machine) ?? -Infinity)) {
@@ -347,13 +366,14 @@ export async function handleIngest(req: Request, cfg: IngestConfig): Promise<Res
       if (rows.length) st.newest.set(machine, Math.max(snapMs, st.newest.get(machine) ?? -Infinity));
     });
   } catch (e) {
-    const msg = sanitizeError(`server: ${e instanceof Error ? e.message : String(e)}`, 200);
-    await chInsert(cfg.writer, "t3_ingest_heartbeats", [heartbeat(0, false, msg)], fetchFn).catch(() => {});
+    // The budget ran out while waiting for this machine's lock: nothing was done.
+    if (e instanceof LockBusy) return done(503, { busy: true }, { machine, received: rows.length });
+    failureHeartbeat(sanitizeError(`server: ${e instanceof Error ? e.message : String(e)}`, 200));
     return done(502, { error: "clickhouse write failed; retry later" }, { machine, received: rows.length });
   }
   if (stale) {
     // Recorded so a sender stuck on 409s is visible; the sender's backoff bounds the rate.
-    await chInsert(cfg.writer, "t3_ingest_heartbeats", [heartbeat(0, false, STALE_ERROR)], fetchFn).catch(() => {});
+    failureHeartbeat(STALE_ERROR);
     return done(409, { stale_snapshot: true }, { machine, received: rows.length });
   }
   return done(200, { ok: true, machine, received: rows.length, written: plan.write.length, bumped: plan.bumped }, {
@@ -375,22 +395,31 @@ function stateOf(cfg: IngestConfig): IngestState {
 
 const STALE_ERROR = "stale snapshot";
 
+/** The request's budget ran out while it waited for its machine's lock. */
+class LockBusy extends Error {}
+
 /**
- * Run `fn` after every earlier holder of `machine`'s lock has finished. `fn` may `hold(p)`: the
- * lock then stays taken until `p` settles, while this call itself returns (or throws) at once.
+ * Run `fn` after every earlier holder of `machine`'s lock has finished, waiting at most `waitMs`
+ * (else LockBusy, without running `fn`). `fn` may `hold(p)`: the lock then stays taken until `p`
+ * settles, while this call itself returns (or throws) at once.
  */
-async function withMachineLock(st: IngestState, machine: string, fn: (hold: (p: Promise<void>) => void) => Promise<void>): Promise<void> {
+async function withMachineLock(st: IngestState, machine: string, waitMs: number, fn: (hold: (p: Promise<void>) => void) => Promise<void>): Promise<void> {
   const prev = st.locks.get(machine) ?? Promise.resolve();
   let release!: () => void;
   const mine = new Promise<void>((r) => (release = r));
   const tail = prev.then(() => mine);
   st.locks.set(machine, tail);
-  await prev;
+  // Whoever is last in the chain removes the entry once everything before it has finished.
+  void tail.then(() => { if (st.locks.get(machine) === tail) st.locks.delete(machine); });
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const gotIt = await Promise.race([prev.then(() => true), new Promise<boolean>((r) => (timer = setTimeout(() => r(false), waitMs)))]);
+  clearTimeout(timer);
+  if (!gotIt) {
+    release(); // give up our turn; later requests still wait for `prev` through the chain
+    throw new LockBusy();
+  }
   let held: Promise<void> | null = null;
-  const unlock = () => {
-    release();
-    if (st.locks.get(machine) === tail) st.locks.delete(machine);
-  };
+  const unlock = () => release();
   try {
     await fn((p) => (held = p));
   } finally {
@@ -405,12 +434,19 @@ async function withMachineLock(st: IngestState, machine: string, fn: (hold: (p: 
  */
 async function drainQuery(ch: ClickHouse, queryId: string, machine: string, cfg: IngestConfig, log: (line: string) => void): Promise<void> {
   const pollMs = cfg.drainPollMs ?? DRAIN_POLL_MS;
+  const gapMs = cfg.drainZeroGapMs ?? DRAIN_ZERO_GAP_MS;
   const until = Date.now() + (cfg.drainCapMs ?? DRAIN_CAP_MS);
+  await Bun.sleep(Math.min(cfg.drainGraceMs ?? DRAIN_GRACE_MS, Math.max(0, until - Date.now())));
+  let firstZeroAt: number | null = null; // start of the current run of zero counts
   while (Date.now() < until) {
     try {
       const r = await ch.query(`SELECT count() AS n FROM system.processes WHERE query_id = {id:String}`, { id: queryId }, { timeoutMs: 10_000 });
-      if (Number(r[0]?.n ?? 0) === 0) return;
-    } catch {}
+      if (Number(r[0]?.n ?? 0) !== 0) firstZeroAt = null;
+      else if (firstZeroAt === null) firstZeroAt = Date.now();
+      else if (Date.now() - firstZeroAt >= gapMs) return;
+    } catch {
+      firstZeroAt = null; // an unanswered poll breaks the run
+    }
     await Bun.sleep(pollMs);
   }
   log(JSON.stringify({ route: INGEST_PATH, machine, error: "interrupted insert still running at the cap; machine lock released", query_id: queryId }));

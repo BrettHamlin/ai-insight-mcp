@@ -36,6 +36,12 @@ function fakeClickHouseHttp() {
     dropNextThreadsInsert: false,
     running: new Map<string, Row[]>(),
     failProcesses: 0,
+    /** system.processes answers 0 for this many polls (the query hasn't registered there yet). */
+    hiddenPolls: 0,
+    processPolls: 0,
+    /** ok=0 heartbeat inserts never answer until the test calls the functions in `hung`. */
+    hangFailureHeartbeats: false,
+    hung: [] as (() => void)[],
     insertQueryIds: [] as string[],
     /** Optional hook awaited before a SELECT is answered: "snapshot" (newest accepted) or "lookup" (stored rows). */
     stall: null as ((kind: "snapshot" | "lookup") => Promise<void> | undefined) | null,
@@ -58,6 +64,9 @@ function fakeClickHouseHttp() {
         state.running.set(queryId, rows);
         throw new TypeError("connection reset");
       }
+      if (q === "INSERT INTO t3_ingest_heartbeats FORMAT JSONEachRow" && state.hangFailureHeartbeats && rows.every((r) => r.ok === 0)) {
+        return new Promise<Response>((resolve) => state.hung.push(() => { state.heartbeats.push(...rows); resolve(new Response("", { status: 200 })); }));
+      }
       if (q === "INSERT INTO t3_threads FORMAT JSONEachRow") {
         if (state.failThreadsInsert) return new Response("Code: 241. DB::Exception: Memory limit exceeded", { status: 500 });
         state.threads.push(...rows);
@@ -66,12 +75,17 @@ function fakeClickHouseHttp() {
       } else throw new Error(`unexpected insert: ${q}`);
       return new Response("", { status: 200 });
     }
-    if (body === "SELECT max(snapshot_at) AS s FROM t3_ingest_heartbeats WHERE machine = {m:String} AND ok = 1") {
+    if (body === "SELECT max(snapshot_at) AS s FROM t3_ingest_heartbeats WHERE machine = {m:String}") {
       await state.stall?.("snapshot");
-      const snaps = state.heartbeats.filter((h) => h.machine === u.searchParams.get("param_m") && h.ok === 1).map((h) => String(h.snapshot_at));
+      const snaps = state.heartbeats.filter((h) => h.machine === u.searchParams.get("param_m")).map((h) => String(h.snapshot_at));
       return new Response(JSON.stringify({ s: snaps.length ? snaps.sort().at(-1) : EPOCH }) + "\n", { status: 200 });
     }
     if (body === "SELECT count() AS n FROM system.processes WHERE query_id = {id:String}") {
+      state.processPolls++;
+      if (state.hiddenPolls > 0) {
+        state.hiddenPolls--;
+        return new Response(JSON.stringify({ n: "0" }) + "\n", { status: 200 });
+      }
       if (state.failProcesses > 0) {
         state.failProcesses--;
         return new Response("Code: 497. DB::Exception: not enough privileges", { status: 500 });
@@ -205,11 +219,18 @@ export async function assertIngest(): Promise<void> {
   res = await post(AIR_TOKEN, { rows: [back], sender });
   expect(await res.json()).toEqual({ ok: true, machine: "macbook-air", received: 1, written: 1, bumped: 0 });
 
-  // (d) an empty heartbeat records ok=1; the sender's error is sanitized and tokens redacted.
+  // (d) an empty heartbeat records ok=1. One carrying the sender's error is ok=0 (the sender's
+  // uploads are failing), with the error sanitized and tokens redacted.
   ch.state.heartbeats.length = 0;
+  res = await post(MINI_TOKEN, { rows: [], sender: { version: "test/1", rows_scanned: 7 } });
+  expect(await res.json()).toEqual({ ok: true, machine: "mac-mini", received: 0, written: 0, bumped: 0 });
   res = await post(MINI_TOKEN, { rows: [], sender: { version: "test/1", rows_scanned: 7, error: "HTTP 502\nretry Bearer abc.def" } });
   expect(await res.json()).toEqual({ ok: true, machine: "mac-mini", received: 0, written: 0, bumped: 0 });
-  expect(ch.state.heartbeats).toEqual([{ machine: "mac-mini", seen_at: "2026-12-09 12:30:00.000", rows_received: 0, rows_written: 0, rows_scanned: 7, sender_version: "test/1", error: "HTTP 502 retry Bearer [redacted]", ok: 1, snapshot_at: EPOCH }]);
+  expect(ch.state.heartbeats).toEqual([
+    { machine: "mac-mini", seen_at: "2026-12-09 12:30:00.000", rows_received: 0, rows_written: 0, rows_scanned: 7, sender_version: "test/1", error: "", ok: 1, snapshot_at: EPOCH },
+    { machine: "mac-mini", seen_at: "2026-12-09 12:30:00.000", rows_received: 0, rows_written: 0, rows_scanned: 7, sender_version: "test/1", error: "HTTP 502 retry Bearer [redacted]", ok: 0, snapshot_at: EPOCH },
+  ]);
+  ch.state.heartbeats.splice(0, 1);
   res = await post(MINI_TOKEN, { rows: [], sender: { ...sender, error: "e".repeat(500) } });
   expect(ch.state.heartbeats[1]!.error).toBe("e".repeat(300));
   // ClickHouse failing: 502, and a best-effort heartbeat with ok=0.
@@ -217,7 +238,7 @@ export async function assertIngest(): Promise<void> {
   now = T0 + 1000;
   res = await post(MINI_TOKEN, { rows: [{ ...back, thread_id: "t-new" }], sender });
   expect([res.status, await res.json()]).toEqual([502, { error: "clickhouse write failed; retry later" }]);
-  expect(ch.state.heartbeats[2]).toEqual({ machine: "mac-mini", seen_at: "2026-12-09 12:30:01.000", rows_received: 1, rows_written: 0, rows_scanned: 4, sender_version: "test/1", error: "server: insert into t3_threads failed (HTTP 500, ClickHouse code 241)", ok: 0, snapshot_at: SNAP });
+  expect(ch.state.heartbeats[2]).toEqual({ machine: "mac-mini", seen_at: "2026-12-09 12:30:01.000", rows_received: 1, rows_written: 0, rows_scanned: 4, sender_version: "test/1", error: "server: insert into t3_threads failed (HTTP 500, ClickHouse code 241)", ok: 0, snapshot_at: EPOCH });
   expect(ch.latest("mac-mini", "t-new")).toBe(undefined);
   ch.state.failThreadsInsert = false;
   ch.state.failAll = true; // even the lookup fails: still 502, the heartbeat attempt fails quietly
@@ -250,7 +271,7 @@ export async function assertIngest(): Promise<void> {
   res = await postTo(handlerFor(fresh()), race("A-old", "2026-12-09 12:40:00.000"));
   expect([res.status, await res.json()]).toEqual([409, { stale_snapshot: true }]);
   // R2-02 (a): a 409 leaves an ok=0 "stale snapshot" heartbeat, so a stuck sender is visible.
-  expect(ch.state.heartbeats.at(-1)).toEqual({ machine: "mac-mini", seen_at: "2026-12-09 12:30:01.000", rows_received: 1, rows_written: 0, rows_scanned: 4, sender_version: "test/1", error: "stale snapshot", ok: 0, snapshot_at: "2026-12-09 12:40:00.000" });
+  expect(ch.state.heartbeats.at(-1)).toEqual({ machine: "mac-mini", seen_at: "2026-12-09 12:30:01.000", rows_received: 1, rows_written: 0, rows_scanned: 4, sender_version: "test/1", error: "stale snapshot", ok: 0, snapshot_at: EPOCH });
   // The per-machine lock: C stalls inside the stored-row lookup, D (newer) waits for it, then both apply in order.
   const h2 = handlerFor(fresh());
   res = await postTo(h2, { rows: [], sender }); // warm nothing: heartbeats skip the snapshot lookup
@@ -276,7 +297,7 @@ export async function assertIngest(): Promise<void> {
   // longer runs it. A ("failed", 12:05) drops mid-insert and gets 502 at once; B ("preparing", the
   // T3 retry with an older updated_at, newer snapshot) waits, then sees "failed" and bumps past it.
   const r2 = (status: string, updated_at: string, snapshot_at: string) => ({ rows: [{ ...back, thread_id: "t-r2", status, updated_at }], snapshot_at, sender });
-  const h3 = handlerFor({ ...fresh(), drainPollMs: 5 });
+  const h3 = handlerFor({ ...fresh(), drainPollMs: 5, drainGraceMs: 0, drainZeroGapMs: 10 });
   res = await postTo(h3, r2("preparing", "2026-12-09 12:00:00.000", "2026-12-09 12:50:00.000"));
   expect([res.status, await res.json()]).toEqual([200, { ok: true, machine: "mac-mini", received: 1, written: 1, bumped: 0 }]);
   ch.state.dropNextThreadsInsert = true;
@@ -299,7 +320,7 @@ export async function assertIngest(): Promise<void> {
   expect([ch.state.insertQueryIds.every((id) => /^ingest-[0-9a-f-]{36}$/.test(id)), new Set(ch.state.insertQueryIds).size === ch.state.insertQueryIds.length]).toEqual([true, true]);
   // A query that never leaves system.processes releases the lock at the cap, with a logged error.
   const capLogs: string[] = [];
-  const h4 = handlerFor({ ...fresh(), drainPollMs: 5, drainCapMs: 30, log: (l) => capLogs.push(l) });
+  const h4 = handlerFor({ ...fresh(), drainPollMs: 5, drainCapMs: 30, drainGraceMs: 0, drainZeroGapMs: 10, log: (l) => capLogs.push(l) });
   ch.state.dropNextThreadsInsert = true;
   res = await postTo(h4, r2("capped", "2026-12-09 12:06:00.000", "2026-12-09 12:53:00.000"));
   expect(res.status).toBe(502);
@@ -310,6 +331,61 @@ export async function assertIngest(): Promise<void> {
     { route: "/ingest/t3-threads", machine: "mac-mini", error: "interrupted insert still running at the cap; machine lock released", query_id: stuckId },
   ]);
   ch.state.running.clear();
+
+  // Follow-up 1: right after the failure, system.processes may not list the insert yet. Nothing is
+  // polled during the grace period, and a first 0 (the query appears on the next poll) doesn't release.
+  const h5 = handlerFor({ ...fresh(), drainPollMs: 5, drainGraceMs: 50, drainZeroGapMs: 20 });
+  ch.state.dropNextThreadsInsert = true;
+  ch.state.hiddenPolls = 1;
+  ch.state.processPolls = 0;
+  res = await postTo(h5, r2("hidden", "2026-12-09 12:08:00.000", "2026-12-09 12:55:00.000"));
+  expect(res.status).toBe(502);
+  await Bun.sleep(10);
+  expect(ch.state.processPolls).toBe(0);
+  let bDone3 = false;
+  const pendingB3 = postTo(h5, r2("after-hidden", "2026-12-09 12:09:00.000", "2026-12-09 12:56:00.000")).then((x) => { bDone3 = true; return x; });
+  await Bun.sleep(120);
+  expect([bDone3, ch.state.hiddenPolls]).toEqual([false, 0]);
+  ch.commitRunning();
+  res = await pendingB3;
+  expect([res.status, await res.json()]).toEqual([200, { ok: true, machine: "mac-mini", received: 1, written: 1, bumped: 0 }]);
+  expect(ch.state.threads.filter((r) => r.thread_id === "t-r2").slice(-2).map((r) => [r.status, r.updated_at])).toEqual([
+    ["hidden", "2026-12-09 12:08:00.000"], ["after-hidden", "2026-12-09 12:09:00.000"],
+  ]);
+
+  // Follow-up 2: failure heartbeats are written in the background. With those inserts hanging,
+  // the 409 and the 502 still come straight back.
+  const within = (p: Promise<Response>) => Promise.race([p.then((x) => x.status), Bun.sleep(500).then(() => "timed out")]);
+  const h6 = handlerFor({ ...fresh(), drainPollMs: 5, drainGraceMs: 0, drainZeroGapMs: 10 });
+  ch.state.hangFailureHeartbeats = true;
+  expect(await within(postTo(h6, race("too-old", "2026-12-09 12:00:30.000")))).toBe(409);
+  ch.state.dropNextThreadsInsert = true;
+  expect(await within(postTo(h6, r2("hung", "2026-12-09 12:10:00.000", "2026-12-09 12:57:00.000")))).toBe(502);
+  expect(ch.state.hung.length).toBe(2);
+  ch.commitRunning();
+  ch.state.hangFailureHeartbeats = false;
+  for (const f of ch.state.hung.splice(0)) f();
+  await Bun.sleep(1);
+  expect(ch.state.heartbeats.slice(-2).map((h) => [h.ok, h.error])).toEqual([[0, "stale snapshot"], [0, "server: insert into t3_threads interrupted; outcome unknown"]]);
+
+  // Follow-up 3: waiting for the machine lock counts against the request budget. X holds the lock
+  // (stalled in its lookup); Y's 50 ms budget runs out while waiting: 503 {"busy":true}, nothing done.
+  const h7 = handlerFor({ ...fresh(), deadlineMs: 50 });
+  let releaseX: (() => void) | null = null;
+  ch.state.stall = (kind) => (kind === "lookup" && !releaseX ? new Promise<void>((r) => (releaseX = r)) : undefined);
+  const pendingX = postTo(h7, r2("x", "2026-12-09 12:11:00.000", "2026-12-09 12:58:00.000"));
+  while (!releaseX) await Bun.sleep(1);
+  res = await postTo(h7, r2("y", "2026-12-09 12:12:00.000", "2026-12-09 12:59:00.000"));
+  expect([res.status, await res.json()]).toEqual([503, { busy: true }]);
+  (releaseX as () => void)();
+  res = await pendingX; // X's own budget ran out while it was stalled
+  expect([res.status, await res.json()]).toEqual([502, { error: "clickhouse write failed; retry later" }]);
+  ch.state.stall = null;
+  expect(ch.state.threads.filter((r) => r.thread_id === "t-r2" && (r.status === "x" || r.status === "y")).length).toBe(0);
+  // The lock chain is intact afterwards.
+  res = await postTo(h7, r2("z", "2026-12-09 12:13:00.000", "2026-12-09 13:00:00.000"));
+  expect([res.status, await res.json()]).toEqual([200, { ok: true, machine: "mac-mini", received: 1, written: 1, bumped: 0 }]);
+
   // The sender's timeout is above the server's whole-request deadline.
   expect([FETCH_TIMEOUT_MS, INGEST_DEADLINE_MS]).toEqual([60_000, 40_000]);
 
@@ -512,11 +588,11 @@ export async function assertIngest(): Promise<void> {
     writer.query("UPDATE orchestration_v2_projection_threads SET title = 'Conflict' WHERE thread_id = 't-root'").run();
     const start = now;
     const posts: [number, number, string | null][] = [];
-    const always409 = (async (_input: string | URL | Request, init?: RequestInit) => {
+    const always409 = (async (input: string | URL | Request, init?: RequestInit) => {
       const b = JSON.parse(String(init?.body));
       posts.push([(now - start) / 1000, b.rows.length, b.sender.error ?? null]);
-      // Like the server: only requests with rows are checked against the newest snapshot.
-      if (b.rows.length === 0) return new Response(JSON.stringify({ ok: true, machine: "macbook-air", received: 0, written: 0, bumped: 0 }), { status: 200 });
+      // Uploads are rejected; heartbeats reach the real server (which never 409s an empty request).
+      if (b.rows.length === 0) return handler(new Request(String(input), init));
       return new Response(JSON.stringify({ stale_snapshot: true }), { status: 409 });
     }) as typeof fetch;
     const s8 = new T3Sender(cfg, { fetchFn: always409, now: () => now, log: () => {} });
@@ -531,6 +607,27 @@ export async function assertIngest(): Promise<void> {
       ...upload(0, null), ...upload(10, E), ...upload(30, E), ...upload(70, E), ...upload(150, E),
       [300, 0, E], ...upload(310, E), [600, 0, E], ...upload(610, E), [900, 0, E], ...upload(910, E), [1200, 0, E],
     ]);
+    // Follow-up 4: those error heartbeats land as ok=0 with the error, so freshness reports the
+    // machine as not ok even though each heartbeat request itself succeeded.
+    const at = (sec: number) => formatChTime(start + sec * 1000);
+    expect(ch.state.heartbeats.filter((h) => h.machine === "macbook-air").slice(-4).map((h) => [h.seen_at, h.ok, h.error]))
+      .toEqual([[at(300), 0, E], [at(600), 0, E], [at(900), 0, E], [at(1200), 0, E]]);
+    // ClickHouse's aggregation over the recorded heartbeats (latest row's ok, latest non-empty error).
+    const aggRead = {
+      async query(sql: string) {
+        const beats = ch.state.heartbeats.filter((h) => sql.includes(`'${h.machine}'`));
+        const machines = [...new Set(beats.map((h) => String(h.machine)))].sort();
+        return machines.map((m) => {
+          const mine = beats.filter((h) => h.machine === m);
+          const last = mine.reduce((a, h) => (String(h.seen_at) >= String(a.seen_at) ? h : a));
+          const errs = mine.filter((h) => h.error !== "");
+          const lastErr = errs.length ? errs.reduce((a, h) => (String(h.seen_at) >= String(a.seen_at) ? h : a)) : null;
+          return { machine: m, last_seen_at: last.seen_at, ok: last.ok, last_error: lastErr?.error ?? "", last_error_at: lastErr?.seen_at ?? EPOCH, rows_written_24h: "0" };
+        });
+      },
+    } as unknown as ClickHouse;
+    expect((await ingestFreshness(aggRead, { now, machines: ["macbook-air"], configured: [] })).map((x) => [x.machine, x.last_seen_at, x.ok, x.last_error, x.stale]))
+      .toEqual([["macbook-air", at(1200), false, E, false]]);
     writer.close();
 
     // (g) single-instance lock.
