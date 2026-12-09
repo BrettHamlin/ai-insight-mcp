@@ -285,26 +285,29 @@ journalctl -u t3-thread-sender -f
 
 ### Updating a sender
 
-Stop the sender, update the checkout, then start it, so the old and new code never run at once:
-
-Senders from before the `flock` lock (PR #5) used a pid file at the same path, which the new lock
-doesn't see, so moving from one to the other also deletes `<state>.lock` while the sender is
-stopped (the `rm` lines below; harmless afterwards). Each step runs only if the one before it
-succeeded:
+Stop the sender, update the checkout, then start it, so the old and new code never run at once.
+Each step runs only if the one before it succeeded, and the stop also succeeds when the sender is
+already stopped, so the sequence can be rerun after a failed update:
 
 ```sh
 # macOS
-launchctl bootout gui/$(id -u)/com.ai-insight.t3-thread-sender &&
+L=gui/$(id -u)/com.ai-insight.t3-thread-sender
+{ launchctl bootout $L || ! launchctl print $L >/dev/null 2>&1; } &&
   git -C ~/.local/share/ai-insight-mcp fetch -q &&
   git -C ~/.local/share/ai-insight-mcp checkout -q --detach origin/main &&
-  rm -f ~/.config/ai-insight-mcp/t3-sender-state.json.lock &&
   launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.ai-insight.t3-thread-sender.plist
 # omarchy
 sudo systemctl stop t3-thread-sender &&
   /srv/stack/mcp/app/deploy/deploy.sh main &&
-  rm -f ~/.config/ai-insight-mcp/t3-sender-state.json.lock &&
   sudo systemctl start t3-thread-sender
 ```
+
+**Once, when moving from a PR #5 sender to the `flock` lock:** PR #5 senders used a pid file at
+the same path, which the new lock doesn't see. With the sender stopped (after the stop step, before
+the start step), delete that file: `<STATE_PATH>.lock`, by default
+`~/.config/ai-insight-mcp/t3-sender-state.json.lock` on the Macs and
+`/home/neo/.config/ai-insight-mcp/t3-sender-state.json.lock` on omarchy. Don't delete it in later
+updates: a sender started by hand could still hold the lock on it.
 
 ### Rotating a machine's token
 

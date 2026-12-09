@@ -942,6 +942,7 @@ export async function assertIngest(): Promise<void> {
     expect(sanitize14("open file:///Users/someone/private/notes.db failed")).toBe("open file://notes.db failed");
     // ...and other schemes stay whole too.
     expect(sanitize14("proxy ftp://host/dir/payload refused")).toBe("proxy ftp://host/dir/payload refused");
+    expect(sanitize14("retrying ...https://host/dir/payload")).toBe("retrying ...https://host/dir/payload");
     expect(airBeats().slice(beatsH).map((h) => [h.ok, h.error, h.rows_received])).toEqual([[1, "", 1]]);
     expect(ch.latest("macbook-air", "t-root")!.title).toBe("Restored backup edit");
     // PR #6 round 1: a database that disappears under the open connection logs "missing", not "replaced".

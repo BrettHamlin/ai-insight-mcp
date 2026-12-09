@@ -420,7 +420,7 @@ export class T3Sender {
     // URLs first, whole, so no path substitution below can reach into one. (A file:// URL is a
     // local path and is cleaned like one.)
     return msg
-      .split(/((?<![a-z0-9+.-])(?!file:)[a-z][a-z0-9+.-]*:\/\/\S+)/i)
+      .split(/((?<![a-z0-9])(?!file:)[a-z][a-z0-9+.-]*:\/\/\S+)/i)
       .map((part, i) => (i % 2 ? part : this.sanitizePaths(part)))
       .join("");
   }
