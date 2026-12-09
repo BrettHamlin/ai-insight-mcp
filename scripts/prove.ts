@@ -48,15 +48,22 @@ const cwWin = await call("context_waste", { ...WIN, limit: 30 });
 if (!Array.isArray(cwWin.largest_sessions)) failures.push("context_waste: largest_sessions missing");
 const gemSessions = (cwWin.largest_sessions ?? []).filter((x: any) => String(x.session_id).startsWith("gemini:"));
 if (!gemSessions.length) failures.push("context_waste: no gemini:* sessions in the fixed window");
+// Gap sessions may only hold rows that have no fingerprint: an unsplit Gemini blob fails here.
+const unfp = await call("query", { sql: `SELECT count() n FROM proxy_requests WHERE ${winSql} AND client = 'google-genai-sdk' AND gemini_sid = '' AND ${SESSION_EXPR} = ''` });
+const unfpN = Number(unfp.rows?.[0]?.n);
+for (const x of (cwWin.largest_sessions ?? []).filter((x: any) => String(x.session_id).startsWith("gap:google-genai-sdk:"))) {
+  if (Number(x.requests) > unfpN) failures.push(`context_waste ${x.session_id}: ${x.requests} requests, but only ${unfpN} unfingerprinted Gemini rows exist in the window`);
+}
 for (const x of gemSessions) {
   const ind = await call("query", { sql: `SELECT count() n FROM proxy_requests WHERE ${winSql} AND client = 'google-genai-sdk' AND gemini_sid = '${x.session_id}' AND ${SESSION_EXPR} = ''` });
   if (Number(ind.rows?.[0]?.n) !== Number(x.requests)) failures.push(`context_waste ${x.session_id}: requests ${x.requests}, independent count ${ind.rows?.[0]?.n}`);
 }
-// Required live Gemini lookup on a session idle for 10+ minutes (its count can't change mid-proof).
-const gq = await call("query", { sql: `SELECT gemini_sid, count() AS n, argMax(trace_id, (NOT is_error, ts)) AS latest FROM proxy_requests WHERE client = 'google-genai-sdk' AND gemini_sid != '' AND ${SESSION_EXPR} = '' AND ts >= now() - INTERVAL 30 DAY GROUP BY gemini_sid HAVING max(ts) < now() - INTERVAL 10 MINUTE AND min(ts) >= now() - INTERVAL 30 DAY ORDER BY max(ts) DESC LIMIT 1` });
+// Required live Gemini lookup on a session idle for 6+ hours, counted over all time (no ts filter),
+// exactly like the lookup, so its count can't change mid-proof or differ by window.
+const gq = await call("query", { sql: `SELECT gemini_sid, count() AS n, argMax(trace_id, (NOT is_error, ts)) AS latest FROM proxy_requests WHERE client = 'google-genai-sdk' AND gemini_sid != '' AND ${SESSION_EXPR} = '' GROUP BY gemini_sid HAVING max(ts) < now() - INTERVAL 6 HOUR ORDER BY max(ts) DESC LIMIT 1` });
 const gSid = String(gq.rows?.[0]?.gemini_sid ?? "");
 const gTrace = String(gq.rows?.[0]?.latest ?? "");
-if (!gTrace || !/^gemini:[0-9a-f]{16}$/.test(gSid)) failures.push("gemini: no fingerprinted, idle google-genai-sdk session in the last 30 days");
+if (!gTrace || !/^gemini:[0-9a-f]{16}$/.test(gSid)) failures.push("gemini: no fingerprinted google-genai-sdk session idle for 6+ hours");
 else {
   const want = Number(gq.rows?.[0]?.n);
   const gr = await call("get_request", { trace_id: gTrace });

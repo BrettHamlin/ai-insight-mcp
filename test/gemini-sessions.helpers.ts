@@ -98,6 +98,10 @@ export function assertGeminiSessions(): void {
   const rawItem = { role: "user", parts: [{ functionResponse: { name: "f", response: { value: "ab" } } }] };
   const lookalike = JSON.stringify({ contents: [{ role: "user", parts: [{ text: `raw:${JSON.stringify(rawItem)}` }] }] });
   expect(geminiSessionId(lookalike)).not.toBe(geminiSessionId(fnB));
+  // A first turn mixing text with an image hashes the whole item: same question, different image => different id.
+  const mixA = JSON.stringify({ contents: [{ role: "user", parts: [{ text: "What is this?" }, { inlineData: { mimeType: "image/png", data: "AAAA" } }] }] });
+  const mixB = JSON.stringify({ contents: [{ role: "user", parts: [{ text: "What is this?" }, { inlineData: { mimeType: "image/png", data: "BBBB" } }] }] });
+  expect(geminiSessionId(mixA)).not.toBe(geminiSessionId(mixB));
   // contents that is not an array never gets a fingerprint.
   expect(geminiSessionId(JSON.stringify({ contents: { unexpected: { parts: [{ text: "hello" }] } } }))).toBe("");
 

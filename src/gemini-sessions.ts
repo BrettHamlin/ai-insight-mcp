@@ -48,11 +48,12 @@ export function geminiSysRawExpr(bodyCol = "request_body"): string {
  */
 export function geminiSessionFromPartsExpr(firstRawExpr: string, sysRawExpr: string): string {
   const firstText = `trimBoth(arrayStringConcat(arrayMap(p -> JSONExtractString(p, 'text'), JSONExtractArrayRaw(${firstRawExpr}, 'parts')), '\\n'), ' \\t\\n\\r')`;
-  // Text first turns hash their text; other first turns (images, function responses) hash the
-  // full raw JSON item with ASCII whitespace removed. No truncation: computed once per row at insert.
-  // Domain-separated: 'text:' + sha(text) or 'raw:' + sha(raw item as sent). Both are fixed-format
-  // hex, so a text turn can never collide with a raw item.
-  const firstKey = `if(${firstText} != '', 'text:' || lower(hex(SHA256(${firstText}))), 'raw:' || lower(hex(SHA256(${firstRawExpr}))))`;
+  // A first turn whose parts are ALL text hashes its text ('text:' + sha(text)), so formatting of
+  // the JSON doesn't matter. Any other first turn (images, function responses, or text mixed with
+  // them) hashes the full raw item as sent ('raw:' + sha(raw)), so every part counts. Both keys are
+  // fixed-format hex, so the two domains can't collide. Computed once per row at insert.
+  const allText = `(notEmpty(JSONExtractArrayRaw(${firstRawExpr}, 'parts')) AND arrayAll(p -> JSONType(p, 'text') = 'String', JSONExtractArrayRaw(${firstRawExpr}, 'parts')))`;
+  const firstKey = `if(${allText} AND ${firstText} != '', 'text:' || lower(hex(SHA256(${firstText}))), 'raw:' || lower(hex(SHA256(${firstRawExpr}))))`;
   const sysText = `trimBoth(multiIf(
     ${sysRawExpr} = '', '',
     startsWith(${sysRawExpr}, '"'), JSONExtractString('{"v":' || ${sysRawExpr} || '}', 'v'),
@@ -146,7 +147,10 @@ export function geminiSessionId(requestBody: string): string {
   if (!j || typeof j !== "object" || !Array.isArray(j.contents) || j.contents.length === 0) return "";
   const first = j.contents[0];
   if (first === null || (typeof first === "object" && !Array.isArray(first) && Object.keys(first).length === 0)) return "";
-  let firstKey = trimAscii(partsText(first));
+  const parts = first && typeof first === "object" ? (first as { parts?: unknown }).parts : undefined;
+  const allText = Array.isArray(parts) && parts.length > 0
+    && parts.every((p) => p && typeof p === "object" && typeof (p as { text?: unknown }).text === "string");
+  let firstKey = allText ? trimAscii(partsText(first)) : "";
   // Non-text first turns: SQL hashes the raw item exactly as sent. JSON.stringify matches it for
   // SDK-built (minified) requests; production reads the stored gemini_sid column, so this mirror
   // only needs to be exact for text turns.
