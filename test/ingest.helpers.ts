@@ -4,7 +4,7 @@ import { expect } from "bun:test";
 import { Database } from "bun:sqlite";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync, chmodSync } from "node:fs";
+import { copyFileSync, existsSync, fstatSync, fsyncSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync, chmodSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { ClickHouse, type Row } from "../src/ch.ts";
@@ -14,7 +14,7 @@ import { KNOWN_MACHINES, formatChTime, type T3ThreadRow } from "../src/t3-thread
 import { threadTreeTool } from "../src/thread-tree.ts";
 import { TOOLS } from "../src/tools.ts";
 import { KNOWN_MACHINES as SHIP_KNOWN_MACHINES, extractThreadsFromDb, resolveEnvironmentId, shipMachine } from "../scripts/ship-t3-threads.ts";
-import { FETCH_TIMEOUT_MS, SERVER_ASSIGNED_MACHINE, T3Sender, acquireLock, processStart, readState, rowHash, type SenderConfig } from "../scripts/t3-thread-sender.ts";
+import { FETCH_TIMEOUT_MS, SERVER_ASSIGNED_MACHINE, T3Sender, acquireLock, readState, rowHash, writeStateAtomic, type SenderConfig } from "../scripts/t3-thread-sender.ts";
 import { buildFixtureSqlite } from "./thread-tree.helpers.ts";
 
 const sha = (s: string) => createHash("sha256").update(s).digest("hex");
@@ -909,7 +909,8 @@ export async function assertIngest(): Promise<void> {
     // R6-01: T3 restores a backup over statev2.sqlite (a new file renamed over the path). The
     // sender's old connection still reads the old file; the next poll sees the new dev:ino,
     // reopens, syncs on the new connection, uploads the restored file's edit, and records ok=1.
-    const s14 = new T3Sender(cfg2, { fetchFn: toHandler, now: () => now, log: () => {} });
+    const logs14: string[] = [];
+    const s14 = new T3Sender(cfg2, { fetchFn: toHandler, now: () => now, log: (l) => logs14.push(l) });
     now += 10_000;
     expect(await s14.tick()).toBe("sync");
     now += 10_000;
@@ -929,9 +930,23 @@ export async function assertIngest(): Promise<void> {
     now += 10_000;
     expect(await s14.tick()).toBe("sync");
     expect(reqH).toEqual([["t-root=Restored backup edit"]]);
+    // Round 7 F7: the reopen is logged once.
+    expect(logs14.map((l) => JSON.parse(l)).filter((l) => l.event === "reopen")).toEqual([{ event: "reopen", reason: "database file replaced or rewritten" }]);
+    // Round 7 F5: error cleanup reduces paths to file names but leaves a URL whole.
+    const sanitize14 = (m: string) => (s14 as unknown as { sanitize(m: string): string }).sanitize(m);
+    expect(sanitize14("fetch http://omarchy:8687/ingest/t3-threads failed; see /var/tmp/run/log.txt")).toBe("fetch http://omarchy:8687/ingest/t3-threads failed; see log.txt");
     expect(airBeats().slice(beatsH).map((h) => [h.ok, h.error, h.rows_received])).toEqual([[1, "", 1]]);
     expect(ch.latest("macbook-air", "t-root")!.title).toBe("Restored backup edit");
     s14.close();
+
+    // Round 7 F4: the state file is fsynced, renamed into place, and then its directory is fsynced.
+    const synced: string[] = [];
+    const durablePath = join(dir, "durable-state.json");
+    writeStateAtomic(durablePath, { hashes: new Map([["t-1", "h1"]]), pending: new Set(["t-1"]) }, (fd) => {
+      synced.push(`${fstatSync(fd).isDirectory() ? "dir" : "file"} ${existsSync(durablePath)}`);
+      fsyncSync(fd);
+    });
+    expect([synced, readState(durablePath)]).toEqual([["file false", "dir true"], { hashes: new Map([["t-1", "h1"]]), pending: new Set(["t-1"]) }]);
 
     // Nit 1: an empty or invalid state file (unclean shutdown) is read as empty with one warning,
     // instead of crash-looping; the next sync resends everything and rewrites it as valid JSON.
@@ -1071,73 +1086,47 @@ export async function assertIngest(): Promise<void> {
     walDb.close();
     writer.close();
 
-    // (g) single-instance lock.
+    // (g) single-instance lock: an exclusive flock held on an open descriptor for the sender's life.
     const lockPath = `${cfg.statePath}.lock`;
+    const senderModule = join(import.meta.dir, "..", "scripts", "t3-thread-sender.ts");
     const release = acquireLock(lockPath);
+    expect(readFileSync(lockPath, "utf8")).toBe(String(process.pid));
     expect(() => acquireLock(lockPath)).toThrow(`another t3-thread-sender is running (pid ${process.pid}, lock ${lockPath})`);
     const envPath = join(dir, "t3-sender.env");
     writeFileSync(envPath, `INGEST_URL=http://127.0.0.1:9/ingest/t3-threads\nINGEST_TOKEN=${AIR_TOKEN}\nT3_DB_PATH=${dbPath}\nSTATE_PATH=${cfg.statePath}\n`);
     chmodSync(envPath, 0o600);
-    const second = spawnSync(process.execPath, [join(import.meta.dir, "..", "scripts", "t3-thread-sender.ts"), "--config", envPath, "--once"], { encoding: "utf8", env: { PATH: process.env.PATH ?? "", HOME: dir } });
+    const second = spawnSync(process.execPath, [senderModule, "--config", envPath, "--once"], { encoding: "utf8", env: { PATH: process.env.PATH ?? "", HOME: dir } });
     expect([second.status, second.stderr]).toEqual([1, `another t3-thread-sender is running (pid ${process.pid}, lock ${lockPath})\n`]);
     release();
-    expect(existsSync(lockPath)).toBe(false);
-    // A lock left by a dead process is taken over; the lock records our pid and start time.
-    const myStart = processStart(process.pid) ?? "";
-    expect(/^\w{3} \w{3} \d{1,2} \d{2}:\d{2}:\d{2} \d{4}$/.test(myStart)).toBe(true);
-    const dead = spawnSync("/usr/bin/true");
-    writeFileSync(lockPath, `${dead.pid} ${myStart}`);
-    const release2 = acquireLock(lockPath);
-    expect(readFileSync(lockPath, "utf8")).toBe(`${process.pid} ${myStart}`);
-    release2();
-    // R6-02: after a reboot the recorded pid can belong to an unrelated live process. A live pid
-    // with a different start time is taken over; a live pid with the matching start time is held.
-    writeFileSync(lockPath, `${process.pid} Thu Jan 1 00:00:00 1970`);
-    const release3 = acquireLock(lockPath);
-    expect(readFileSync(lockPath, "utf8")).toBe(`${process.pid} ${myStart}`);
-    expect(() => acquireLock(lockPath)).toThrow(`another t3-thread-sender is running (pid ${process.pid}, lock ${lockPath})`);
-    release3();
-    writeFileSync(lockPath, String(process.pid)); // an old-format lock without a start time
-    const release4 = acquireLock(lockPath);
-    release4();
-    // Follow-up 2: a second sender starting at the instant the lock file appears finds it complete
-    // (pid and start time, linked into place) and is refused; no temp file is left behind.
-    const raced: string[] = [];
-    const release5 = acquireLock(lockPath, {
-      afterCreate: () => {
-        if (raced.length) return;
-        try {
-          acquireLock(lockPath);
-          raced.push("acquired");
-        } catch (e) {
-          raced.push((e as Error).message);
-        }
-      },
-    });
-    expect([raced, readFileSync(lockPath, "utf8")]).toEqual([[`another t3-thread-sender is running (pid ${process.pid}, lock ${lockPath})`], `${process.pid} ${myStart}`]);
-    release5();
-    expect(readdirSync(dirname(lockPath)).filter((f) => f.endsWith(".tmp"))).toEqual([]);
-    // Follow-up 3: ps always runs as /bin/ps under TZ=UTC, LC_ALL=C, so our own time zone can't
-    // change the recorded start time. If ps can't run at all, a live pid holds the lock (logged).
-    // A stand-in ps that prints the TZ and locale it was run with.
-    const fakePs = join(dir, "fake-ps");
-    writeFileSync(fakePs, '#!/bin/sh\necho "TZ=$TZ LC_ALL=$LC_ALL"\n');
-    chmodSync(fakePs, 0o755);
-    expect(processStart(process.pid, fakePs)).toBe("TZ=UTC LC_ALL=C");
-    // By default it is /bin/ps, never whatever "ps" comes first on PATH.
-    const fakeBin = join(dir, "fake-bin");
-    mkdirSync(fakeBin);
-    writeFileSync(join(fakeBin, "ps"), "#!/bin/sh\necho FAKE\n");
-    chmodSync(join(fakeBin, "ps"), 0o755);
-    const senderModule = join(import.meta.dir, "..", "scripts", "t3-thread-sender.ts");
-    const viaPath = spawnSync(process.execPath, ["-e", `import { processStart } from ${JSON.stringify(senderModule)}; console.log(processStart(process.pid))`], { encoding: "utf8", env: { PATH: `${fakeBin}:${process.env.PATH ?? ""}`, HOME: dir } });
-    expect(/^\w{3} \w{3} \d{1,2} \d{2}:\d{2}:\d{2} \d{4}\n$/.test(viaPath.stdout)).toBe(true);
-    expect(processStart(process.pid, "/nonexistent/ps")).toBe(null);
-    writeFileSync(lockPath, `${process.pid} Thu Jan 1 00:00:00 1970`);
-    const lockLogs: string[] = [];
-    expect(() => acquireLock(lockPath, { psPath: "/nonexistent/ps", log: (l) => lockLogs.push(l) })).toThrow(`another t3-thread-sender is running (pid ${process.pid}, lock ${lockPath})`);
-    expect(lockLogs.map((l) => JSON.parse(l))).toEqual([{ event: "warning", error: `cannot run ps to check the lock owner's start time; treating live pid ${process.pid} as holding the lock` }]);
-    rmSync(lockPath);
+    // Released: the file stays (it is never unlinked), and the next sender takes the lock.
+    acquireLock(lockPath)();
+    // R6-02, Round 7 F2: whatever a dead sender left in the file (its pid, a pid now reused by a live
+    // process after a reboot, an empty or old-format start time) holds nothing; only the kernel lock counts.
+    const deadPid = spawnSync("/usr/bin/true").pid;
+    for (const leftover of [String(deadPid), String(process.pid), "", `${process.pid} Thu Jan 1 00:00:00 1970`, `${process.pid} `]) {
+      writeFileSync(lockPath, leftover);
+      const r = acquireLock(lockPath);
+      expect([leftover, readFileSync(lockPath, "utf8")]).toEqual([leftover, String(process.pid)]);
+      r();
+    }
+    // A sender holding the lock keeps it from everyone; killed with SIGKILL (no cleanup), it leaves
+    // no lock behind.
+    const holderSrc = (tag: string, holdMs: number) =>
+      `import { acquireLock } from ${JSON.stringify(senderModule)};` +
+      `try { acquireLock(${JSON.stringify(lockPath)}); console.log("won ${tag}"); } catch (e) { console.log("refused ${tag}"); }` +
+      `setTimeout(() => process.exit(0), ${holdMs});`;
+    const holder = Bun.spawn([process.execPath, "-e", holderSrc("h", 60_000)], { stdout: "pipe" });
+    const holderReader = holder.stdout.getReader();
+    expect(new TextDecoder().decode((await holderReader.read()).value)).toBe("won h\n");
+    expect(() => acquireLock(lockPath)).toThrow(`another t3-thread-sender is running (pid ${holder.pid}, lock ${lockPath})`);
+    holder.kill(9);
+    expect(await holder.exited).toBe(137);
+    acquireLock(lockPath)();
+    // Round 7 F1: two senders starting together over a stale lock file: exactly one wins.
+    writeFileSync(lockPath, String(deadPid));
+    const racers = ["a", "b"].map((tag) => Bun.spawn([process.execPath, "-e", holderSrc(tag, 3_000)], { stdout: "pipe" }));
+    const raceOut = await Promise.all(racers.map(async (p) => (await new Response(p.stdout).text()).trim().split(" ")[0]));
+    expect(raceOut.sort()).toEqual(["refused", "won"]);
 
     // (h) the backfill shipper refuses a real ship without an explicit known machine.
     const known = "macbook-air, mac-mini, omarchy, karens-mac";

@@ -209,10 +209,14 @@ and delete their env files once every machine runs the sender below.
   database missing or unreadable, a failing `data_version` poll or extraction) are sync failures:
   an error heartbeat at once (file name only), the upload backoff, error heartbeats every
   `HEARTBEAT_SECONDS`, and a retry on the next poll as soon as a missing database appears. Before
-  each poll the sender checks the database file's identity (dev + inode): if T3 replaced it (a
-  restored backup), or after any poll or extraction error, it reopens the connection and syncs. A successful sync clears it, and if that sync uploaded
-  nothing it sends a clean heartbeat at once, so freshness turns ok within one poll. 60 s request timeout, single-instance lock file (pid plus that process's start time, so a pid reused after
-  a reboot doesn't block startup) (`<state>.lock`), clean exit on SIGTERM/SIGINT, one log line
+  each poll the sender checks the database file's identity (dev, inode, size and mtime, so a file
+  copied over in place counts too): if T3 replaced or rewrote it (a restored backup), it logs a
+  `reopen` line, and after that or any poll or extraction error it reopens the connection and
+  syncs. A WAL checkpoint also moves the mtime, which costs one extra local scan; unchanged rows
+  aren't uploaded. A successful sync clears it, and if that sync uploaded
+  nothing it sends a clean heartbeat at once, so freshness turns ok within one poll. 60 s request timeout, single-instance lock (an exclusive `flock` on `<state>.lock`,
+  which the kernel releases whenever the process exits, so a crash or reboot never leaves a stale
+  lock), state written with fsync of both the file and its directory, clean exit on SIGTERM/SIGINT, one log line
   per sync. `--once` runs one sync plus a heartbeat and exits; `--dry-run` prints counts only.
   The sender has no machine label and no ClickHouse password; rows are extracted with the
   placeholder machine `server-assigned`, which the server replaces.
