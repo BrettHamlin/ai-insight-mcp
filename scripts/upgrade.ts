@@ -265,7 +265,7 @@ async function main(): Promise<void> {
         }
       }
     }
-    const restartStatus = summary.restarts.some((r) => r.status === "needs_manual") ? "warning" : args.dryRun ? "planned" : "ok";
+    const restartStatus = summary.restarts.some((r) => r.status === "needs_manual") ? "warning" : args.dryRun ? "planned" : !args.restart ? "skipped" : "ok";
     summary.steps.push({ step, status: restarts.length ? restartStatus : "skipped" });
 
     // 4. Health: the MCP server answers on its port.
