@@ -181,6 +181,9 @@ async function main(): Promise<void> {
     if (summary.to === null) summary.to = head();
     if (summary.from === null) summary.from = summary.to;
     summary.code_changed = summary.from !== summary.to;
+    if (!args.fetch && process.env.AI_INSIGHT_UPGRADE_FROM && summary.code_changed) {
+      summary.steps.push({ step: "update code", status: "ok", detail: `${summary.from.slice(0, 7)} -> ${summary.to.slice(0, 7)}` });
+    }
 
     // 2. Schema: apply what ai.schema_migrations doesn't have yet.
     step = "migrations";
@@ -262,7 +265,8 @@ async function main(): Promise<void> {
         }
       }
     }
-    summary.steps.push({ step, status: restarts.length ? (args.dryRun ? "planned" : "ok") : "skipped" });
+    const restartStatus = summary.restarts.some((r) => r.status === "needs_manual") ? "warning" : args.dryRun ? "planned" : "ok";
+    summary.steps.push({ step, status: restarts.length ? restartStatus : "skipped" });
 
     // 4. Health: the MCP server answers on its port.
     step = "health";
