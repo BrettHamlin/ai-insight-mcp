@@ -3,6 +3,7 @@ import { PROXY_USAGE_COLS, PROXY_USAGE_COLS_READY_MARKER } from "../src/proxy-us
 import {
   MIGRATIONS,
   backfillMarkersReady,
+  healthHost,
   migrationKey,
   parseAppliedTsv,
   parseEnvFile,
@@ -18,7 +19,7 @@ export function assertUpgradePlan(): void {
 
   // Fresh install: everything applies, in README order.
   expect(
-    planMigrations({ migrations: MIGRATIONS, sha256ByName: shas, applied: new Set(), backfillMarkersReady: false, skipBackfill: false }).map(
+    planMigrations({ migrations: MIGRATIONS, sha256ByName: shas, applied: new Set(), existingColumns: new Set(), backfillMarkersReady: false, skipBackfill: false }).map(
       (m) => [m.name, m.action],
     ),
   ).toEqual([
@@ -34,7 +35,7 @@ export function assertUpgradePlan(): void {
   const applied = new Set(MIGRATIONS.filter((m) => m.name !== "proxy_usage_cols").map((m) => migrationKey(m.name, shas.get(m.name) as string)));
   applied.delete(migrationKey("proxy_usage_cols_backfill", "sha5"));
   expect(
-    planMigrations({ migrations: MIGRATIONS, sha256ByName: shas, applied, backfillMarkersReady: true, skipBackfill: false }).map((m) => [m.name, m.action]),
+    planMigrations({ migrations: MIGRATIONS, sha256ByName: shas, applied, existingColumns: new Set(["gemini_sid"]), backfillMarkersReady: true, skipBackfill: false }).map((m) => [m.name, m.action]),
   ).toEqual([
     ["bootstrap", "skip_applied"],
     ["t3_threads", "skip_applied"],
@@ -46,8 +47,26 @@ export function assertUpgradePlan(): void {
 
   // --skip-backfill only affects the backfill, and only when it isn't already applied or ready.
   expect(
-    planMigrations({ migrations: MIGRATIONS, sha256ByName: shas, applied: new Set(), backfillMarkersReady: false, skipBackfill: true }).map((m) => m.action),
+    planMigrations({ migrations: MIGRATIONS, sha256ByName: shas, applied: new Set(), existingColumns: new Set(), backfillMarkersReady: false, skipBackfill: true }).map((m) => m.action),
   ).toEqual(["apply", "apply", "apply", "apply", "apply", "skip_backfill"]);
+
+  // First upgrade of an install that already has gemini_sid: record it instead of re-materializing every part;
+  // a later content change (some gemini_sid version already recorded) applies normally.
+  expect(
+    planMigrations({ migrations: MIGRATIONS, sha256ByName: shas, applied: new Set(), existingColumns: new Set(["gemini_sid"]), backfillMarkersReady: false, skipBackfill: false }).map(
+      (m) => m.action,
+    ),
+  ).toEqual(["apply", "apply", "apply", "record_baseline", "apply", "apply"]);
+  expect(
+    planMigrations({
+      migrations: MIGRATIONS,
+      sha256ByName: shas,
+      applied: new Set([migrationKey("gemini_sid", "old-sha")]),
+      existingColumns: new Set(["gemini_sid"]),
+      backfillMarkersReady: false,
+      skipBackfill: false,
+    }).map((m) => m.action),
+  ).toEqual(["apply", "apply", "apply", "apply", "apply", "apply"]);
 
   // Readiness marker must be on every proxy usage column.
   const ready = PROXY_USAGE_COLS.map((name) => ({ name, comment: PROXY_USAGE_COLS_READY_MARKER }));
@@ -86,7 +105,19 @@ export function assertUpgradePlan(): void {
     { service: "ai-insight-mcp", command: ["sudo", "-n", "systemctl", "restart", "ai-insight-mcp"] },
   ]);
 
-  expect(parseUpgradeArgs([])).toEqual({ ref: "main", fetch: true, restart: true, skipBackfill: false, dryRun: false, json: false });
+  expect(planRestarts({ platform: "linux", uid: 0, codeChanged: true, installed: new Set(["t3-thread-sender"]) })).toEqual([
+    { service: "t3-thread-sender", command: ["systemctl", "restart", "t3-thread-sender"] },
+  ]);
+
+  expect([healthHost(undefined), healthHost("0.0.0.0"), healthHost("::"), healthHost("10.0.0.5"), healthHost("fd00::1")]).toEqual([
+    "127.0.0.1",
+    "127.0.0.1",
+    "127.0.0.1",
+    "10.0.0.5",
+    "[fd00::1]",
+  ]);
+
+  expect(parseUpgradeArgs([])).toEqual({ ref: "main", fetch: true, restart: true, skipBackfill: false, dryRun: false, json: false, force: false });
   expect(parseUpgradeArgs(["--ref", "v2", "--no-fetch", "--no-restart", "--skip-backfill", "--dry-run", "--json"])).toEqual({
     ref: "v2",
     fetch: false,
@@ -94,7 +125,9 @@ export function assertUpgradePlan(): void {
     skipBackfill: true,
     dryRun: true,
     json: true,
+    force: false,
   });
+  expect(parseUpgradeArgs(["--force"]).force).toBe(true);
   expect(() => parseUpgradeArgs(["--ref"])).toThrow("--ref needs a branch or tag");
   expect(() => parseUpgradeArgs(["--bogus"])).toThrow("unknown argument: --bogus");
 }

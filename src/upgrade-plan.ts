@@ -10,6 +10,11 @@ export interface Migration {
   /** Path relative to the repo root. */
   readonly file: string;
   readonly kind: MigrationKind;
+  /**
+   * For a file whose last statement rewrites every part (MATERIALIZE COLUMN): on an install that never
+   * recorded this migration but already has this column on ai.proxy_requests, record it without running.
+   */
+  readonly baselineColumn?: string;
 }
 
 /**
@@ -20,7 +25,7 @@ export const MIGRATIONS: readonly Migration[] = [
   { name: "bootstrap", file: "sql/bootstrap.sql", kind: "ddl" },
   { name: "t3_threads", file: "sql/t3_threads.sql", kind: "ddl" },
   { name: "t3_ingest", file: "sql/t3_ingest.sql", kind: "ddl" },
-  { name: "gemini_sid", file: "sql/gemini_sid.sql", kind: "ddl" },
+  { name: "gemini_sid", file: "sql/gemini_sid.sql", kind: "ddl", baselineColumn: "gemini_sid" },
   { name: "proxy_usage_cols", file: "sql/proxy_usage_cols.sql", kind: "ddl" },
   { name: "proxy_usage_cols_backfill", file: "sql/proxy_usage_cols_backfill.sql", kind: "backfill" },
 ];
@@ -38,6 +43,7 @@ export type MigrationAction =
   | "apply" // run the file, then record it
   | "skip_applied" // this exact content is already recorded
   | "record_ready" // backfill whose columns already carry the current readiness marker: record without running
+  | "record_baseline" // first upgrade of an install that already has the file's column: record without rewriting every part
   | "skip_backfill"; // --skip-backfill: leave it for a later run
 
 export interface PlannedMigration {
@@ -55,14 +61,19 @@ export function planMigrations(input: {
   readonly migrations: readonly Migration[];
   readonly sha256ByName: ReadonlyMap<string, string>;
   readonly applied: ReadonlySet<string>;
+  readonly existingColumns: ReadonlySet<string>;
   readonly backfillMarkersReady: boolean;
   readonly skipBackfill: boolean;
 }): PlannedMigration[] {
+  const appliedNames = new Set([...input.applied].map((k) => k.slice(0, k.lastIndexOf(":"))));
   return input.migrations.map((m) => {
     const sha256 = input.sha256ByName.get(m.name);
     if (sha256 === undefined) throw new Error(`no sha256 for migration ${m.name}`);
     const base = { name: m.name, file: m.file, sha256 };
     if (input.applied.has(migrationKey(m.name, sha256))) return { ...base, action: "skip_applied" };
+    if (m.baselineColumn && !appliedNames.has(m.name) && input.existingColumns.has(m.baselineColumn)) {
+      return { ...base, action: "record_baseline" };
+    }
     if (m.kind === "backfill") {
       if (input.backfillMarkersReady) return { ...base, action: "record_ready" };
       if (input.skipBackfill) return { ...base, action: "skip_backfill" };
@@ -143,8 +154,8 @@ export interface RestartStep {
 }
 
 /**
- * Services to restart after the code changed: only the ones installed on this machine
- * (launchd labels loaded in the user's GUI domain, or active systemd units).
+ * Services to restart: only the ones installed on this machine (launchd agents with a plist or loaded in
+ * the user's GUI domain; systemd units that exist), when the code changed or an earlier restart is pending.
  */
 export function planRestarts(input: {
   readonly platform: string;
@@ -159,10 +170,18 @@ export function planRestarts(input: {
       command: ["launchctl", "kickstart", "-k", `gui/${input.uid}/${l}`],
     }));
   }
+  const sudo = input.uid === 0 ? [] : ["sudo", "-n"];
   return SYSTEMD_UNITS.filter((u) => input.installed.has(u)).map((u) => ({
     service: u,
-    command: ["sudo", "-n", "systemctl", "restart", u],
+    command: [...sudo, "systemctl", "restart", u],
   }));
+}
+
+/** Host to probe for /healthz: loopback when the server listens on every address or HOST is unset. */
+export function healthHost(host: string | undefined): string {
+  const h = host?.trim();
+  if (!h || h === "0.0.0.0" || h === "::" || h === "[::]") return "127.0.0.1";
+  return h.includes(":") && !h.startsWith("[") ? `[${h}]` : h;
 }
 
 export interface UpgradeArgs {
@@ -172,6 +191,7 @@ export interface UpgradeArgs {
   readonly skipBackfill: boolean;
   readonly dryRun: boolean;
   readonly json: boolean;
+  readonly force: boolean;
 }
 
 export function parseUpgradeArgs(argv: readonly string[]): UpgradeArgs {
@@ -181,6 +201,7 @@ export function parseUpgradeArgs(argv: readonly string[]): UpgradeArgs {
   let skipBackfill = false;
   let dryRun = false;
   let json = false;
+  let force = false;
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === "--ref") {
@@ -192,7 +213,8 @@ export function parseUpgradeArgs(argv: readonly string[]): UpgradeArgs {
     else if (a === "--skip-backfill") skipBackfill = true;
     else if (a === "--dry-run") dryRun = true;
     else if (a === "--json") json = true;
+    else if (a === "--force") force = true;
     else throw new Error(`unknown argument: ${a}`);
   }
-  return { ref, fetch, restart, skipBackfill, dryRun, json };
+  return { ref, fetch, restart, skipBackfill, dryRun, json, force };
 }

@@ -3,20 +3,25 @@
 // SQL migration not yet applied (tracked in ai.schema_migrations), runs the proxy usage backfill when
 // its columns aren't marked ready, and restarts the installed services when the code changed.
 //
-//   bun scripts/upgrade.ts [--ref main] [--no-fetch] [--no-restart] [--skip-backfill] [--dry-run] [--json]
+//   bun scripts/upgrade.ts [--ref main] [--no-fetch] [--no-restart] [--skip-backfill] [--dry-run] [--json] [--force]
 //   deploy/upgrade.sh ...   (same, finds bun for callers with a minimal PATH, e.g. t3-patcher)
 //
-// Config (environment, else the env file): AI_INSIGHT_ENV_FILE (default ~/.config/ai-insight-mcp/server.env),
-// CH_ADMIN_CMD (ClickHouse admin client; default `clickhouse client` / `clickhouse-client` from PATH).
+// Config: AI_INSIGHT_ENV_FILE (default ~/.config/ai-insight-mcp/server.env) for PORT / HOST (the env file wins),
+// CH_ADMIN_CMD (ClickHouse admin client; environment first, then the env file; default `clickhouse client` /
+// `clickhouse-client` from PATH).
 // Exit 0: upgraded or already current (warnings, e.g. a restart that needs sudo, are in the summary).
-// Exit 1: failed; the summary names the step. Logs go to stderr; --json prints one JSON summary on stdout.
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+// Exit 1: failed; the summary names the step. Exit 2: bad arguments.
+// Logs go to stderr; --json prints one JSON summary on stdout.
+import { closeSync, existsSync, mkdirSync, openSync, readFileSync, rmSync, statSync, writeFileSync, writeSync } from "node:fs";
 import { homedir, platform } from "node:os";
 import { dirname, join } from "node:path";
 import {
+  LAUNCHD_LABELS,
   MIGRATIONS,
   SCHEMA_MIGRATIONS_DDL,
+  SYSTEMD_UNITS,
   backfillMarkersReady,
+  healthHost,
   parseAppliedTsv,
   parseEnvFile,
   parseUpgradeArgs,
@@ -24,11 +29,14 @@ import {
   planRestarts,
   resolveAdminCommand,
   type PlannedMigration,
-  LAUNCHD_LABELS,
-  SYSTEMD_UNITS,
+  type UpgradeArgs,
 } from "../src/upgrade-plan.ts";
 
 const REPO = dirname(dirname(import.meta.path));
+const STATE_DIR = join(homedir(), ".local", "state", "ai-insight-mcp");
+const LOCK_FILE = join(STATE_DIR, "upgrade.lock");
+/** Present while services still run code older than the checkout (set when HEAD moves, cleared after restarts succeed). */
+const RESTART_PENDING = join(STATE_DIR, "restart-pending");
 
 interface StepResult {
   step: string;
@@ -43,6 +51,7 @@ interface Summary {
   from: string | null;
   to: string | null;
   code_changed: boolean;
+  restart_pending: boolean;
   migrations: Array<{ name: string; action: string; status: string }>;
   restarts: Array<{ service: string; status: string; detail?: string }>;
   health: string | null;
@@ -53,18 +62,12 @@ interface Summary {
 
 const log = (msg: string) => process.stderr.write(`[ai-insight upgrade] ${msg}\n`);
 
-function run(cmd: string[], opts: { cwd?: string; stdin?: Uint8Array } = {}): { code: number; out: string; err: string } {
-  const p = Bun.spawnSync(cmd, {
-    cwd: opts.cwd ?? REPO,
-    stdin: opts.stdin ?? "ignore",
-    stdout: "pipe",
-    stderr: "pipe",
-    env: process.env,
-  });
+function run(cmd: string[], opts: { stdin?: Uint8Array } = {}): { code: number; out: string; err: string } {
+  const p = Bun.spawnSync(cmd, { cwd: REPO, stdin: opts.stdin ?? "ignore", stdout: "pipe", stderr: "pipe", env: process.env });
   return { code: p.exitCode ?? 1, out: p.stdout.toString(), err: p.stderr.toString() };
 }
 
-function must(cmd: string[], what: string, opts: { cwd?: string; stdin?: Uint8Array } = {}): string {
+function must(cmd: string[], what: string, opts: { stdin?: Uint8Array } = {}): string {
   const r = run(cmd, opts);
   if (r.code !== 0) throw new Error(`${what} failed (exit ${r.code}): ${(r.err || r.out).trim().slice(0, 2000)}`);
   return r.out;
@@ -74,41 +77,43 @@ function sha256(bytes: Uint8Array): string {
   return new Bun.CryptoHasher("sha256").update(bytes).digest("hex");
 }
 
-function loadEnv(): Record<string, string> {
+function envFileValues(): Record<string, string> {
   const file = process.env.AI_INSIGHT_ENV_FILE ?? join(homedir(), ".config", "ai-insight-mcp", "server.env");
-  const fromFile = existsSync(file) ? parseEnvFile(readFileSync(file, "utf8")) : {};
-  const merged: Record<string, string> = { ...fromFile };
-  for (const [k, v] of Object.entries(process.env)) if (v !== undefined) merged[k] = v;
-  return merged;
+  return existsSync(file) ? parseEnvFile(readFileSync(file, "utf8")) : {};
 }
 
-function acquireLock(): () => void {
-  const dir = join(homedir(), ".local", "state", "ai-insight-mcp");
-  mkdirSync(dir, { recursive: true });
-  const lock = join(dir, "upgrade.lock");
+function pidAlive(pid: number): boolean {
   try {
-    mkdirSync(lock);
-  } catch {
-    const pidFile = join(lock, "pid");
-    const pid = existsSync(pidFile) ? Number(readFileSync(pidFile, "utf8")) : NaN;
-    let alive = false;
-    if (Number.isInteger(pid) && pid > 0) {
-      try {
-        process.kill(pid, 0);
-        alive = true;
-      } catch {
-        alive = false;
-      }
-    }
-    if (alive) throw new Error(`another upgrade is running (pid ${pid}); lock ${lock}`);
-    rmSync(lock, { recursive: true, force: true });
-    mkdirSync(lock);
+    process.kill(pid, 0);
+    return true;
+  } catch (e) {
+    return (e as NodeJS.ErrnoException).code === "EPERM";
   }
-  writeFileSync(join(lock, "pid"), String(process.pid));
-  return () => rmSync(lock, { recursive: true, force: true });
 }
 
-function finish(summary: Summary, json: boolean): never {
+/** Exclusive lock file holding our pid, created atomically; a stale one (dead pid) is taken over. */
+function acquireLock(): () => void {
+  mkdirSync(STATE_DIR, { recursive: true });
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const fd = openSync(LOCK_FILE, "wx");
+      writeSync(fd, String(process.pid));
+      closeSync(fd);
+      return () => rmSync(LOCK_FILE, { force: true });
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e;
+      const pid = Number(readFileSync(LOCK_FILE, "utf8").trim());
+      const fresh = Date.now() - statSync(LOCK_FILE).mtimeMs < 10_000;
+      if (!Number.isInteger(pid) || pid <= 0 ? fresh : pidAlive(pid)) {
+        throw new Error(`another upgrade is running (lock ${LOCK_FILE}${Number.isInteger(pid) && pid > 0 ? `, pid ${pid}` : ""})`);
+      }
+      rmSync(LOCK_FILE, { force: true });
+    }
+  }
+  throw new Error(`could not take the upgrade lock ${LOCK_FILE}`);
+}
+
+function emit(summary: Summary, json: boolean, code: number): never {
   if (json) process.stdout.write(`${JSON.stringify(summary)}\n`);
   else {
     log(`${summary.ok ? "OK" : "FAILED"}${summary.dry_run ? " (dry run)" : ""}: ${summary.from?.slice(0, 7) ?? "?"} -> ${summary.to?.slice(0, 7) ?? "?"}`);
@@ -118,19 +123,18 @@ function finish(summary: Summary, json: boolean): never {
     for (const w of summary.warnings) log(`  warning: ${w}`);
     if (summary.error) log(`  error: ${summary.error}`);
   }
-  process.exit(summary.ok ? 0 : 1);
+  process.exit(code);
 }
 
-async function main(): Promise<void> {
-  const argv = process.argv.slice(2);
-  const args = parseUpgradeArgs(argv);
-  const summary: Summary = {
+function newSummary(dryRun: boolean): Summary {
+  return {
     ok: false,
-    dry_run: args.dryRun,
+    dry_run: dryRun,
     repo: REPO,
     from: process.env.AI_INSIGHT_UPGRADE_FROM ?? null,
     to: null,
     code_changed: false,
+    restart_pending: false,
     migrations: [],
     restarts: [],
     health: null,
@@ -138,6 +142,9 @@ async function main(): Promise<void> {
     warnings: [],
     error: null,
   };
+}
+
+async function upgrade(argv: string[], args: UpgradeArgs, summary: Summary): Promise<void> {
   let release: (() => void) | null = null;
   let step = "lock";
   try {
@@ -156,6 +163,13 @@ async function main(): Promise<void> {
       const from = head();
       summary.from = from;
       summary.to = target;
+      if (from !== target && !args.force) {
+        const forward = run(["git", "merge-base", "--is-ancestor", from, target]).code === 0;
+        const onRemote = must(["git", "branch", "-r", "--contains", from], "git branch -r --contains").trim() !== "";
+        if (!forward && !onRemote) {
+          throw new Error(`HEAD ${from.slice(0, 7)} has commits on no remote branch; checking out ${target.slice(0, 7)} would leave them (use --force)`);
+        }
+      }
       if (from === target) {
         summary.steps.push({ step, status: "skipped", detail: `already at ${target.slice(0, 7)}` });
       } else if (args.dryRun) {
@@ -163,7 +177,7 @@ async function main(): Promise<void> {
         summary.steps.push({ step, status: "planned", detail: `would check out ${target.slice(0, 7)}; later steps planned with the current code` });
       } else {
         must(["git", "checkout", "-q", "--detach", target], "git checkout");
-        must([process.execPath, "install", "--frozen-lockfile", "--production"], "bun install");
+        writeFileSync(RESTART_PENDING, `${from} -> ${target}\n`);
         summary.steps.push({ step, status: "ok", detail: `${from.slice(0, 7)} -> ${target.slice(0, 7)}` });
         release();
         release = null;
@@ -184,105 +198,174 @@ async function main(): Promise<void> {
     if (!args.fetch && process.env.AI_INSIGHT_UPGRADE_FROM && summary.code_changed) {
       summary.steps.push({ step: "update code", status: "ok", detail: `${summary.from.slice(0, 7)} -> ${summary.to.slice(0, 7)}` });
     }
+    summary.restart_pending = existsSync(RESTART_PENDING);
+
+    // Dependencies every run: cheap when current, and repairs an install an earlier run left half done.
+    if (!args.dryRun) {
+      step = "dependencies";
+      must([process.execPath, "install", "--frozen-lockfile", "--production"], "bun install");
+    }
 
     // 2. Schema: apply what ai.schema_migrations doesn't have yet.
     step = "migrations";
-    const env = loadEnv();
+    const fileEnv = envFileValues();
     const admin = resolveAdminCommand({
-      chAdminCmd: env.CH_ADMIN_CMD,
+      chAdminCmd: process.env.CH_ADMIN_CMD ?? fileEnv.CH_ADMIN_CMD,
       hasClickhouse: Bun.which("clickhouse") !== null,
       hasClickhouseClient: Bun.which("clickhouse-client") !== null,
     });
-    if (!admin) throw new Error("no ClickHouse admin client: set CH_ADMIN_CMD (e.g. `clickhouse client`) in the env or env file");
+    if (!admin) throw new Error("no ClickHouse admin client: set CH_ADMIN_CMD (e.g. `clickhouse client`) in the environment or the env file");
     const q = (sql: string, what: string) => must([...admin, "--query", sql], what);
+    const tsv = (sql: string, what: string) =>
+      q(sql, what)
+        .split("\n")
+        .filter(Boolean)
+        .map((l) => l.split("\t"));
+    const readColumns = () =>
+      tsv("SELECT name, comment FROM system.columns WHERE database = 'ai' AND table = 'proxy_requests' FORMAT TSV", "read proxy_requests columns").map(
+        ([name = "", comment = ""]) => ({ name, comment }),
+      );
+
+    let applied = new Set<string>();
     if (args.dryRun) {
       const exists = q("EXISTS TABLE ai.schema_migrations", "check ai.schema_migrations").trim() === "1";
-      if (!exists) summary.warnings.push("ai.schema_migrations doesn't exist yet: every migration is planned");
+      if (exists) applied = parseAppliedTsv(q("SELECT name, sha256 FROM ai.schema_migrations FINAL FORMAT TSV", "read ai.schema_migrations"));
+      else summary.warnings.push("ai.schema_migrations doesn't exist yet (created on the first real run)");
     } else {
+      q("CREATE DATABASE IF NOT EXISTS ai", "create database ai");
       q(SCHEMA_MIGRATIONS_DDL, "create ai.schema_migrations");
+      applied = parseAppliedTsv(q("SELECT name, sha256 FROM ai.schema_migrations FINAL FORMAT TSV", "read ai.schema_migrations"));
     }
-    const appliedTsv = run([...admin, "--query", "SELECT name, sha256 FROM ai.schema_migrations FINAL FORMAT TSV"]);
-    const applied = appliedTsv.code === 0 ? parseAppliedTsv(appliedTsv.out) : new Set<string>();
-    const colRows = q(
-      "SELECT name, comment FROM system.columns WHERE database = 'ai' AND table = 'proxy_requests' FORMAT TSV",
-      "read proxy_requests columns",
-    )
-      .split("\n")
-      .filter(Boolean)
-      .map((l) => {
-        const [name = "", comment = ""] = l.split("\t");
-        return { name, comment };
-      });
+    const users = new Set(tsv("SELECT name FROM system.users FORMAT TSV", "read system.users").map(([n = ""]) => n));
+    if (!users.has("insight_mcp")) {
+      throw new Error("ClickHouse user insight_mcp doesn't exist (sql/t3_threads.sql grants to it); create it first, see README \"Standalone setup\" step 4");
+    }
+
+    let columns = readColumns();
     const files = new Map(MIGRATIONS.map((m) => [m.name, readFileSync(join(REPO, m.file))]));
-    const plan: PlannedMigration[] = planMigrations({
-      migrations: MIGRATIONS,
-      sha256ByName: new Map([...files].map(([n, b]) => [n, sha256(b)])),
-      applied,
-      backfillMarkersReady: backfillMarkersReady(colRows),
-      skipBackfill: args.skipBackfill,
-    });
-    for (const m of plan) {
+    const planFor = () =>
+      planMigrations({
+        migrations: MIGRATIONS,
+        sha256ByName: new Map([...files].map(([n, b]) => [n, sha256(b)])),
+        applied,
+        existingColumns: new Set(columns.map((c) => c.name)),
+        backfillMarkersReady: backfillMarkersReady(columns),
+        skipBackfill: args.skipBackfill,
+      });
+    const plan: PlannedMigration[] = planFor();
+    for (const planned of plan) {
+      let m = planned;
+      if (m.name === "proxy_usage_cols_backfill" && !args.dryRun) {
+        // Decide the backfill on the columns as they are after this run's DDL.
+        columns = readColumns();
+        m = planFor().find((p) => p.name === m.name) ?? m;
+        if (m.action === "apply") {
+          const running = q(
+            "SELECT count() FROM system.mutations WHERE database = 'ai' AND table = 'proxy_requests' AND NOT is_done",
+            "read running mutations",
+          ).trim();
+          if (running !== "0") {
+            summary.migrations.push({ name: m.name, action: "wait_for_mutations", status: "skipped" });
+            summary.warnings.push(`backfill not started: ${running} mutation(s) on ai.proxy_requests still running; the next upgrade runs it`);
+            continue;
+          }
+        }
+      }
       const record = () => q(`INSERT INTO ai.schema_migrations (name, sha256) VALUES ('${m.name}', '${m.sha256}')`, `record ${m.name}`);
       if (args.dryRun || m.action === "skip_applied" || m.action === "skip_backfill") {
         summary.migrations.push({ name: m.name, action: m.action, status: args.dryRun ? "planned" : "skipped" });
         if (m.action === "skip_backfill") summary.warnings.push("backfill skipped (--skip-backfill): run_usage / run_trends stay on their slower fallback path");
         continue;
       }
-      if (m.action === "record_ready") {
+      if (m.action === "record_ready" || m.action === "record_baseline") {
         record();
         summary.migrations.push({ name: m.name, action: m.action, status: "ok" });
         continue;
       }
-      log(`applying ${m.file}${m.name.endsWith("backfill") ? " (heavy: rewrites existing rows; can take a while)" : ""}`);
-      const extra = m.name.endsWith("backfill") ? ["--receive_timeout=86400", "--send_timeout=86400"] : [];
-      must([...admin, "--multiquery", ...extra], `apply ${m.file}`, { stdin: files.get(m.name) as Uint8Array });
+      const heavy = m.name.endsWith("backfill");
+      log(`applying ${m.file}${heavy ? " (heavy: rewrites existing rows; can take a while)" : ""}`);
+      must([...admin, "--multiquery", ...(heavy ? ["--receive_timeout=86400", "--send_timeout=86400"] : [])], `apply ${m.file}`, {
+        stdin: files.get(m.name) as Uint8Array,
+      });
       record();
       summary.migrations.push({ name: m.name, action: m.action, status: "ok" });
     }
     summary.steps.push({ step, status: args.dryRun ? "planned" : "ok" });
 
-    // 3. Restart the installed services when the code changed.
+    // 3. Restart the installed services when the code changed (in this run or a run that didn't finish restarting).
     step = "restart";
     const uid = process.getuid?.() ?? 0;
     const os = platform();
     const installed = new Set<string>();
     if (os === "darwin") {
-      for (const l of LAUNCHD_LABELS) if (run(["launchctl", "print", `gui/${uid}/${l}`]).code === 0) installed.add(l);
+      for (const l of LAUNCHD_LABELS) {
+        const plist = existsSync(join(homedir(), "Library", "LaunchAgents", `${l}.plist`));
+        if (plist || run(["launchctl", "print", `gui/${uid}/${l}`]).code === 0) installed.add(l);
+      }
     } else {
-      for (const u of SYSTEMD_UNITS) if (run(["systemctl", "is-active", "--quiet", u]).code === 0) installed.add(u);
+      for (const u of SYSTEMD_UNITS) if (run(["systemctl", "cat", u]).code === 0) installed.add(u);
+      // A restart someone ran by hand after an earlier upgrade (e.g. one that needed sudo) clears the pending flag.
+      if (summary.restart_pending && !summary.code_changed && installed.size > 0) {
+        const pendingSince = statSync(RESTART_PENDING).mtimeMs;
+        const startedAfter = [...installed].every((u) => {
+          const v = run(["systemctl", "show", "-p", "ActiveEnterTimestamp", "--value", "--timestamp=unix", u]).out.trim();
+          const secs = Number(v.replace(/^@/, ""));
+          return Number.isFinite(secs) && secs * 1000 > pendingSince;
+        });
+        if (startedAfter) {
+          rmSync(RESTART_PENDING, { force: true });
+          summary.restart_pending = false;
+        }
+      }
     }
-    const restarts = planRestarts({ platform: os, uid, codeChanged: summary.code_changed, installed });
+    const restarts = planRestarts({ platform: os, uid, codeChanged: summary.code_changed || summary.restart_pending, installed });
+    let restarted = false;
     if (!args.restart || args.dryRun) {
       for (const r of restarts) summary.restarts.push({ service: r.service, status: args.dryRun ? "planned" : "skipped" });
     } else {
       for (const r of restarts) {
         const res = run(r.command);
-        if (res.code === 0) summary.restarts.push({ service: r.service, status: "ok" });
-        else {
+        if (res.code === 0) {
+          summary.restarts.push({ service: r.service, status: "ok" });
+          restarted = true;
+        } else {
           const manual = r.command.filter((c) => c !== "-n").join(" ");
           summary.restarts.push({ service: r.service, status: "needs_manual", detail: `run: ${manual}` });
           summary.warnings.push(`could not restart ${r.service} (${(res.err || res.out).trim().slice(0, 200)}); run: ${manual}`);
         }
       }
+      if (summary.restarts.every((r) => r.status === "ok")) {
+        rmSync(RESTART_PENDING, { force: true });
+        summary.restart_pending = false;
+      } else {
+        summary.restart_pending = true;
+      }
     }
-    const restartStatus = summary.restarts.some((r) => r.status === "needs_manual") ? "warning" : args.dryRun ? "planned" : !args.restart ? "skipped" : "ok";
-    summary.steps.push({ step, status: restarts.length ? restartStatus : "skipped" });
+    const needsManual = summary.restarts.some((r) => r.status === "needs_manual");
+    summary.steps.push({
+      step,
+      status: !restarts.length ? "skipped" : needsManual ? "warning" : args.dryRun ? "planned" : !args.restart ? "skipped" : "ok",
+    });
 
-    // 4. Health: the MCP server answers on its port.
+    // 4. Health: the MCP server answers on its port. A failure after a restart fails the upgrade.
     step = "health";
-    const port = env.PORT;
+    const port = fileEnv.PORT ?? process.env.PORT;
     if (port && !args.dryRun) {
+      const url = `http://${healthHost(fileEnv.HOST ?? process.env.HOST)}:${port}/healthz`;
       let healthy = false;
       for (let i = 0; i < 30 && !healthy; i++) {
         try {
-          healthy = (await fetch(`http://127.0.0.1:${port}/healthz`, { signal: AbortSignal.timeout(2000) })).ok;
+          healthy = (await fetch(url, { signal: AbortSignal.timeout(2000) })).ok;
         } catch {
           healthy = false;
         }
         if (!healthy) await Bun.sleep(500);
       }
-      summary.health = healthy ? `ok (http://127.0.0.1:${port}/healthz)` : `not answering on http://127.0.0.1:${port}/healthz`;
-      if (!healthy) summary.warnings.push(summary.health);
+      summary.health = healthy ? `ok (${url})` : `not answering on ${url}`;
+      if (!healthy) {
+        if (restarted) throw new Error(`the MCP server isn't answering on ${url} after the restart`);
+        summary.warnings.push(summary.health);
+      }
     }
     summary.ok = true;
   } catch (e) {
@@ -291,7 +374,17 @@ async function main(): Promise<void> {
   } finally {
     release?.();
   }
-  finish(summary, args.json);
 }
 
-await main();
+const argv = process.argv.slice(2);
+let args: UpgradeArgs;
+try {
+  args = parseUpgradeArgs(argv);
+} catch (e) {
+  const summary = newSummary(argv.includes("--dry-run"));
+  summary.error = `arguments: ${e instanceof Error ? e.message : String(e)}`;
+  emit(summary, argv.includes("--json"), 2);
+}
+const summary = newSummary(args.dryRun);
+await upgrade(argv, args, summary);
+emit(summary, args.json, summary.ok ? 0 : 1);
