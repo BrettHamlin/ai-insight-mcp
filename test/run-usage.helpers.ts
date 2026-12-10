@@ -510,6 +510,84 @@ export async function assertRunUsage(): Promise<void> {
   expect(trendsRes.overall.runs).toBe(1);
   expect(trendsRes.overall.total_tokens).toBe(162_000);
   expect(trendsRes.overall.api_equivalent_usd).toBe(0.106);
+  expect(trendsRes.complete).toBe(true);
+  expect(trendsRes.top_runs.length).toBe(1);
+  expect(trendsRes.by_bucket_truncated).toBe(false);
+  expect(trendsRes.selection.trees_started_outside_window).toBe(0);
+  expect(trendsRes.selection.standalone_sessions_started_before_window).toBe(0);
+
+  // 5b. run_trends selects runs by START time: a tree whose root began before `from` and a
+  //     standalone session whose first request precedes `from` are left out even though their
+  //     skill hits fall inside the window.
+  const usageRow = (sid: string, firstTs: string) => ({
+    sid,
+    proxy_host: "omarchy",
+    provider: "xai",
+    client: "t3",
+    model: "grok-4.7",
+    auth_label: "bhamlin@wattanasoft.com",
+    has_reported_cost: 0,
+    requests: 2,
+    error_requests: 0,
+    duration_ms: 5000,
+    first_ts: firstTs,
+    last_ts: "2026-12-02 10:00:00.000",
+    input_tokens: 50_000,
+    cached_tokens: 40_000,
+    cache_write_tokens: 0,
+    output_tokens: 1_000,
+    reasoning_tokens: 0,
+    reported_cost_usd: 0,
+  });
+  const selectCh = {
+    async query<T = Row>(sql: string): Promise<T[]> {
+      if (sql.includes("system.columns")) {
+        return ["proxy_session_id", "cache_write_tokens", "reasoning_tokens", "reported_cost_usd"].map((name) => ({ name, comment: PROXY_USAGE_COLS_READY_MARKER })) as unknown as T[];
+      }
+      if (sql.includes("GROUP BY sid, proxy_host")) {
+        return [
+          usageRow("solo-old", "2026-11-30 23:00:00.000"),
+          usageRow("solo-new", "2026-12-01 09:00:00.000"),
+          usageRow("tree-sid", "2026-12-01 09:30:00.000"),
+        ] as unknown as T[];
+      }
+      if (sql.includes("GROUP BY sid") && sql.includes("AS sk")) {
+        return [
+          { sid: "tree-sid", first_ts: "2026-12-01 10:00:00.000", sk: ["council"] },
+          { sid: "solo-old", first_ts: "2026-12-01 10:00:00.000", sk: ["sol-loop"] },
+          { sid: "solo-new", first_ts: "2026-12-01 10:00:00.000", sk: ["hill-climb"] },
+        ] as unknown as T[];
+      }
+      if (sql.includes("FROM t3_threads FINAL") && sql.includes("hasAny(provider_session_ids")) {
+        return [
+          {
+            ...fakeThreads[0],
+            thread_id: "t-old-root",
+            title: "council review",
+            project_title: "tstack",
+            branch: "main",
+            root_thread_id: "t-old-root",
+            provider_session_id: "tree-sid",
+            provider_session_ids: ["tree-sid"],
+            created_at: "2026-11-20 08:00:00.000",
+            updated_at: "2026-12-01 11:00:00.000",
+          },
+        ] as unknown as T[];
+      }
+      return [] as unknown as T[];
+    },
+  } as unknown as ClickHouse;
+  const selRes = (await executeRunTrends(
+    selectCh,
+    { from: "2026-12-01T00:00:00Z", to: "2026-12-03T00:00:00Z" },
+    offlinePricing,
+  )) as any;
+  expect(selRes.complete).toBe(true);
+  expect(selRes.selection.trees_started_outside_window).toBe(1);
+  expect(selRes.selection.standalone_sessions_started_before_window).toBe(1);
+  expect(selRes.overall.runs).toBe(1);
+  expect(selRes.top_runs.map((r: any) => r.session_id)).toEqual(["solo-new"]);
+  expect(selRes.skills.map((s: any) => s.skill)).toEqual(["hill-climb"]);
 
   // 6. Input-inclusive conventions subtract cache writes too (OpenRouter prompt_tokens semantics).
   expect(

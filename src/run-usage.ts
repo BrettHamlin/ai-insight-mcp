@@ -26,6 +26,7 @@ import {
   REPORTED_COST_USD_MATERIALIZED_EXPR,
   detectProxyUsageCols,
   round6,
+  type ProxyUsageColsSupport,
 } from "./proxy-usage-cols.ts";
 import { SESSION_EXPR, lit } from "./sql.ts";
 import type { T3ThreadRecord } from "./thread-tree.ts";
@@ -41,8 +42,20 @@ const MAX_BFS_DEPTH = 15;
 const MAX_TREND_THREADS = 6000;
 /** `run_trends` window cap. */
 const MAX_TREND_WINDOW_MS = 14 * 86_400_000;
-/** Wall-clock budget for the `run_trends` skill-discovery scan (day slices, newest first). */
-const TREND_DISCOVERY_BUDGET_MS = 40_000;
+/**
+ * Wall-clock budget for one whole `run_trends` call (some MCP clients give up at 60 s). Every
+ * ClickHouse query checks it first and gets `min(MAX_QUERY_TIMEOUT_MS, remaining)` as its timeout;
+ * once it is used up the call returns what it has with `complete: false`.
+ */
+const TREND_TOTAL_BUDGET_MS = 45_000;
+/** Part of `TREND_TOTAL_BUDGET_MS` the skill-discovery scan (day slices, newest first) may use. */
+const TREND_DISCOVERY_BUDGET_MS = 20_000;
+/** Per-query timeout cap under a deadline. */
+const MAX_QUERY_TIMEOUT_MS = 30_000;
+/** A query is not started with less than this much budget left. */
+const MIN_QUERY_TIME_MS = 750;
+/** `run_trends` standalone sessions are fetched over [from - pad, to + pad] (see step 5). */
+const STANDALONE_PAD_MS = 6 * 3_600_000;
 /** Bounded default window for fallback scans when neither an explicit range nor a hint window exists. */
 const DEFAULT_FALLBACK_DAYS = 30;
 /** Requests whose total input exceeds this are counted in `long_context_requests` (LiteLLM tier rates ignored). */
@@ -82,12 +95,56 @@ function capWarning(tracker: CapTracker): string {
   return `thread resolution was truncated (${[...tracker.notes].sort().join("; ")}); totals may be incomplete`;
 }
 
+/** Thrown by a deadline-bound ClickHouse client when the call's time budget is used up. */
+export class DeadlineExceededError extends Error {}
+
 /** ClickHouse timeout / too-slow / memory-limit errors (and client-side aborts) that justify a partial result. */
 export function isChTimeoutLike(e: unknown): boolean {
+  if (e instanceof DeadlineExceededError) return true;
   const code = chErrorCode(e);
   if (code === 159 || code === 160 || code === 241) return true;
   const msg = e instanceof Error ? e.message : String(e);
   return /timed out|timeout exceeded|TIMEOUT_EXCEEDED|MEMORY_LIMIT_EXCEEDED|TOO_SLOW/i.test(msg);
+}
+
+/** A wall-clock deadline shared by every query of one tool call. */
+class Deadline {
+  constructor(
+    readonly endMs: number,
+    readonly label: string,
+  ) {}
+
+  remainingMs(): number {
+    return this.endMs - Date.now();
+  }
+
+  /** A nested deadline `ms` from now, never later than this one. */
+  sub(ms: number, label: string): Deadline {
+    return new Deadline(Math.min(this.endMs, Date.now() + ms), label);
+  }
+}
+
+/**
+ * The same client, but every query first checks `dl` (throwing `DeadlineExceededError` when less
+ * than `MIN_QUERY_TIME_MS` is left) and runs with timeout `min(MAX_QUERY_TIMEOUT_MS, remaining)`.
+ * The client-side timeout is used because the readonly ClickHouse user rejects per-query settings
+ * such as `max_execution_time`.
+ */
+function boundToDeadline(ch: ClickHouse, dl: Deadline): ClickHouse {
+  const bound = Object.create(ch) as ClickHouse;
+  bound.query = ((sql: string, params: Record<string, string | number> = {}, opts: { timeoutMs?: number } = {}) => {
+    const left = dl.remainingMs();
+    if (left < MIN_QUERY_TIME_MS) return Promise.reject(new DeadlineExceededError(`${dl.label} used up`));
+    const timeoutMs = Math.max(1, Math.min(opts.timeoutMs ?? MAX_QUERY_TIMEOUT_MS, MAX_QUERY_TIMEOUT_MS, left));
+    return ch.query(sql, params, { ...opts, timeoutMs });
+  }) as ClickHouse["query"];
+  return bound;
+}
+
+/** Short reason for a partial-result warning. */
+function stopReasonOf(e: unknown): string {
+  const msg = e instanceof Error ? e.message : String(e);
+  return e instanceof DeadlineExceededError ? msg : `ClickHouse timeout/limit: ${cut(msg, 160)}`;
 }
 
 interface TimeWindow {
@@ -801,6 +858,8 @@ function sessionWindowPredicate(
  *   `gemini_sid -> argMin(trace_id, ts)` primary-key bridge for Antigravity UUIDs. Every
  *   fallback scan is time-bounded; with no window at all it uses the last 30 days and
  *   pushes a coverage warning into `opts.warnings`.
+ * Rows are appended to `opts.out` as each query finishes and each session whose usage is fully
+ * fetched is added to `opts.done`, so a caller that catches a timeout keeps the partial result.
  */
 async function fetchProxyUsageBySessions(
   ch: ClickHouse,
@@ -810,12 +869,19 @@ async function fetchProxyUsageBySessions(
     hintWindow?: TimeWindow | null;
     sessionWindows?: ReadonlyMap<string, TimeWindow>;
     warnings?: string[];
+    cols?: ProxyUsageColsSupport;
+    out?: RawSessionGroupRow[];
+    done?: Set<string>;
   } = {},
 ): Promise<RawSessionGroupRow[]> {
+  const out = opts.out ?? [];
+  const markDone = (sids: Iterable<string>) => {
+    if (opts.done) for (const s of sids) opts.done.add(s);
+  };
   const uniqueSids = [...new Set(sessionIds.map(normalizeSessionId).filter(Boolean))];
-  if (!uniqueSids.length) return [];
+  if (!uniqueSids.length) return out;
 
-  const cols = await detectProxyUsageCols(ch);
+  const cols = opts.cols ?? (await detectProxyUsageCols(ch));
   // Raw columns are table-qualified so they never resolve to the same-named SELECT aliases below
   // (e.g. `sum(input_tokens) AS input_tokens`), which would nest aggregates.
   const q = (c: string) => `proxy_requests.${c}`;
@@ -849,8 +915,6 @@ async function fetchProxyUsageBySessions(
       countIf(${longCtxExpr}) AS long_context_requests`;
   const groupBy = "GROUP BY sid, proxy_host, provider, client, model, auth_label, has_reported_cost";
 
-  const out: RawSessionGroupRow[] = [];
-
   if (cols.hasProxySessionId) {
     for (const chunk of chunkArray(uniqueSids, IN_CHUNK)) {
       const inList = chunk.flatMap(sessionIdVariants).map(lit).join(",");
@@ -863,6 +927,7 @@ async function fetchProxyUsageBySessions(
          ${groupBy}`,
       );
       for (const r of rows) out.push(parseRawGroupRow(r));
+      markDone(chunk);
     }
     return out;
   }
@@ -879,6 +944,8 @@ async function fetchProxyUsageBySessions(
 
   const geminiHashSids = uniqueSids.filter((s) => s.startsWith("gemini:"));
   const otherSids = uniqueSids.filter((s) => !s.startsWith("gemini:") && !s.startsWith("gap:"));
+  // `gap:*` ids have no proxy session to fetch.
+  markDone(uniqueSids.filter((s) => s.startsWith("gap:")));
 
   // 1. Direct `gemini:<16-hex>` lookups via materialized `gemini_sid`.
   for (const chunk of chunkArray(geminiHashSids, IN_CHUNK)) {
@@ -892,6 +959,7 @@ async function fetchProxyUsageBySessions(
        ${groupBy}`,
     );
     for (const r of rows) out.push(parseRawGroupRow(r));
+    markDone(chunk);
   }
 
   if (!otherSids.length) return out;
@@ -907,6 +975,8 @@ async function fetchProxyUsageBySessions(
        ${groupBy}`,
     );
     for (const r of rows) out.push(parseRawGroupRow(r));
+    // UUID-shaped ids may also be Antigravity sessions; they are done after step 3.
+    markDone(chunk.filter((s) => !UUID_SHAPED_RE.test(s)));
   }
 
   // 3. Antigravity UUID sessions via `gemini_sid -> argMin(trace_id, ts)` primary-key bridge.
@@ -956,6 +1026,7 @@ async function fetchProxyUsageBySessions(
         if (mapped) out.push(parseRawGroupRow(r, mapped));
       }
     }
+    markDone(uuidCandidates);
   }
 
   return out;
@@ -1230,6 +1301,7 @@ async function detectSkillsForSessions(
   ch: ClickHouse,
   sessionIds: readonly string[],
   hintWindow: TimeWindow | null,
+  warnings?: string[],
 ): Promise<string[]> {
   const unique = [...new Set(sessionIds.map(normalizeSessionId).filter(Boolean))];
   if (!unique.length) return [];
@@ -1238,7 +1310,13 @@ async function detectSkillsForSessions(
   const params: Record<string, string> = {};
   let winCond = "1";
   // The unmigrated fallback scans headers per row, so it is always time-bounded.
-  const win = hintWindow ?? (cols.hasProxySessionId ? null : defaultFallbackWindow());
+  const usesDefaultWindow = !hintWindow && !cols.hasProxySessionId;
+  const win = hintWindow ?? (usesDefaultWindow ? defaultFallbackWindow() : null);
+  if (usesDefaultWindow) {
+    warnings?.push(
+      `no time range or thread window for skill detection; the unmigrated fallback scan was limited to the last ${DEFAULT_FALLBACK_DAYS} days, so skills used earlier may be missing (pass from/to to widen it)`,
+    );
+  }
   if (win) {
     winCond = "ts >= toDateTime64({from:String}, 3, 'UTC') AND ts < toDateTime64({to:String}, 3, 'UTC')";
     params.from = win.from;
@@ -1660,7 +1738,8 @@ export async function executeRunUsage(
       };
     }
     const hint = shiftIsoBounds(s.first_ts, s.last_ts);
-    const skills = await detectSkillsForSessions(ch, [sKey], hint);
+    const skillWarnings: string[] = [];
+    const skills = await detectSkillsForSessions(ch, [sKey], hint, skillWarnings);
     const modelMap = new Map<string, ModelBucket>();
     const hostMap = new Map<string, { machine: string; requests: number; total_tokens: number; api_equivalent_usd: number }>();
 
@@ -1680,7 +1759,7 @@ export async function executeRunUsage(
     const firstMs = parseTsMs(s.first_ts);
     const lastMs = parseTsMs(s.last_ts);
     const unpricedModels = [...s.unpriced_models].sort();
-    const warnings = [...fetchWarnings];
+    const warnings = [...fetchWarnings, ...skillWarnings];
     if (unpricedModels.length) {
       warnings.push(`${s.unpriced_requests} request(s) used unpriced model(s): ${unpricedModels.join(", ")}`);
     }
@@ -2119,7 +2198,12 @@ export async function executeRunUsage(
     warnings.push(`${unpricedReqs} request(s) used unpriced model(s): ${unpricedModels.join(", ")}`);
   }
 
-  const detectedSkills = await detectSkillsForSessions(ch, Object.keys(rollup.session_owners), explicitRange ?? hintWindow);
+  const detectedSkills = await detectSkillsForSessions(
+    ch,
+    Object.keys(rollup.session_owners),
+    explicitRange ?? hintWindow,
+    warnings,
+  );
   if (effectiveRunId && !detectedSkills.includes("full-send")) {
     detectedSkills.unshift("full-send");
   }
@@ -2339,6 +2423,10 @@ export async function executeRunTrends(
   args: RunTrendsArgs,
   pricingOverride?: LivePricingBundle,
 ): Promise<unknown> {
+  // N1: one deadline for the whole call; every ClickHouse query below goes through `db`.
+  const startedMs = Date.now();
+  const dl = new Deadline(startedMs + TREND_TOTAL_BUDGET_MS, `${TREND_TOTAL_BUDGET_MS / 1000}s run_trends time budget`);
+  const db = boundToDeadline(ch, dl);
   let rg = range(args.from, args.to, 7);
   const warnings: string[] = [];
   const tracker = newCapTracker();
@@ -2361,57 +2449,72 @@ export async function executeRunTrends(
   const limit = Math.min(Math.max(1, args.limit ?? 12), 40);
 
   const pricing = pricingOverride ?? (await getLivePricingBundle());
-  const cols = await detectProxyUsageCols(ch);
+  // Cached per client (~60 s), so it is probed on the raw client; it is a tiny system.columns read.
+  // With no budget left every later query fails fast and the result is partial anyway.
+  const cols: ProxyUsageColsSupport =
+    dl.remainingMs() >= MIN_QUERY_TIME_MS
+      ? await detectProxyUsageCols(ch)
+      : { hasProxySessionId: false, hasCacheWriteTokens: false, hasReasoningTokens: false, hasReportedCostUsd: false };
 
   const runs = new Map<string, DiscoveredRun>();
 
   // 1. Headless `full-send` runs that STARTED inside [from, to): start = min(run-id timestamp, first thread created_at).
-  const fsCandidates = await queryThreadsWhere(
-    ch,
-    `(position(project_title, 'fs-') > 0 OR position(title, 'fs-') > 0 OR position(branch, 'fs-') > 0)
-     AND created_at >= toDateTime64({lb:String}, 3, 'UTC')
-     AND created_at < toDateTime64({la:String}, 3, 'UTC')`,
-    { lb: chTime(new Date(fromMs - 2 * 86_400_000)), la: chTime(new Date(toMs + 3_600_000)) },
-    3000,
-    tracker,
-  );
-  const firstCreatedMs = new Map<string, number>();
-  for (const t of fsCandidates) {
-    const { run_id } = classifyFullsendThread(t);
-    if (!run_id) continue;
-    const c = parseTsMs(t.created_at);
-    const cur = firstCreatedMs.get(run_id);
-    if (c !== null && (cur === undefined || c < cur)) firstCreatedMs.set(run_id, c);
-    else if (cur === undefined) firstCreatedMs.set(run_id, Number.POSITIVE_INFINITY);
-  }
   const runStartMs = new Map<string, number>();
-  for (const [rid, created] of firstCreatedMs) {
-    const encoded = runIdStartMs(rid);
-    const start = Math.min(created, encoded ?? Number.POSITIVE_INFINITY);
-    if (Number.isFinite(start) && start >= fromMs && start < toMs) runStartMs.set(rid, start);
-  }
-
-  // Load every thread of the selected runs, then their descendants (as run_usage does).
   const fsThreadMap = new Map<string, T3ThreadRecord>();
   const seedRunOf = new Map<string, string>();
-  for (const chunk of chunkArray([...runStartMs.keys()], 100)) {
-    const wanted = new Set(chunk);
-    const rows = await queryThreadsWhere(
-      ch,
-      `multiSearchAny(concat(project_title, ' ', title, ' ', branch), [${chunk.map(lit).join(",")}])`,
-      {},
-      Math.min(MAX_TREND_THREADS, MAX_RUN_THREADS * chunk.length),
+  let fsStop: string | null = null;
+  try {
+    const fsCandidates = await queryThreadsWhere(
+      db,
+      `(position(project_title, 'fs-') > 0 OR position(title, 'fs-') > 0 OR position(branch, 'fs-') > 0)
+       AND created_at >= toDateTime64({lb:String}, 3, 'UTC')
+       AND created_at < toDateTime64({la:String}, 3, 'UTC')`,
+      { lb: chTime(new Date(fromMs - 2 * 86_400_000)), la: chTime(new Date(toMs + 3_600_000)) },
+      3000,
       tracker,
     );
-    for (const t of rows) {
-      const rid = classifyFullsendThread(t).run_id;
-      if (!rid || !wanted.has(rid)) continue;
-      fsThreadMap.set(nodeKey(t), t);
-      seedRunOf.set(nodeKey(t), rid);
+    const firstCreatedMs = new Map<string, number>();
+    for (const t of fsCandidates) {
+      const { run_id } = classifyFullsendThread(t);
+      if (!run_id) continue;
+      const c = parseTsMs(t.created_at);
+      const cur = firstCreatedMs.get(run_id);
+      if (c !== null && (cur === undefined || c < cur)) firstCreatedMs.set(run_id, c);
+      else if (cur === undefined) firstCreatedMs.set(run_id, Number.POSITIVE_INFINITY);
     }
-  }
-  if (fsThreadMap.size) {
-    await expandDescendants(ch, [...fsThreadMap.values()], fsThreadMap, { cap: MAX_TREND_THREADS, tracker });
+    for (const [rid, created] of firstCreatedMs) {
+      const encoded = runIdStartMs(rid);
+      const start = Math.min(created, encoded ?? Number.POSITIVE_INFINITY);
+      if (Number.isFinite(start) && start >= fromMs && start < toMs) runStartMs.set(rid, start);
+    }
+
+    // Load every thread of the selected runs, then their descendants (as run_usage does).
+    for (const chunk of chunkArray([...runStartMs.keys()], 100)) {
+      const wanted = new Set(chunk);
+      const rows = await queryThreadsWhere(
+        db,
+        `multiSearchAny(concat(project_title, ' ', title, ' ', branch), [${chunk.map(lit).join(",")}])`,
+        {},
+        Math.min(MAX_TREND_THREADS, MAX_RUN_THREADS * chunk.length),
+        tracker,
+      );
+      for (const t of rows) {
+        const rid = classifyFullsendThread(t).run_id;
+        if (!rid || !wanted.has(rid)) continue;
+        fsThreadMap.set(nodeKey(t), t);
+        seedRunOf.set(nodeKey(t), rid);
+      }
+    }
+    if (fsThreadMap.size) {
+      await expandDescendants(db, [...fsThreadMap.values()], fsThreadMap, { cap: MAX_TREND_THREADS, tracker });
+    }
+  } catch (e) {
+    if (!isChTimeoutLike(e)) throw e;
+    fsStop = stopReasonOf(e);
+    partial = true;
+    warnings.push(
+      `full-send run resolution stopped early (${fsStop}); full-send runs may be missing or undercounted (each affected run has complete:false)`,
+    );
   }
   const runOfFsThread = (rec: T3ThreadRecord): string | null => {
     let cur = rec;
@@ -2466,7 +2569,7 @@ export async function executeRunTrends(
       skills: new Set(["full-send"]),
       threads: tMap,
       standalone_sids: new Set(),
-      truncated,
+      truncated: truncated || fsStop !== null,
     });
   }
 
@@ -2494,11 +2597,14 @@ export async function executeRunTrends(
     : "";
   const needleResponse = skillFilter ? `AND positionCaseInsensitive(response_body, ${lit(skillFilter)}) > 0` : "";
   const gemHitByGsid = new Map<string, { skills: unknown[]; first_ts: string }>();
+  // Discovery gets its own share of the total budget (queries time out at its end, too).
+  const discDl = dl.sub(TREND_DISCOVERY_BUDGET_MS, `${TREND_DISCOVERY_BUDGET_MS / 1000}s skill-discovery budget`);
+  const discDb = boundToDeadline(ch, discDl);
 
   const scanSlice = async (sl: TimeWindow) => {
     const win = windowCond(sl);
     const nonGemSid = cols.hasProxySessionId ? PROXY_SESSION_ID_COL : `trimRight(${SESSION_EXPR}, '\\r ')`;
-    const nonGem = await ch.query(
+    const nonGem = await discDb.query(
       `SELECT ${nonGemSid} AS sid,
               min(ts) AS first_ts,
               arrayDistinct(groupArrayArray(arrayConcat(${SKILL_EXTRACT_RESPONSE}, ${SKILL_EXTRACT_CLAUDE}))) AS sk
@@ -2513,7 +2619,7 @@ export async function executeRunTrends(
 
     // Gemini rows: response_body only (their ~1 MB request bodies are never read here).
     const gemSid = cols.hasProxySessionId ? PROXY_SESSION_ID_COL : GEMINI_SID_COL;
-    const gem = await ch.query(
+    const gem = await discDb.query(
       `SELECT ${gemSid} AS gsid,
               min(ts) AS first_ts,
               arrayDistinct(groupArrayArray(${SKILL_EXTRACT_RESPONSE})) AS sk
@@ -2542,12 +2648,11 @@ export async function executeRunTrends(
     }
   };
 
-  const deadline = Date.now() + TREND_DISCOVERY_BUDGET_MS;
   let scannedFrom: string | null = null;
   let stopReason: string | null = null;
   for (const sl of daySlices(rg)) {
-    if (Date.now() > deadline) {
-      stopReason = `${Math.round(TREND_DISCOVERY_BUDGET_MS / 1000)}s discovery budget used`;
+    if (discDl.remainingMs() < MIN_QUERY_TIME_MS) {
+      stopReason = `${discDl.label} used up`;
       break;
     }
     try {
@@ -2555,7 +2660,7 @@ export async function executeRunTrends(
       scannedFrom = sl.from;
     } catch (e) {
       if (!isChTimeoutLike(e)) throw e;
-      stopReason = `ClickHouse timeout/limit: ${cut(e instanceof Error ? e.message : String(e), 160)}`;
+      stopReason = stopReasonOf(e);
       break;
     }
   }
@@ -2573,7 +2678,7 @@ export async function executeRunTrends(
     try {
       for (const chunk of chunkArray([...gemHitByGsid.keys()], IN_CHUNK)) {
         const inList = chunk.map(lit).join(",");
-        const bridge = await ch.query(
+        const bridge = await db.query(
           `WITH first_traces AS (
              SELECT argMin(trace_id, ts) AS first_trace
              FROM proxy_requests
@@ -2595,7 +2700,9 @@ export async function executeRunTrends(
     } catch (e) {
       if (!isChTimeoutLike(e)) throw e;
       partial = true;
-      warnings.push("Antigravity Conversation ID bridge timed out; some Gemini skill sessions are reported by fingerprint only");
+      warnings.push(
+        `Antigravity Conversation ID bridge stopped early (${stopReasonOf(e)}); some Gemini skill sessions are reported by fingerprint only`,
+      );
     }
     for (const [gsid, hit] of gemHitByGsid) recordSkillHit(gsidToCid.get(gsid) ?? gsid, hit.skills, hit.first_ts);
   }
@@ -2614,34 +2721,45 @@ export async function executeRunTrends(
 
   const treeThreadMap = new Map<string, T3ThreadRecord>();
   const sidToThreads = new Map<string, T3ThreadRecord[]>();
-  for (const chunk of chunkArray(candidateSids, IN_CHUNK)) {
-    const variants = chunk.flatMap(sessionIdVariants).map(lit).join(",");
-    const rows = await queryThreadsWhere(
-      ch,
-      `provider_session_id IN (${variants}) OR hasAny(provider_session_ids, [${variants}])`,
-      {},
-      1500,
-      tracker,
-    );
-    for (const t of rows) {
-      treeThreadMap.set(nodeKey(t), t);
-      for (const sid of t.provider_session_ids) {
-        if (!sidSkills.has(sid)) continue;
-        let arr = sidToThreads.get(sid);
-        if (!arr) {
-          arr = [];
-          sidToThreads.set(sid, arr);
+  // Sessions whose thread lookup finished; the rest are neither trees nor standalone (see below).
+  const resolvedSids = new Set<string>();
+  const treeSeedKeys = new Set<string>();
+  let treeStop: string | null = null;
+  try {
+    for (const chunk of chunkArray(candidateSids, IN_CHUNK)) {
+      const variants = chunk.flatMap(sessionIdVariants).map(lit).join(",");
+      const rows = await queryThreadsWhere(
+        db,
+        `provider_session_id IN (${variants}) OR hasAny(provider_session_ids, [${variants}])`,
+        {},
+        1500,
+        tracker,
+      );
+      for (const t of rows) {
+        treeThreadMap.set(nodeKey(t), t);
+        treeSeedKeys.add(nodeKey(t));
+        for (const sid of t.provider_session_ids) {
+          if (!sidSkills.has(sid)) continue;
+          let arr = sidToThreads.get(sid);
+          if (!arr) {
+            arr = [];
+            sidToThreads.set(sid, arr);
+          }
+          arr.push(t);
         }
-        arr.push(t);
       }
+      for (const sid of chunk) resolvedSids.add(sid);
     }
-  }
-  const treeSeedKeys = new Set(treeThreadMap.keys());
 
-  if (treeThreadMap.size > 0) {
-    const expOpts: ExpandOpts = { cap: MAX_TREND_THREADS, tracker };
-    await expandAncestors(ch, [...treeThreadMap.values()], treeThreadMap, expOpts);
-    await expandDescendants(ch, [...treeThreadMap.values()], treeThreadMap, expOpts);
+    if (treeThreadMap.size > 0) {
+      const expOpts: ExpandOpts = { cap: MAX_TREND_THREADS, tracker };
+      await expandAncestors(db, [...treeThreadMap.values()], treeThreadMap, expOpts);
+      await expandDescendants(db, [...treeThreadMap.values()], treeThreadMap, expOpts);
+    }
+  } catch (e) {
+    if (!isChTimeoutLike(e)) throw e;
+    treeStop = stopReasonOf(e);
+    partial = true;
   }
 
   const findRootOf = (rec: T3ThreadRecord): T3ThreadRecord => {
@@ -2668,8 +2786,17 @@ export async function executeRunTrends(
     sub.set(nodeKey(rec), rec);
   }
 
+  // N2: runs are selected by START time, like full-send runs: a tree counts only when its root
+  // thread was created inside [from, to) (a skill hit in the window inside an older tree does not
+  // select it); each selected run's full usage is then counted.
+  const excludedTreeKeys = new Set<string>();
+  let unresolvedSkillSids = 0;
   for (const [sid, info] of sidSkills.entries()) {
     if (sidToFullsendRunId.has(sid)) continue;
+    if (!resolvedSids.has(sid)) {
+      unresolvedSkillSids += 1;
+      continue;
+    }
     const linked = sidToThreads.get(sid);
     if (linked?.length) {
       for (const t of linked) {
@@ -2683,6 +2810,11 @@ export async function executeRunTrends(
         }
         const rk = nodeKey(root);
         const runKey = `tree:${root.machine}/${root.thread_id}`;
+        const rootStartMs = parseTsMs(root.created_at || info.first_ts);
+        if (rootStartMs !== null && (rootStartMs < fromMs || rootStartMs >= toMs)) {
+          excludedTreeKeys.add(runKey);
+          continue;
+        }
         let dr = runs.get(runKey);
         if (!dr) {
           const { threads: sub, truncated } = capRunThreads(
@@ -2702,7 +2834,8 @@ export async function executeRunTrends(
             skills: new Set(),
             threads: sub,
             standalone_sids: new Set(),
-            truncated,
+            // A cut-short lookup / expansion may have missed ancestors (wrong root) or descendants.
+            truncated: truncated || treeStop !== null,
           };
           runs.set(runKey, dr);
         }
@@ -2726,6 +2859,12 @@ export async function executeRunTrends(
       }
       for (const sk of info.skills) dr.skills.add(sk);
     }
+  }
+
+  if (treeStop !== null) {
+    warnings.push(
+      `thread resolution for skill sessions stopped early (${treeStop}); ${unresolvedSkillSids} skill session(s) were not linked to a run and are left out, and thread-tree runs may be missing threads (each has complete:false)`,
+    );
   }
 
   // 4. Assign every proxy session to exactly one run (full-send > tree > standalone, then by start),
@@ -2783,12 +2922,18 @@ export async function executeRunTrends(
   }
 
   // 5. Batch-fetch proxy usage once; each session is bounded by its run's thread-derived window
-  //    (same window run_usage uses), not clipped to [from, to].
+  //    (same window run_usage uses), not clipped to [from, to]. Standalone sessions (no T3 thread)
+  //    are fetched over [from - 6h, to + 6h] so a session that really started before `from` is
+  //    seen as such and dropped in step 6 (start-time selection, as for trees and full-send runs).
   const paddedRange: TimeWindow = { from: rg.from, to: shiftIsoBounds(rg.from, rg.to)?.to ?? rg.to };
+  const standaloneRange: TimeWindow = {
+    from: chTime(new Date(fromMs - STANDALONE_PAD_MS)),
+    to: chTime(new Date(toMs + STANDALONE_PAD_MS)),
+  };
   const sessionWindows = new Map<string, TimeWindow>();
   for (const r of selectedRuns) {
     if (r.kind === "standalone_session") {
-      for (const sid of r.standalone_sids) sessionWindows.set(sid, paddedRange);
+      for (const sid of r.standalone_sids) sessionWindows.set(sid, standaloneRange);
       continue;
     }
     let minC: string | null = null;
@@ -2801,10 +2946,25 @@ export async function executeRunTrends(
     for (const t of r.threads.values()) for (const sid of t.provider_session_ids) sessionWindows.set(sid, w);
   }
   const fetchWarnings: string[] = [];
-  const rawUsageRows = await fetchProxyUsageBySessions(ch, [...sessionWindows.keys()], {
-    sessionWindows,
-    warnings: fetchWarnings,
-  });
+  const rawUsageRows: RawSessionGroupRow[] = [];
+  const fetchedSids = new Set<string>();
+  let usageStop: string | null = null;
+  try {
+    await fetchProxyUsageBySessions(db, [...sessionWindows.keys()], {
+      sessionWindows,
+      warnings: fetchWarnings,
+      cols,
+      out: rawUsageRows,
+      done: fetchedSids,
+    });
+  } catch (e) {
+    if (!isChTimeoutLike(e)) throw e;
+    usageStop = stopReasonOf(e);
+    partial = true;
+    warnings.push(
+      `usage fetch stopped early (${usageStop}) after ${fetchedSids.size} of ${sessionWindows.size} session(s); runs with unfetched sessions are undercounted and have complete:false, and standalone sessions without usage are left out`,
+    );
+  }
   warnings.push(...fetchWarnings);
   const { bySession } = priceSessionGroups(rawUsageRows, pricing);
 
@@ -2838,12 +2998,19 @@ export async function executeRunTrends(
   let overallMetered = 0;
   let overallSub = 0;
   let overallComplete = 0;
+  let excludedStandalone = 0;
 
   for (const r of selectedRuns) {
     if (r.kind === "standalone_session") {
       const sid = r.session_id ?? "";
       const s = bySession.get(sid);
       if (!s || s.requests === 0) continue;
+      // N2/N5: start-time selection; the [from - 6h, ...] fetch shows sessions that began earlier.
+      const firstMs = parseTsMs(s.first_ts);
+      if (firstMs !== null && firstMs < fromMs) {
+        excludedStandalone += 1;
+        continue;
+      }
       const complete = s.unpriced_requests === 0;
       if (complete) overallComplete += 1;
       overallCacheSavings = round6(overallCacheSavings + s.cache_savings_usd);
@@ -2925,7 +3092,9 @@ export async function executeRunTrends(
         ),
       })),
     });
-    const runComplete = cov.complete && !r.truncated;
+    const usageMissing =
+      usageStop !== null && tList.some((t) => t.provider_session_ids.some((sid) => !fetchedSids.has(sid)));
+    const runComplete = cov.complete && !r.truncated && !usageMissing;
 
     if (runComplete) overallComplete += 1;
     overallCacheSavings = round6(overallCacheSavings + savings);
@@ -2987,9 +3156,19 @@ export async function executeRunTrends(
     .slice(0, limit)
     .map(formatRunItem);
 
-  let skillsLimit = Math.min(25, agg.skills.length);
-  let runsLimit = limit;
-  const buildOutput = (sLim: number, rLim: number) => ({
+  // N3: output-budget shrinking order: per-skill time series first (keep the most recent
+  // RECENT_BUCKETS points, then drop them), then skills (lowest usage first), and only then runs,
+  // so top_runs / recent_runs stay at the requested `limit` whenever possible.
+  type BucketMode = "full" | "recent" | "none";
+  const RECENT_BUCKETS = 7;
+  const shapeSkills = (sLim: number, mode: BucketMode) =>
+    agg.skills.slice(0, sLim).map((s) => {
+      if (mode === "full") return s;
+      if (mode === "recent") return { ...s, by_bucket: s.by_bucket.slice(-RECENT_BUCKETS) };
+      const { by_bucket: _dropped, ...rest } = s;
+      return rest;
+    });
+  const buildOutput = (sLim: number, rLim: number, mode: BucketMode) => ({
     range: rg,
     bucket,
     filters: {
@@ -3008,28 +3187,50 @@ export async function executeRunTrends(
       subscription_covered_usd: overallSub,
       cache_savings_usd: overallCacheSavings,
     },
-    skills: agg.skills.slice(0, sLim),
+    skills: shapeSkills(sLim, mode),
     skills_truncated: agg.skills.length > sLim,
+    by_bucket_truncated:
+      mode !== "full" &&
+      agg.skills.slice(0, sLim).some((s) => s.by_bucket.length > (mode === "recent" ? RECENT_BUCKETS : 0)),
     top_runs: topRuns.slice(0, rLim),
     recent_runs: recentRuns.slice(0, rLim),
+    selection: {
+      rule: TREND_SELECTION_RULE,
+      trees_started_outside_window: excludedTreeKeys.size,
+      standalone_sessions_started_before_window: excludedStandalone,
+    },
     attribution_note:
       "Per-skill rows attribute the whole run (full-send run or the full tree of the skill-invoking root thread); a run that used several skills appears under each of them, while overall totals count every proxy session once.",
     pricing: pricing.meta,
+    elapsed_ms: Date.now() - startedMs,
   });
 
-  let out = buildOutput(skillsLimit, runsLimit);
-  while ((skillsLimit > 5 || runsLimit > 3) && bytes(JSON.stringify(out)) > OUTPUT_BUDGET) {
-    if (runsLimit > 3) runsLimit = Math.max(3, Math.floor(runsLimit / 2));
-    else skillsLimit = Math.max(5, Math.floor(skillsLimit / 2));
-    out = buildOutput(skillsLimit, runsLimit);
+  let sLim = Math.min(25, agg.skills.length);
+  let rLim = limit;
+  const states: Array<[number, number, BucketMode]> = [
+    [sLim, rLim, "full"],
+    [sLim, rLim, "recent"],
+    [sLim, rLim, "none"],
+  ];
+  while (sLim > 3) states.push([(sLim = Math.max(3, Math.floor(sLim / 2))), rLim, "none"]);
+  while (rLim > 3) states.push([sLim, (rLim = Math.max(3, Math.floor(rLim / 2))), "none"]);
+  while (sLim > 1) states.push([(sLim = Math.max(1, Math.floor(sLim / 2))), rLim, "none"]);
+  while (rLim > 1) states.push([sLim, (rLim = Math.max(1, Math.floor(rLim / 2))), "none"]);
+  let out = buildOutput(...states[0]!);
+  for (const st of states.slice(1)) {
+    if (bytes(JSON.stringify(out)) <= OUTPUT_BUDGET) break;
+    out = buildOutput(...st);
   }
   return out;
 }
 
+const TREND_SELECTION_RULE =
+  "Runs are selected by start time: a full-send run by its first thread / run-id time, a thread tree by its root thread's created_at, a standalone session by its first request, each inside [from, to); each selected run's full usage is counted, even past `to`.";
+
 export const runTrendsTool: ToolDef = {
   name: "run_trends",
   description:
-    "Multi-run token and cost ($) trends across tstack runs (`full-send` driver runs that started in the window, and skill runs like `council`, `sol-loop`, `hill-climb`, `babysit-pr`, `takeover`, `file-pr`). Reports per-skill run counts, average / p50 / p90 / max tokens and $, Metered vs Subscription-Covered $, daily or weekly time series, and costliest + most recent runs (ready for `run_usage`). Window is capped at 14 days; skill discovery scans proxy bodies day by day and returns a partial result (complete:false + warnings) if it hits the ClickHouse time limit. Per-skill rows attribute the whole tree of the skill-invoking root thread, and a run using several skills appears under each skill, while overall totals count every proxy session once.",
+    "Multi-run token and cost ($) trends across tstack runs (`full-send` driver runs that started in the window, and skill runs like `council`, `sol-loop`, `hill-climb`, `babysit-pr`, `takeover`, `file-pr`). Reports per-skill run counts, average / p50 / p90 / max tokens and $, Metered vs Subscription-Covered $, daily or weekly time series, and costliest + most recent runs (ready for `run_usage`). Runs are selected by start time (full-send run start, thread-tree root created_at, standalone session first request inside [from, to)); each selected run's full usage is counted. Window is capped at 14 days. The whole call is bounded to about 45 s: skill discovery scans proxy bodies day by day (newest first) for up to ~20 s, and if that or any later step runs out of time or hits a ClickHouse limit, the result is partial (complete:false + warnings naming what was skipped). Per-skill rows attribute the whole tree of the skill-invoking root thread, and a run using several skills appears under each skill, while overall totals count every proxy session once.",
   schema: {
     from: z.string().optional().describe("Start: ISO time or relative like 7d / 14d / 24h. Default 7d; clamped to at most 14 days before `to`."),
     to: z.string().optional().describe("End: ISO time or relative. Default now."),

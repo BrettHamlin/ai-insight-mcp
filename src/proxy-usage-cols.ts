@@ -34,15 +34,6 @@ export const PROXY_USAGE_COLS = [
   REPORTED_COST_USD_COL,
 ] as const;
 
-/**
- * Column comment set by `sql/proxy_usage_cols_backfill.sql` only after the
- * `MATERIALIZE COLUMN` mutations finish (`mutations_sync = 2`). Until a column
- * carries this marker, un-backfilled parts would compute the MATERIALIZED
- * expression on read (parsing headers / request_body / response_body), so the
- * tools keep using their range-bounded fallback path instead.
- */
-export const PROXY_USAGE_COLS_READY_MARKER = "ai-insight:materialized:v1";
-
 const UUID_RE_STR = "[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}";
 const ANTIGRAVITY_CID_JS_RE = new RegExp(`Conversation ID:\\s*(${UUID_RE_STR})`);
 
@@ -117,6 +108,24 @@ export const REPORTED_COST_USD_MATERIALIZED_EXPR = `if(
   ), 6),
   0.0
 )`;
+
+/**
+ * Version of the MATERIALIZED expressions above (and of `PROXY_SESSION_ID_MATERIALIZED_EXPR`,
+ * which builds on `ANTIGRAVITY_CID_EXPR` / `GEMINI_SESSION_EXPR` / `SESSION_EXPR`).
+ * Bump it (v1 -> v2 -> ...) whenever ANY of these expressions changes, then regenerate both SQL
+ * files and re-run the backfill: parts materialized with the old expression must not count as
+ * ready, and the tools only trust columns whose comment carries the current version.
+ */
+export const PROXY_USAGE_COLS_MATERIALIZED_VERSION = "v1";
+
+/**
+ * Column comment set by `sql/proxy_usage_cols_backfill.sql` only after the
+ * `MATERIALIZE COLUMN` mutations finish (`mutations_sync = 2`). Until a column
+ * carries this marker, un-backfilled parts would compute the MATERIALIZED
+ * expression on read (parsing headers / request_body / response_body), so the
+ * tools keep using their range-bounded fallback path instead.
+ */
+export const PROXY_USAGE_COLS_READY_MARKER = `ai-insight:materialized:${PROXY_USAGE_COLS_MATERIALIZED_VERSION}`;
 
 function extractSystemInstructionText(parsedBody: Record<string, unknown>): string {
   const sys =

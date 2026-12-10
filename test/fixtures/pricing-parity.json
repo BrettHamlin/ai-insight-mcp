@@ -1,5 +1,5 @@
 {
-  "about": "Shared pricing parity cases between ai-insight-mcp src/pricing.ts and T3 Code apps/server/src/usage/usagePricing.ts. Every case must match `expected` in ai-insight (bun test). scripts/pricing-parity.ts also runs T3's module against the same cases: cases without `ai_insight_only` must match T3 exactly; cases with `ai_insight_only` document a deliberate divergence and must still differ from T3 the documented way (so a T3 change that closes or moves the gap is flagged). Costs compare at 6 decimals.",
+  "about": "Shared pricing parity cases between ai-insight-mcp src/pricing.ts and T3 Code apps/server/src/usage/usagePricing.ts. Every case must match `expected` in ai-insight (bun test). scripts/pricing-parity.ts also runs T3's module against the same cases: cases without `ai_insight_only` must match T3 exactly; cases with `ai_insight_only` document a deliberate divergence and must still differ from T3 the documented way (so a T3 change that closes or moves the gap is flagged). Costs compare at 6 decimals. Token normalization (normalizeRequestTokens) has no T3 equivalent (T3 reads already-normalized transcript totals), so it is proxy-specific and covered by test/run-usage.helpers.ts instead.",
   "catalogs": {
     "std": {
       "anthropic/claude-opus-5-5": {
