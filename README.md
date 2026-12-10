@@ -157,8 +157,35 @@ The server stores only the SHA-256 of the bearer token (`MCP_TOKEN_SHA256`).
   max_execution_time=30, max_memory_usage=4 GB), user `insight_mcp` (HOST LOCAL, SELECT on `ai.*`).
 - Config: `server.env` (mode `0600`): `CH_URL CH_USER CH_PASSWORD CH_DATABASE MCP_TOKEN_SHA256 PORT HOST`,
   plus `INGEST_TOKENS_SHA256 INGEST_CH_USER INGEST_CH_PASSWORD` for the ingest route (see "Continuous T3 thread ingest").
-- Update: `deploy/deploy.sh main && sudo systemctl restart ai-insight-mcp`.
+- Update: `deploy/upgrade.sh` (see "Upgrading an install" below). The older `deploy/deploy.sh main && sudo systemctl restart ai-insight-mcp` only updates the code, not the schema.
 - First install (sudo): fill in the placeholders in `deploy/ai-insight-mcp.service`, then `install -m0644 deploy/ai-insight-mcp.service /etc/systemd/system/` and `systemctl daemon-reload && systemctl enable --now ai-insight-mcp`.
+
+## Upgrading an install
+
+One command brings any install (the Linux server or a standalone Mac) up to date:
+
+```sh
+deploy/upgrade.sh            # or: deploy/upgrade.sh --json   (one JSON summary on stdout, logs on stderr)
+deploy/upgrade.sh --dry-run  # show what it would do
+```
+
+It runs these steps in order and stops at the first failure:
+
+1. **Code:** refuses if the checkout has local changes, fetches `origin`, checks out `origin/<ref>` (default `main`, `--ref` to change), runs `bun install --frozen-lockfile --production`, then continues with the new version of the script.
+2. **Schema:** applies each `sql/*.sql` file in setup order (`bootstrap`, `t3_threads`, `t3_ingest`, `gemini_sid`, `proxy_usage_cols`, `proxy_usage_cols_backfill`) unless that exact content (sha256) is already recorded in `ai.schema_migrations`. Every file is safe to re-run. The heavy backfill is recorded without running when its columns already carry the current readiness marker; `--skip-backfill` leaves it for later (`run_usage` / `run_trends` keep their slower fallback meanwhile). On the first run of an existing install every file runs once, including `gemini_sid.sql`'s re-materialize of that column.
+3. **Restart:** only when the code changed, and only services installed on this machine: the `com.ai-insight.*` LaunchAgents on macOS (`launchctl kickstart -k`), or the `ai-insight-mcp` / `t3-thread-sender` units on Linux (`sudo -n systemctl restart`; without passwordless sudo it reports the command to run instead). `--no-restart` skips this.
+4. **Health:** waits for `GET /healthz` on `PORT` from the env file.
+
+Exit `0`: upgraded or already current (warnings such as a restart that needs sudo are in the summary). Exit `1`: failed; the summary names the step.
+
+Config comes from the environment, else the env file (`AI_INSIGHT_ENV_FILE`, default `~/.config/ai-insight-mcp/server.env`):
+
+- `CH_ADMIN_CMD`: the ClickHouse admin client. Default `clickhouse client`, else `clickhouse-client` from `PATH` (the standalone setup's loopback `default` user). For ClickHouse in Docker: `CH_ADMIN_CMD="docker exec -i clickhouse clickhouse-client"`.
+
+The first upgrade of an install older than this command needs the code once by hand:
+`git fetch origin && git checkout --detach origin/main && deploy/upgrade.sh`.
+
+t3-patcher can run it after every patch install (its companion upgrades), so a standalone Mac stays current with T3 Code updates.
 
 ## Query it
 
