@@ -198,6 +198,8 @@ async function upgrade(argv: string[], args: UpgradeArgs, summary: Summary): Pro
     if (!args.fetch && process.env.AI_INSIGHT_UPGRADE_FROM && summary.code_changed) {
       summary.steps.push({ step: "update code", status: "ok", detail: `${summary.from.slice(0, 7)} -> ${summary.to.slice(0, 7)}` });
     }
+    // Written here too (not only by the parent), so a parent from an older version still leaves the flag.
+    if (summary.code_changed && !args.dryRun) writeFileSync(RESTART_PENDING, `${summary.from} -> ${summary.to}\n`);
     summary.restart_pending = existsSync(RESTART_PENDING);
 
     // Dependencies every run: cheap when current, and repairs an install an earlier run left half done.
