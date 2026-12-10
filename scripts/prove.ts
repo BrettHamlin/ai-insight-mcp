@@ -125,6 +125,54 @@ const wantChildren: string[] = (expectCfg.declared?.["full-send"]?.expected ?? e
 const gotChildren = new Set((fs?.expected_children ?? []).map((e: any) => e.child));
 for (const c of wantChildren) if (!gotChildren.has(c)) failures.push(`skill_chains(full-send): expected child ${c} missing from expected_children`);
 if (!wantChildren.length) failures.push("skill_chains(full-send): no expected children configured in skills.expect.json");
+// run_usage on a settled shipped full-send run + thread tree, plus run_trends exact additive invariants.
+const fsq = await call("query", { sql: `SELECT rid, count() AS total_threads FROM (SELECT extract(coalesce(nullIf(extract(project_title, '(fs-[0-9]{8}-[0-9]{6}-[0-9a-f]+)'), ''), nullIf(extract(title, '(fs-[0-9]{8}-[0-9]{6}-[0-9a-f]+)'), ''), extract(branch, '(fs-[0-9]{8}-[0-9]{6}-[0-9a-f]+)')), '(fs-[0-9]{8}-[0-9]{6}-[0-9a-f]+)') AS rid, updated_at, provider_session_id FROM t3_threads FINAL WHERE position(project_title, 'fs-') > 0 OR position(title, 'fs-') > 0 OR position(branch, 'fs-') > 0) WHERE rid != '' GROUP BY rid HAVING countIf(provider_session_id != '') > 0 AND max(updated_at) < now() - INTERVAL 1 HOUR ORDER BY max(updated_at) DESC LIMIT 1` });
+const fsRunId = String(fsq.rows?.[0]?.rid ?? "");
+const fsWantThreads = Number(fsq.rows?.[0]?.total_threads ?? 0);
+if (!fsRunId) failures.push("run_usage: no settled shipped fs-* run found in ai.t3_threads");
+else {
+  const ru = await call("run_usage", { run_id: fsRunId });
+  if (ru.found !== true || ru.kind !== "fullsend_run" || ru.run_id !== fsRunId) {
+    failures.push(`run_usage(${fsRunId}): expected found=true kind=fullsend_run run_id=${fsRunId}, got found=${ru.found} kind=${ru.kind} run_id=${ru.run_id}`);
+  } else {
+    const t = ru.totals;
+    if (t.threads !== fsWantThreads) failures.push(`run_usage(${fsRunId}): threads ${t.threads} !== independent ${fsWantThreads}`);
+    if (t.total_input_tokens !== t.uncached_input_tokens + t.cached_input_tokens + t.cache_write_tokens) {
+      failures.push(`run_usage(${fsRunId}): total_input_tokens ${t.total_input_tokens} !== disjoint sum`);
+    }
+    if (t.total_tokens !== t.total_input_tokens + t.output_tokens) {
+      failures.push(`run_usage(${fsRunId}): total_tokens ${t.total_tokens} !== input + output`);
+    }
+    const splitSum = Math.round((t.metered_usd + t.subscription_covered_usd) * 1e6) / 1e6;
+    if (t.api_equivalent_usd !== splitSum) {
+      failures.push(`run_usage(${fsRunId}): api_equivalent_usd ${t.api_equivalent_usd} !== metered + subscription (${splitSum})`);
+    }
+    const stageThreads = (ru.by_stage ?? []).reduce((a: number, s: any) => a + Number(s.threads), 0);
+    const stageTokens = (ru.by_stage ?? []).reduce((a: number, s: any) => a + Number(s.total_tokens), 0);
+    const modelTokens = (ru.by_model ?? []).reduce((a: number, m: any) => a + Number(m.total_tokens), 0);
+    if (stageThreads !== t.threads) failures.push(`run_usage(${fsRunId}): stage thread sum ${stageThreads} !== ${t.threads}`);
+    if (stageTokens !== t.total_tokens) failures.push(`run_usage(${fsRunId}): stage token sum ${stageTokens} !== ${t.total_tokens}`);
+    if (modelTokens !== t.total_tokens) failures.push(`run_usage(${fsRunId}): model token sum ${modelTokens} !== ${t.total_tokens}`);
+  }
+}
+if (parent) {
+  const tu = await call("run_usage", { thread_id: parent, machine: pMachine, scope: "subtree" });
+  const subtreeStageThreads = (tu.by_stage ?? []).reduce((a: number, s: any) => a + Number(s.threads), 0);
+  if (tu.found !== true || subtreeStageThreads !== tu.totals?.threads) {
+    failures.push(`run_usage(subtree ${pMachine}/${parent}): found=${tu.found} stageThreads=${subtreeStageThreads} totals.threads=${tu.totals?.threads}`);
+  }
+}
+const trends = await call("run_trends", { ...WIN, bucket: "day", limit: 10 });
+const oSplit = Math.round(((trends.overall?.metered_usd ?? -1) + (trends.overall?.subscription_covered_usd ?? -1)) * 1e6) / 1e6;
+if (trends.overall?.api_equivalent_usd !== oSplit) {
+  failures.push(`run_trends: overall api_equivalent_usd ${trends.overall?.api_equivalent_usd} !== metered + subscription (${oSplit})`);
+}
+for (const sk of trends.skills ?? []) {
+  const bucketRuns = (sk.by_bucket ?? []).reduce((a: number, b: any) => a + Number(b.runs), 0);
+  const bucketTokens = (sk.by_bucket ?? []).reduce((a: number, b: any) => a + Number(b.total_tokens), 0);
+  if (bucketRuns !== sk.runs) failures.push(`run_trends(${sk.skill}): bucket runs ${bucketRuns} !== ${sk.runs}`);
+  if (bucketTokens !== sk.total_tokens) failures.push(`run_trends(${sk.skill}): bucket tokens ${bucketTokens} !== ${sk.total_tokens}`);
+}
 if (!(q.rows?.length <= 200 && String(q.rows?.[0]?.request_body ?? "").includes("…[truncated"))) failures.push("query: rows > 200 or body not cut");
 const bad = await fetch(url, { method: "POST", headers: { "content-type": "application/json", accept: "application/json, text/event-stream" }, body: "{}" });
 console.log(`no-token request -> HTTP ${bad.status}`);

@@ -26,6 +26,8 @@ reports. The fixed tools never return bodies; `query` returns whatever you selec
 | `skill_outcomes` | Skills loaded (from proxy bodies) and how those sessions end: finished / ended in a question / error; T3 turn terminal statuses. |
 | `thread_tree` | Parent/child tree of T3 threads (across machines, delegations, and subagents) for a `thread_id`, `session_id`, or `trace_id`, with linked proxy session ids. |
 | `skill_chains` | When a parent skill runs, counts and rates of expected child skills (`called` / `bypassed` / `missing`) split by model and day, with example session and trace IDs. |
+| `run_usage` | Disjoint tokens (`uncached_input`, `cached_input`, `cache_write`, `output`, `reasoning`) and cost (`api_equivalent_usd` split into `metered_usd` vs. `subscription_covered_usd`) for one `full-send` run (`fs-...`), T3 thread tree, proxy `session_id`/`trace_id`, or `project` + `branch`, with stage/model/machine breakdowns and coverage warnings. |
+| `run_trends` | Multi-run token and cost trends (`avg`, `p50`, `p90`, `max` per run, plus daily or weekly time series) across `full-send` runs and `tstack` skills (`council`, `sol-loop`, `test-integrity`, `answer-key`, `file-pr`, …). |
 
 Time ranges: `from` / `to` take ISO times or relative values like `7d`, `24h`
 (default: last 7 days).
@@ -44,6 +46,17 @@ Time ranges: `from` / `to` take ISO times or relative values like `7d`, `24h`
   their ~1 MB bodies for skill markers exceeds the memory cap). Content-less Gemini rows and `grok`/`curl` still fall back to
   30-minute gaps as `gap:<client>:<startMs>`, and `get_conversation` accepts both `gemini:*`
   and `gap:*` ids.
+- **T3 thread ↔ proxy attribution & cost (`sql/proxy_usage_cols.sql`):** `sql/proxy_usage_cols.sql`
+  (regenerate with `bun scripts/gen-proxy-usage-sql.ts > sql/proxy_usage_cols.sql`) materializes
+  `proxy_session_id` (header session ID → Antigravity `Conversation ID: <uuid>` inside
+  `systemInstruction` → `gemini:<16-hex>`, indexed with a bloom filter), `cache_write_tokens`,
+  `reasoning_tokens`, and `reported_cost_usd` (`usage.cost`) at insert time. Before that DDL is
+  applied, `run_usage` and `run_trends` automatically fall back to a 1st-turn `gemini_sid`
+  primary-key bridge without scanning full Gemini bodies. Cost follows T3 Code's pricing waterfall
+  (user `PRICE_OVERRIDES_JSON` / `MODEL_ALIASES_JSON` → provider-reported `usage.cost` → LiteLLM +
+  OpenRouter `/api/v1/models` rate tables → `unpriced`), and splits `api_equivalent_usd` into
+  `metered_usd` (OpenRouter, xAI, direct API keys, or provider-reported cost) plus
+  `subscription_covered_usd` (Antigravity, Claude subscription proxy, Codex subscription proxy).
 - **User turn:** a request whose conversation ends with a user message that has text (tool-loop
   follow-ups end in tool results). Deduped per session + prompt text.
 - **Request size:** the `Content-Length` header.
@@ -400,6 +413,7 @@ machine, do the following:
      ```sh
      "${CH_CLIENT[@]}" --multiquery < sql/bootstrap.sql
      "${CH_CLIENT[@]}" --multiquery < sql/gemini_sid.sql
+     "${CH_CLIENT[@]}" --multiquery < sql/proxy_usage_cols.sql
      ```
    - Generate separate random passwords for the read-only MCP user (`insight_mcp`) and the ingest writer user (`t3_ingest`), and create both users in ClickHouse:
      ```sh
