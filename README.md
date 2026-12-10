@@ -68,6 +68,13 @@ Time ranges: `from` / `to` take ISO times or relative values like `7d`, `24h`
   OpenRouter `/api/v1/models` rate tables → `unpriced`), and splits `api_equivalent_usd` into
   `metered_usd` (OpenRouter, xAI, direct API keys, or provider-reported cost) plus
   `subscription_covered_usd` (Antigravity, Claude subscription proxy, Codex subscription proxy).
+  The pricing core in `src/pricing.ts` is a copy of T3 Code's
+  `apps/server/src/usage/usagePricing.ts`, not an import, so a T3 change can't break this server but
+  can drift from it. `test/fixtures/pricing-parity.json` pins the shared behaviour and the three
+  deliberate divergences (effort-suffixed model ids, `0` reported cost read as absent, router-prefixed
+  ids falling back to the bare name). `bun test` checks this repo against it; run
+  `T3CODE_DIR=~/Code/t3code bun scripts/pricing-parity.ts` after T3 pricing changes to run T3's own
+  module on the same cases (exit 1 on drift).
   Token buckets follow the provider's convention (Anthropic `input_tokens` excludes cache reads and
   writes; Codex / xAI / Antigravity / OpenRouter `input_tokens` includes them). The live rate tables
   are cached for 24 h; if a refresh fails, the previous live table is kept (`pricing.stale: true`)
