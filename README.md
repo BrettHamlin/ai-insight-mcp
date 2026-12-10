@@ -162,7 +162,7 @@ The server stores only the SHA-256 of the bearer token (`MCP_TOKEN_SHA256`).
 
 ## Upgrading an install
 
-One command brings any install (the Linux server or a standalone Mac) up to date:
+One command brings an existing install (the Linux server or a standalone Mac) up to date:
 
 ```sh
 deploy/upgrade.sh            # or: deploy/upgrade.sh --json   (one JSON summary on stdout, logs on stderr)
@@ -171,16 +171,14 @@ deploy/upgrade.sh --dry-run  # show what it would do
 
 It runs these steps in order and stops at the first failure:
 
-1. **Code:** refuses if the checkout has local changes, fetches `origin`, checks out `origin/<ref>` (default `main`, `--ref` to change), runs `bun install --frozen-lockfile --production`, then continues with the new version of the script.
-2. **Schema:** applies each `sql/*.sql` file in setup order (`bootstrap`, `t3_threads`, `t3_ingest`, `gemini_sid`, `proxy_usage_cols`, `proxy_usage_cols_backfill`) unless that exact content (sha256) is already recorded in `ai.schema_migrations`. Every file is safe to re-run. The heavy backfill is recorded without running when its columns already carry the current readiness marker; `--skip-backfill` leaves it for later (`run_usage` / `run_trends` keep their slower fallback meanwhile). On the first run of an existing install every file runs once, including `gemini_sid.sql`'s re-materialize of that column.
-3. **Restart:** only when the code changed, and only services installed on this machine: the `com.ai-insight.*` LaunchAgents on macOS (`launchctl kickstart -k`), or the `ai-insight-mcp` / `t3-thread-sender` units on Linux (`sudo -n systemctl restart`; without passwordless sudo it reports the command to run instead). `--no-restart` skips this.
-4. **Health:** waits for `GET /healthz` on `PORT` from the env file.
+1. **Code:** refuses if the checkout has local changes, or if `HEAD` has commits on no remote branch (`--force` overrides); fetches `origin`, checks out `origin/<ref>` (default `main`, `--ref` to change), then continues with the new version of the script. `bun install --frozen-lockfile --production` runs on every upgrade, so a run that stopped half way is repaired by the next one.
+2. **Schema:** applies each `sql/*.sql` file in setup order (`bootstrap`, `t3_threads`, `t3_ingest`, `gemini_sid`, `proxy_usage_cols`, `proxy_usage_cols_backfill`) unless that exact content (sha256) is already recorded in `ai.schema_migrations`. Every file is idempotent, but two are expensive: `gemini_sid.sql` ends by re-materializing its column (on an install that already has the column and no record yet it is recorded instead), and the backfill rewrites every existing row. The backfill is recorded without running when its columns already carry the current readiness marker, waits for the next upgrade while another mutation on `ai.proxy_requests` is still running, and `--skip-backfill` leaves it for later (`run_usage` / `run_trends` keep their slower fallback meanwhile). Requires the `insight_mcp` ClickHouse user (the files grant to it); a fresh machine still follows "Standalone setup" below once.
+3. **Restart:** when the code changed, in this run or in an earlier run whose restarts didn't all succeed (`~/.local/state/ai-insight-mcp/restart-pending`), restarts the services installed on this machine: the `com.ai-insight.*` LaunchAgents on macOS (`launchctl kickstart -k`), or the `ai-insight-mcp` / `t3-thread-sender` units on Linux (`sudo -n systemctl restart`, no `sudo` as root; without passwordless sudo it reports the command to run, and the next upgrade tries again). `--no-restart` skips this.
+4. **Health:** waits for `GET /healthz` on `PORT` / `HOST` from the env file. Not answering after a restart fails the upgrade.
 
-Exit `0`: upgraded or already current (warnings such as a restart that needs sudo are in the summary). Exit `1`: failed; the summary names the step.
+Exit `0`: upgraded or already current (warnings such as a restart that needs sudo are in the summary). Exit `1`: failed; the summary names the step. Exit `2`: bad arguments.
 
-Config comes from the environment, else the env file (`AI_INSIGHT_ENV_FILE`, default `~/.config/ai-insight-mcp/server.env`):
-
-- `CH_ADMIN_CMD`: the ClickHouse admin client. Default `clickhouse client`, else `clickhouse-client` from `PATH` (the standalone setup's loopback `default` user). For ClickHouse in Docker: `CH_ADMIN_CMD="docker exec -i clickhouse clickhouse-client"`.
+Config: `AI_INSIGHT_ENV_FILE` (default `~/.config/ai-insight-mcp/server.env`) gives `PORT` / `HOST`. `CH_ADMIN_CMD` (environment first, then the env file) is the ClickHouse admin client. Default `clickhouse client`, else `clickhouse-client` from `PATH` (the standalone setup's loopback `default` user). For ClickHouse in Docker: `CH_ADMIN_CMD="docker exec -i clickhouse clickhouse-client"`.
 
 The first upgrade of an install older than this command needs the code once by hand:
 `git fetch origin && git checkout --detach origin/main && deploy/upgrade.sh`.
