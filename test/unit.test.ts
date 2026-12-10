@@ -9,6 +9,8 @@ import { assertGeminiSessions } from "./gemini-sessions.helpers.ts";
 import { assertShipT3Threads, assertThreadTree } from "./thread-tree.helpers.ts";
 import { assertSkillChains } from "./skill-chains.helpers.ts";
 import { assertIngest } from "./ingest.helpers.ts";
+import { assertRunUsage } from "./run-usage.helpers.ts";
+import { aiInsightParityFailures } from "./pricing-parity.ts";
 
 test("server logic: read-only SQL validation, small output, body parsing, ClickHouse escaping", async () => {
   // query validator: one read-only SELECT; literals, heredocs and comments can't fool it
@@ -80,4 +82,8 @@ test("server logic: read-only SQL validation, small output, body parsing, ClickH
   await assertThreadTree();
   await assertSkillChains();
   await assertIngest();
+  await assertRunUsage();
+
+  // Pricing parity with T3 Code's usagePricing.ts (shared cases; see scripts/pricing-parity.ts)
+  expect(aiInsightParityFailures()).toEqual([]);
 });

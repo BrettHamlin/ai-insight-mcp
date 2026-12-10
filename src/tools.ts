@@ -18,6 +18,7 @@ import { MAX_QUERY_ROWS, OUTPUT_BUDGET, STRING_CAP, capStrings, cut, range, vali
 import { threadTreeTool } from "./thread-tree.ts";
 import { ingestFreshness } from "./ingest.ts";
 import { skillChains } from "./skill-chains.ts";
+import { runTrendsTool, runUsageTool } from "./run-usage.ts";
 
 export interface ToolDef {
   name: string;
@@ -107,6 +108,8 @@ const describeData: ToolDef = {
         "Which sessions waste the most context / have poor cache hit rates? (context_waste)",
         "Do Full Send threads finish or end in a question? (skill_outcomes)",
         "After full-send runs, how often is file-pr called, bypassed via gh pr create, or missing? (skill_chains)",
+        "How many tokens and dollars (metered vs subscription-covered) did full-send run fs-... or T3 thread X use? (run_usage)",
+        "What are the daily/weekly token and cost trends across full-send, council, and sol-loop runs? (run_trends)",
       ],
     };
   },
@@ -507,4 +510,4 @@ const skillOutcomes: ToolDef = {
   },
 };
 
-export const TOOLS: ToolDef[] = [describeData, query, getRequest, searchPrompts, getConversation, usageSummary, errors, t3Activity, findCorrections, compareModels, contextWaste, skillOutcomes, threadTreeTool, skillChains];
+export const TOOLS: ToolDef[] = [describeData, query, getRequest, searchPrompts, getConversation, usageSummary, errors, t3Activity, findCorrections, compareModels, contextWaste, skillOutcomes, threadTreeTool, skillChains, runUsageTool, runTrendsTool];
