@@ -102,8 +102,15 @@ function acquireLock(): () => void {
       return () => rmSync(LOCK_FILE, { force: true });
     } catch (e) {
       if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e;
-      const pid = Number(readFileSync(LOCK_FILE, "utf8").trim());
-      const fresh = Date.now() - statSync(LOCK_FILE).mtimeMs < 10_000;
+      let pid: number;
+      let fresh: boolean;
+      try {
+        pid = Number(readFileSync(LOCK_FILE, "utf8").trim());
+        fresh = Date.now() - statSync(LOCK_FILE).mtimeMs < 10_000;
+      } catch (readErr) {
+        if ((readErr as NodeJS.ErrnoException).code === "ENOENT") continue; // released meanwhile: try again
+        throw readErr;
+      }
       if (!Number.isInteger(pid) || pid <= 0 ? fresh : pidAlive(pid)) {
         throw new Error(`another upgrade is running (lock ${LOCK_FILE}${Number.isInteger(pid) && pid > 0 ? `, pid ${pid}` : ""})`);
       }
@@ -267,8 +274,14 @@ async function upgrade(argv: string[], args: UpgradeArgs, summary: Summary): Pro
             "read running mutations",
           ).trim();
           if (running !== "0") {
+            const failing = q(
+              "SELECT any(latest_fail_reason) FROM system.mutations WHERE database = 'ai' AND table = 'proxy_requests' AND NOT is_done AND latest_fail_reason != ''",
+              "read mutation failures",
+            ).trim();
             summary.migrations.push({ name: m.name, action: "wait_for_mutations", status: "skipped" });
-            summary.warnings.push(`backfill not started: ${running} mutation(s) on ai.proxy_requests still running; the next upgrade runs it`);
+            summary.warnings.push(
+              `backfill not started: ${running} mutation(s) on ai.proxy_requests still running; the next upgrade runs it${failing ? ` (one is failing: ${failing.slice(0, 300)})` : ""}`,
+            );
             continue;
           }
         }
@@ -301,13 +314,17 @@ async function upgrade(argv: string[], args: UpgradeArgs, summary: Summary): Pro
     const installed = new Set<string>();
     if (os === "darwin") {
       for (const l of LAUNCHD_LABELS) {
-        const plist = existsSync(join(homedir(), "Library", "LaunchAgents", `${l}.plist`));
-        if (plist || run(["launchctl", "print", `gui/${uid}/${l}`]).code === 0) installed.add(l);
+        if (run(["launchctl", "print", `gui/${uid}/${l}`]).code === 0) installed.add(l);
+        else if (existsSync(join(homedir(), "Library", "LaunchAgents", `${l}.plist`))) {
+          summary.warnings.push(
+            `${l} has a plist but isn't loaded (disabled, or no GUI session for this user); not restarted. Load it with: launchctl bootstrap gui/${uid} ~/Library/LaunchAgents/${l}.plist`,
+          );
+        }
       }
     } else {
       for (const u of SYSTEMD_UNITS) if (run(["systemctl", "cat", u]).code === 0) installed.add(u);
       // A restart someone ran by hand after an earlier upgrade (e.g. one that needed sudo) clears the pending flag.
-      if (summary.restart_pending && !summary.code_changed && installed.size > 0) {
+      if (summary.restart_pending && !summary.code_changed && !args.dryRun && installed.size > 0) {
         const pendingSince = statSync(RESTART_PENDING).mtimeMs;
         const startedAfter = [...installed].every((u) => {
           const v = run(["systemctl", "show", "-p", "ActiveEnterTimestamp", "--value", "--timestamp=unix", u]).out.trim();
@@ -365,7 +382,12 @@ async function upgrade(argv: string[], args: UpgradeArgs, summary: Summary): Pro
       }
       summary.health = healthy ? `ok (${url})` : `not answering on ${url}`;
       if (!healthy) {
-        if (restarted) throw new Error(`the MCP server isn't answering on ${url} after the restart`);
+        if (restarted) {
+          // Keep the restart pending so the next upgrade restarts again instead of reporting "already current".
+          writeFileSync(RESTART_PENDING, `health failed after restart at ${new Date().toISOString()}\n`);
+          summary.restart_pending = true;
+          throw new Error(`the MCP server isn't answering on ${url} after the restart`);
+        }
         summary.warnings.push(summary.health);
       }
     }
