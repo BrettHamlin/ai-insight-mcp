@@ -3,7 +3,7 @@
 // `hill-climb`, `babysit-pr`, `takeover`, `file-pr`), plus multi-run skill trends.
 
 import { z } from "zod";
-import type { ClickHouse, Row } from "./ch.ts";
+import { chErrorCode, type ClickHouse, type Row } from "./ch.ts";
 import { GEMINI_CLIENT, GEMINI_SID_COL } from "./gemini-sessions.ts";
 import { ingestFreshness, type IngestFreshness } from "./ingest.ts";
 import {
@@ -30,13 +30,70 @@ import {
 import { SESSION_EXPR, lit } from "./sql.ts";
 import type { T3ThreadRecord } from "./thread-tree.ts";
 import type { ToolDef } from "./tools.ts";
-import { OUTPUT_BUDGET, type Range, bytes, cut, range } from "./util.ts";
+import { OUTPUT_BUDGET, type Range, bytes, chTime, cut, range } from "./util.ts";
 
 export const FULLSEND_RUN_ID_RE = /(fs-\d{8}-\d{6}-[0-9a-f]+)/;
 
 const IN_CHUNK = 500;
 const MAX_RUN_THREADS = 600;
 const MAX_BFS_DEPTH = 15;
+/** Global thread cap for `run_trends` shared expansions (each run/tree is then capped at `MAX_RUN_THREADS`). */
+const MAX_TREND_THREADS = 6000;
+/** `run_trends` window cap. */
+const MAX_TREND_WINDOW_MS = 14 * 86_400_000;
+/** Wall-clock budget for the `run_trends` skill-discovery scan (day slices, newest first). */
+const TREND_DISCOVERY_BUDGET_MS = 40_000;
+/** Bounded default window for fallback scans when neither an explicit range nor a hint window exists. */
+const DEFAULT_FALLBACK_DAYS = 30;
+/** Requests whose total input exceeds this are counted in `long_context_requests` (LiteLLM tier rates ignored). */
+export const LONG_CONTEXT_INPUT_TOKENS = 200_000;
+
+const UUID_SHAPED_RE = /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/;
+
+/** Canonical session id: trimmed, and lowercased when UUID-shaped (proxy and T3 may differ in case). */
+export function normalizeSessionId(sid: string): string {
+  const s = (sid ?? "").trim();
+  return UUID_SHAPED_RE.test(s) ? s.toLowerCase() : s;
+}
+
+/** IN-list variants so a case-sensitive column still matches a UUID stored in either case. */
+function sessionIdVariants(sid: string): string[] {
+  const s = normalizeSessionId(sid);
+  return UUID_SHAPED_RE.test(s) ? [s, s.toUpperCase()] : [s];
+}
+
+/** Records whether any thread cap / LIMIT truncated a resolution. */
+interface CapTracker {
+  hit: boolean;
+  notes: Set<string>;
+}
+
+function newCapTracker(): CapTracker {
+  return { hit: false, notes: new Set() };
+}
+
+function noteCap(tracker: CapTracker | undefined, note: string): void {
+  if (!tracker) return;
+  tracker.hit = true;
+  tracker.notes.add(note);
+}
+
+function capWarning(tracker: CapTracker): string {
+  return `thread resolution was truncated (${[...tracker.notes].sort().join("; ")}); totals may be incomplete`;
+}
+
+/** ClickHouse timeout / too-slow / memory-limit errors (and client-side aborts) that justify a partial result. */
+export function isChTimeoutLike(e: unknown): boolean {
+  const code = chErrorCode(e);
+  if (code === 159 || code === 160 || code === 241) return true;
+  const msg = e instanceof Error ? e.message : String(e);
+  return /timed out|timeout exceeded|TIMEOUT_EXCEEDED|MEMORY_LIMIT_EXCEEDED|TOO_SLOW/i.test(msg);
+}
+
+interface TimeWindow {
+  from: string;
+  to: string;
+}
 
 const THREAD_COLS = `machine, environment_id, thread_id, project_id, project_title, title,
   provider, driver, provider_instance_id, model, status, creation_source, branch,
@@ -63,11 +120,11 @@ function chunkArray<T>(items: readonly T[], size: number): T[][] {
 
 function normalizeThreadRow(r: Row): T3ThreadRecord {
   const rawIds = Array.isArray(r.provider_session_ids) ? r.provider_session_ids.map(str).filter(Boolean) : [];
-  const primary = str(r.provider_session_id).trim();
+  const primary = normalizeSessionId(str(r.provider_session_id));
   const sids: string[] = [];
   if (primary) sids.push(primary);
   for (const s of rawIds) {
-    const clean = s.trim();
+    const clean = normalizeSessionId(s);
     if (clean && !sids.includes(clean)) sids.push(clean);
   }
   return {
@@ -124,9 +181,20 @@ export function classifyFullsendThread(input: {
   const t = rawTitle && rawTitle !== "Deleted thread" ? rawTitle : "";
   const s = `${t} ${p}`;
 
+  // Builder / fix-builder threads are also recognisable from their branch or project
+  // (`fullsend-build-<runId>*`, `fullsend-fix-builder-<runId>-*`, `fullsend-fix-<runId>-*`), which
+  // survive the title being replaced by "Deleted thread". Checker / arbiter threads live in
+  // `fullsend-checker-<runId>-*` projects and are never classified as builders by branch.
+  const isCheckerProject = p.startsWith("fullsend-checker-");
+  const builderRef = (re: RegExp) => !isCheckerProject && (re.test(b) || re.test(p));
+  const BUILD_RE = /(?:^|\/)fullsend-build-/;
+  const FIX_RE = /(?:^|\/)fullsend-fix-/;
+
   let stage = "other";
   if (t.startsWith("fullsend-build-")) stage = "build";
   else if (t.startsWith("fullsend-fix-builder-") || t.startsWith("fullsend-fix-")) stage = "fix_builder";
+  else if (builderRef(BUILD_RE)) stage = "build";
+  else if (builderRef(FIX_RE)) stage = "fix_builder";
   else if (/(?:^|-)split(?:-|$)/.test(t) || /(?:^|-)split(?:-|$)/.test(p)) stage = "split";
   else if (s.includes("-harness-")) stage = "harness";
   else if (s.includes("-grade-")) stage = "grade";
@@ -611,12 +679,13 @@ interface RawSessionGroupRow {
   reasoning_tokens: number;
   reported_cost_usd: number;
   has_reported_cost: boolean;
+  long_context_requests: number;
 }
 
 function parseRawGroupRow(r: Row, sidOverride?: string): RawSessionGroupRow {
   const repCost = num(r.reported_cost_usd);
   return {
-    sid: sidOverride ?? str(r.sid),
+    sid: normalizeSessionId(sidOverride ?? str(r.sid)),
     proxy_host: str(r.proxy_host),
     provider: str(r.provider),
     client: str(r.client),
@@ -634,10 +703,11 @@ function parseRawGroupRow(r: Row, sidOverride?: string): RawSessionGroupRow {
     reasoning_tokens: num(r.reasoning_tokens),
     reported_cost_usd: repCost,
     has_reported_cost: Boolean(num(r.has_reported_cost)) || repCost > 0,
+    long_context_requests: num(r.long_context_requests),
   };
 }
 
-function shiftIsoBounds(minTs: string | null, maxTs: string | null): { from: string; to: string } | null {
+function shiftIsoBounds(minTs: string | null, maxTs: string | null): TimeWindow | null {
   if (!minTs || !maxTs) return null;
   const t0 = Date.parse(minTs.includes("T") ? minTs : `${minTs.replace(" ", "T")}Z`);
   const t1 = Date.parse(maxTs.includes("T") ? maxTs : `${maxTs.replace(" ", "T")}Z`);
@@ -648,32 +718,119 @@ function shiftIsoBounds(minTs: string | null, maxTs: string | null): { from: str
   return { from, to };
 }
 
+function windowCond(w: TimeWindow): string {
+  return `(ts >= toDateTime64(${lit(w.from)}, 3, 'UTC') AND ts < toDateTime64(${lit(w.to)}, 3, 'UTC'))`;
+}
+
+function unionWindow(ws: readonly TimeWindow[]): TimeWindow | null {
+  let best: { from: string; to: string; fromMs: number; toMs: number } | null = null;
+  for (const w of ws) {
+    const f = parseTsMs(w.from);
+    const t = parseTsMs(w.to);
+    if (f === null || t === null) continue;
+    if (!best) {
+      best = { from: w.from, to: w.to, fromMs: f, toMs: t };
+      continue;
+    }
+    if (f < best.fromMs) {
+      best.from = w.from;
+      best.fromMs = f;
+    }
+    if (t > best.toMs) {
+      best.to = w.to;
+      best.toMs = t;
+    }
+  }
+  return best ? { from: best.from, to: best.to } : null;
+}
+
+function defaultFallbackWindow(): TimeWindow {
+  const now = Date.now();
+  return {
+    from: chTime(new Date(now - DEFAULT_FALLBACK_DAYS * 86_400_000)),
+    to: chTime(new Date(now + 3_600_000)),
+  };
+}
+
+/**
+ * `(sid IN (...) AND ts-window) OR ...` for one chunk of sessions grouped by
+ * their window, plus an outer union-window bound for primary-key pruning.
+ */
+function sessionWindowPredicate(
+  sidExpr: string,
+  sids: readonly string[],
+  windowOf: (sid: string) => TimeWindow | null,
+): { predicate: string; outer: string } {
+  const groups = new Map<string, { w: TimeWindow | null; sids: string[] }>();
+  for (const sid of sids) {
+    const w = windowOf(sid);
+    const key = w ? `${w.from}|${w.to}` : "*";
+    let g = groups.get(key);
+    if (!g) {
+      g = { w, sids: [] };
+      groups.set(key, g);
+    }
+    g.sids.push(sid);
+  }
+  const parts: string[] = [];
+  const ws: TimeWindow[] = [];
+  let allWindowed = true;
+  for (const g of groups.values()) {
+    const inList = g.sids.flatMap(sessionIdVariants).map(lit).join(",");
+    if (g.w) {
+      parts.push(`(${sidExpr} IN (${inList}) AND ${windowCond(g.w)})`);
+      ws.push(g.w);
+    } else {
+      allWindowed = false;
+      parts.push(`(${sidExpr} IN (${inList}))`);
+    }
+  }
+  const u = allWindowed ? unionWindow(ws) : null;
+  return {
+    predicate: parts.length === 1 ? parts[0]! : `(${parts.join(" OR ")})`,
+    outer: u ? windowCond(u) : "1",
+  };
+}
+
 /**
  * Fetch grouped `proxy_requests` token/cost rows for a list of canonical session IDs.
- * - Uses `PREWHERE proxy_session_id IN (...)` when `sql/proxy_usage_cols.sql` is applied (~15ms).
- * - Falls back seamlessly on unmigrated ClickHouse using header-only scans for non-Gemini
- *   plus the `gemini_sid -> argMin(trace_id, ts)` primary-key bridge for Antigravity UUIDs (~1s).
+ * Each session is bounded by `explicitRange ?? sessionWindows.get(sid) ?? hintWindow`.
+ * - Uses `PREWHERE proxy_session_id IN (...)` once `sql/proxy_usage_cols_backfill.sql`
+ *   has run (readiness marker present), plus the time window as a primary-key prune.
+ * - Otherwise falls back to header-only scans for non-Gemini plus the
+ *   `gemini_sid -> argMin(trace_id, ts)` primary-key bridge for Antigravity UUIDs. Every
+ *   fallback scan is time-bounded; with no window at all it uses the last 30 days and
+ *   pushes a coverage warning into `opts.warnings`.
  */
 async function fetchProxyUsageBySessions(
   ch: ClickHouse,
   sessionIds: readonly string[],
-  opts: { explicitRange?: Range | null; hintWindow?: { from: string; to: string } | null } = {},
+  opts: {
+    explicitRange?: Range | null;
+    hintWindow?: TimeWindow | null;
+    sessionWindows?: ReadonlyMap<string, TimeWindow>;
+    warnings?: string[];
+  } = {},
 ): Promise<RawSessionGroupRow[]> {
-  const uniqueSids = [...new Set(sessionIds.map((s) => s.trim()).filter(Boolean))];
+  const uniqueSids = [...new Set(sessionIds.map(normalizeSessionId).filter(Boolean))];
   if (!uniqueSids.length) return [];
 
   const cols = await detectProxyUsageCols(ch);
-  const cwExpr = cols.hasCacheWriteTokens ? CACHE_WRITE_TOKENS_COL : CACHE_WRITE_TOKENS_MATERIALIZED_EXPR;
-  const rtExpr = cols.hasReasoningTokens ? REASONING_TOKENS_COL : REASONING_TOKENS_MATERIALIZED_EXPR;
-  const rcExpr = cols.hasReportedCostUsd ? REPORTED_COST_USD_COL : REPORTED_COST_USD_MATERIALIZED_EXPR;
+  // Raw columns are table-qualified so they never resolve to the same-named SELECT aliases below
+  // (e.g. `sum(input_tokens) AS input_tokens`), which would nest aggregates.
+  const q = (c: string) => `proxy_requests.${c}`;
+  const cwExpr = cols.hasCacheWriteTokens ? q(CACHE_WRITE_TOKENS_COL) : CACHE_WRITE_TOKENS_MATERIALIZED_EXPR;
+  const rtExpr = cols.hasReasoningTokens ? q(REASONING_TOKENS_COL) : REASONING_TOKENS_MATERIALIZED_EXPR;
+  const rcExpr = cols.hasReportedCostUsd ? q(REPORTED_COST_USD_COL) : REPORTED_COST_USD_MATERIALIZED_EXPR;
+  const longCtxExpr = `if(provider = 'claude' OR (provider = '' AND client = 'claude-cli'),
+        ${q("input_tokens")} + ${q("cached_tokens")} + ${cwExpr},
+        greatest(${q("input_tokens")}, ${q("cached_tokens")} + ${cwExpr})) > ${LONG_CONTEXT_INPUT_TOKENS}`;
 
-  const params: Record<string, string | number> = {};
-  let rangeCond = "1";
-  if (opts.explicitRange) {
-    rangeCond = "ts >= toDateTime64({from:String}, 3, 'UTC') AND ts < toDateTime64({to:String}, 3, 'UTC')";
-    params.from = opts.explicitRange.from;
-    params.to = opts.explicitRange.to;
-  }
+  const explicit: TimeWindow | null = opts.explicitRange
+    ? { from: opts.explicitRange.from, to: opts.explicitRange.to }
+    : null;
+  const windowOf = (sid: string): TimeWindow | null =>
+    explicit ?? opts.sessionWindows?.get(sid) ?? opts.hintWindow ?? null;
 
   const aggSelect = (sidSelect: string) => `SELECT ${sidSelect} AS sid,
       proxy_host, provider, client, model, auth_label,
@@ -683,45 +840,56 @@ async function fetchProxyUsageBySessions(
       sum(duration_ms) AS duration_ms,
       min(ts) AS first_ts,
       max(ts) AS last_ts,
-      sum(input_tokens) AS input_tokens,
-      sum(cached_tokens) AS cached_tokens,
+      sum(${q("input_tokens")}) AS input_tokens,
+      sum(${q("cached_tokens")}) AS cached_tokens,
       sum(${cwExpr}) AS cache_write_tokens,
-      sum(output_tokens) AS output_tokens,
+      sum(${q("output_tokens")}) AS output_tokens,
       sum(${rtExpr}) AS reasoning_tokens,
-      sum(${rcExpr}) AS reported_cost_usd`;
+      sum(${rcExpr}) AS reported_cost_usd,
+      countIf(${longCtxExpr}) AS long_context_requests`;
+  const groupBy = "GROUP BY sid, proxy_host, provider, client, model, auth_label, has_reported_cost";
 
   const out: RawSessionGroupRow[] = [];
 
   if (cols.hasProxySessionId) {
     for (const chunk of chunkArray(uniqueSids, IN_CHUNK)) {
-      const inList = chunk.map(lit).join(",");
+      const inList = chunk.flatMap(sessionIdVariants).map(lit).join(",");
+      const { predicate, outer } = sessionWindowPredicate(PROXY_SESSION_ID_COL, chunk, windowOf);
       const rows = await ch.query(
         `${aggSelect(PROXY_SESSION_ID_COL)}
          FROM proxy_requests
          PREWHERE ${PROXY_SESSION_ID_COL} IN (${inList})
-         WHERE ${rangeCond}
-         GROUP BY sid, proxy_host, provider, client, model, auth_label, has_reported_cost`,
-        params,
+         WHERE ${outer} AND ${predicate}
+         ${groupBy}`,
       );
       for (const r of rows) out.push(parseRawGroupRow(r));
     }
     return out;
   }
 
-  // Fallback path when `proxy_session_id` has not yet been added to `proxy_requests`:
+  // Fallback path (materialized columns missing or not yet backfilled): never scan unbounded.
+  const unwindowed = uniqueSids.filter((s) => !windowOf(s));
+  const defaultWin = unwindowed.length ? defaultFallbackWindow() : null;
+  if (defaultWin) {
+    opts.warnings?.push(
+      `no time range or thread window for ${unwindowed.length} session(s); the unmigrated fallback scan was limited to the last ${DEFAULT_FALLBACK_DAYS} days (pass from/to to widen it)`,
+    );
+  }
+  const fbWindowOf = (sid: string): TimeWindow => windowOf(sid) ?? defaultWin!;
+
   const geminiHashSids = uniqueSids.filter((s) => s.startsWith("gemini:"));
   const otherSids = uniqueSids.filter((s) => !s.startsWith("gemini:") && !s.startsWith("gap:"));
 
   // 1. Direct `gemini:<16-hex>` lookups via materialized `gemini_sid`.
   for (const chunk of chunkArray(geminiHashSids, IN_CHUNK)) {
     const inList = chunk.map(lit).join(",");
+    const { predicate, outer } = sessionWindowPredicate(GEMINI_SID_COL, chunk, fbWindowOf);
     const rows = await ch.query(
       `${aggSelect(GEMINI_SID_COL)}
        FROM proxy_requests
        PREWHERE ${GEMINI_SID_COL} IN (${inList})
-       WHERE ${rangeCond} AND client = '${GEMINI_CLIENT}' AND ${SESSION_EXPR} = ''
-       GROUP BY sid, proxy_host, provider, client, model, auth_label, has_reported_cost`,
-      params,
+       WHERE ${outer} AND ${predicate} AND client = '${GEMINI_CLIENT}' AND ${SESSION_EXPR} = ''
+       ${groupBy}`,
     );
     for (const r of rows) out.push(parseRawGroupRow(r));
   }
@@ -731,13 +899,12 @@ async function fetchProxyUsageBySessions(
   // 2. Non-Gemini header-based sessions (zero `request_body` reads).
   const trimmedHeaderSid = `trimRight(${SESSION_EXPR}, '\\r ')`;
   for (const chunk of chunkArray(otherSids, IN_CHUNK)) {
-    const inList = chunk.map(lit).join(",");
+    const { predicate, outer } = sessionWindowPredicate(trimmedHeaderSid, chunk, fbWindowOf);
     const rows = await ch.query(
       `${aggSelect(trimmedHeaderSid)}
        FROM proxy_requests
-       WHERE ${rangeCond} AND client != '${GEMINI_CLIENT}' AND ${trimmedHeaderSid} IN (${inList})
-       GROUP BY sid, proxy_host, provider, client, model, auth_label, has_reported_cost`,
-      params,
+       WHERE ${outer} AND client != '${GEMINI_CLIENT}' AND ${predicate}
+       ${groupBy}`,
     );
     for (const r of rows) out.push(parseRawGroupRow(r));
   }
@@ -745,57 +912,47 @@ async function fetchProxyUsageBySessions(
   // 3. Antigravity UUID sessions via `gemini_sid -> argMin(trace_id, ts)` primary-key bridge.
   // Because `gemini_sid` hashes `systemInstruction`, every row sharing a `gemini_sid` carries
   // the exact same `Conversation ID: <uuid>`.
-  const uuidCandidates = otherSids.filter((s) => /^[0-9a-fA-F-]{36}$/.test(s));
+  const uuidCandidates = otherSids.filter((s) => UUID_SHAPED_RE.test(s));
   if (uuidCandidates.length) {
-    const wantedLower = new Map<string, string>();
-    for (const u of uuidCandidates) wantedLower.set(u.toLowerCase(), u.toLowerCase());
-
-    const bridgeParams: Record<string, string | number> = { ...params };
-    let bridgeWindowCond = rangeCond;
-    if (!opts.explicitRange && opts.hintWindow) {
-      bridgeWindowCond =
-        "ts >= toDateTime64({hfrom:String}, 3, 'UTC') AND ts < toDateTime64({hto:String}, 3, 'UTC')";
-      bridgeParams.hfrom = opts.hintWindow.from;
-      bridgeParams.hto = opts.hintWindow.to;
-    }
+    const wanted = new Set(uuidCandidates);
+    const bridgeWin = unionWindow(uuidCandidates.map(fbWindowOf)) ?? defaultFallbackWindow();
+    const bridgeCond = windowCond(bridgeWin);
 
     const bridgeRows = await ch.query(
       `WITH first_traces AS (
          SELECT argMin(trace_id, ts) AS first_trace
          FROM proxy_requests
-         WHERE ${bridgeWindowCond} AND client = '${GEMINI_CLIENT}' AND ${GEMINI_SID_COL} != ''
+         WHERE ${bridgeCond} AND client = '${GEMINI_CLIENT}' AND ${GEMINI_SID_COL} != ''
          GROUP BY ${GEMINI_SID_COL}
        )
        SELECT ${GEMINI_SID_COL} AS gsid, (${ANTIGRAVITY_CID_EXPR}) AS ag_cid
        FROM proxy_requests
        PREWHERE trace_id IN (SELECT first_trace FROM first_traces)
-       WHERE ${bridgeWindowCond} AND client = '${GEMINI_CLIENT}' AND position(request_body, 'Conversation ID:') > 0`,
-      bridgeParams,
+       WHERE ${bridgeCond} AND client = '${GEMINI_CLIENT}' AND position(request_body, 'Conversation ID:') > 0`,
     );
 
     const gsidToAgCid = new Map<string, string>();
     for (const r of bridgeRows) {
       const gsid = str(r.gsid);
       const ag = str(r.ag_cid).toLowerCase();
-      if (gsid && ag && wantedLower.has(ag)) {
-        gsidToAgCid.set(gsid, ag);
-      }
+      if (gsid && ag && wanted.has(ag)) gsidToAgCid.set(gsid, ag);
     }
 
     const matchedGsids = [...gsidToAgCid.keys()];
     for (const chunk of chunkArray(matchedGsids, IN_CHUNK)) {
       const inList = chunk.map(lit).join(",");
+      const { predicate, outer } = sessionWindowPredicate(GEMINI_SID_COL, chunk, (g) =>
+        fbWindowOf(gsidToAgCid.get(g) ?? ""),
+      );
       const rows = await ch.query(
         `${aggSelect(GEMINI_SID_COL)}
          FROM proxy_requests
          PREWHERE ${GEMINI_SID_COL} IN (${inList})
-         WHERE ${rangeCond} AND client = '${GEMINI_CLIENT}'
-         GROUP BY sid, proxy_host, provider, client, model, auth_label, has_reported_cost`,
-        params,
+         WHERE ${outer} AND ${predicate} AND client = '${GEMINI_CLIENT}'
+         ${groupBy}`,
       );
       for (const r of rows) {
-        const gsid = str(r.sid);
-        const mapped = gsidToAgCid.get(gsid);
+        const mapped = gsidToAgCid.get(str(r.sid));
         if (mapped) out.push(parseRawGroupRow(r, mapped));
       }
     }
@@ -854,51 +1011,72 @@ async function queryThreadsWhere(
   whereSql: string,
   params: Record<string, string | number> = {},
   limit = MAX_RUN_THREADS,
+  tracker?: CapTracker,
 ): Promise<T3ThreadRecord[]> {
   const rows = await ch.query(
     `SELECT ${THREAD_COLS} FROM t3_threads FINAL WHERE ${whereSql} LIMIT ${limit}`,
     params,
   );
+  if (rows.length >= limit) noteCap(tracker, `t3_threads query hit LIMIT ${limit}`);
   return rows.map(normalizeThreadRow);
+}
+
+interface ExpandOpts {
+  cap?: number;
+  tracker?: CapTracker;
 }
 
 async function expandDescendants(
   ch: ClickHouse,
   seeds: readonly T3ThreadRecord[],
   existing?: Map<string, T3ThreadRecord>,
+  opts: ExpandOpts = {},
 ): Promise<Map<string, T3ThreadRecord>> {
+  const cap = opts.cap ?? MAX_RUN_THREADS;
   const all = existing ?? new Map<string, T3ThreadRecord>();
   let frontier: T3ThreadRecord[] = [];
   for (const s of seeds) {
     const k = nodeKey(s);
-    if (!all.has(k)) {
-      all.set(k, s);
-      frontier.push(s);
-    } else {
-      frontier.push(s);
-    }
+    if (!all.has(k)) all.set(k, s);
+    frontier.push(s);
   }
 
-  for (let depth = 0; depth < MAX_BFS_DEPTH && frontier.length && all.size < MAX_RUN_THREADS; depth++) {
+  let depth = 0;
+  for (; depth < MAX_BFS_DEPTH && frontier.length && all.size < cap; depth++) {
     const tids = [...new Set(frontier.map((f) => f.thread_id).filter(Boolean))];
-    if (!tids.length) break;
+    if (!tids.length) {
+      frontier = [];
+      break;
+    }
     const nextFrontier: T3ThreadRecord[] = [];
     for (const chunk of chunkArray(tids, IN_CHUNK)) {
       const inList = chunk.map(lit).join(",");
       const rows = await queryThreadsWhere(
         ch,
         `parent_thread_id IN (${inList}) OR delegated_from_thread_id IN (${inList}) OR handoff_source_thread_id IN (${inList})`,
+        {},
+        cap,
+        opts.tracker,
       );
       for (const c of rows) {
         if (!frontier.some((p) => isDirectChildOf(c, p))) continue;
         const ck = nodeKey(c);
-        if (!all.has(ck) && all.size < MAX_RUN_THREADS) {
-          all.set(ck, c);
-          nextFrontier.push(c);
+        if (all.has(ck)) continue;
+        if (all.size >= cap) {
+          noteCap(opts.tracker, `descendant expansion hit the ${cap}-thread cap`);
+          continue;
         }
+        all.set(ck, c);
+        nextFrontier.push(c);
       }
     }
     frontier = nextFrontier;
+  }
+  if (frontier.length) {
+    noteCap(
+      opts.tracker,
+      all.size >= cap ? `descendant expansion hit the ${cap}-thread cap` : `descendant expansion hit depth ${MAX_BFS_DEPTH}`,
+    );
   }
   return all;
 }
@@ -907,9 +1085,11 @@ async function expandAncestors(
   ch: ClickHouse,
   seeds: readonly T3ThreadRecord[],
   all: Map<string, T3ThreadRecord>,
+  opts: ExpandOpts = {},
 ): Promise<void> {
+  const cap = opts.cap ?? MAX_RUN_THREADS;
   let frontier = [...seeds];
-  for (let depth = 0; depth < MAX_BFS_DEPTH && frontier.length && all.size < MAX_RUN_THREADS; depth++) {
+  for (let depth = 0; depth < MAX_BFS_DEPTH && frontier.length; depth++) {
     const needed = new Set<string>();
     for (const c of frontier) {
       if (c.parent_thread_id && !all.has(`${c.machine}\u0000${c.parent_thread_id}`)) {
@@ -918,22 +1098,70 @@ async function expandAncestors(
       if (c.delegated_from_thread_id) needed.add(c.delegated_from_thread_id);
       if (c.handoff_source_thread_id) needed.add(c.handoff_source_thread_id);
     }
-    if (!needed.size) break;
+    if (!needed.size) return;
+    if (all.size >= cap) {
+      noteCap(opts.tracker, `ancestor expansion hit the ${cap}-thread cap`);
+      return;
+    }
     const nextFrontier: T3ThreadRecord[] = [];
     for (const chunk of chunkArray([...needed], IN_CHUNK)) {
       const inList = chunk.map(lit).join(",");
-      const rows = await queryThreadsWhere(ch, `thread_id IN (${inList})`);
+      const rows = await queryThreadsWhere(ch, `thread_id IN (${inList})`, {}, cap, opts.tracker);
       for (const p of rows) {
         if (!frontier.some((c) => isDirectChildOf(c, p))) continue;
         const pk = nodeKey(p);
-        if (!all.has(pk) && all.size < MAX_RUN_THREADS) {
-          all.set(pk, p);
-          nextFrontier.push(p);
+        if (all.has(pk)) continue;
+        if (all.size >= cap) {
+          noteCap(opts.tracker, `ancestor expansion hit the ${cap}-thread cap`);
+          continue;
         }
+        all.set(pk, p);
+        nextFrontier.push(p);
       }
     }
     frontier = nextFrontier;
+    if (depth === MAX_BFS_DEPTH - 1 && frontier.length) {
+      noteCap(opts.tracker, `ancestor expansion hit depth ${MAX_BFS_DEPTH}`);
+    }
   }
+}
+
+/**
+ * Latest non-"Deleted thread" title per thread across ReplacingMergeTree versions
+ * (non-FINAL read), for threads whose current title is "Deleted thread" or empty.
+ */
+async function resolveLiveTitles(
+  ch: ClickHouse,
+  threads: Iterable<T3ThreadRecord>,
+): Promise<Map<string, string>> {
+  const out = new Map<string, string>();
+  const want = new Map<string, Set<string>>();
+  for (const t of threads) {
+    if (t.title && t.title !== "Deleted thread") continue;
+    let s = want.get(t.thread_id);
+    if (!s) {
+      s = new Set();
+      want.set(t.thread_id, s);
+    }
+    s.add(t.machine);
+  }
+  if (!want.size) return out;
+  for (const chunk of chunkArray([...want.keys()], IN_CHUNK)) {
+    const inList = chunk.map(lit).join(",");
+    const rows = await ch.query(
+      `SELECT machine, thread_id, argMaxIf(title, updated_at, title != 'Deleted thread' AND title != '') AS live_title
+       FROM t3_threads
+       WHERE thread_id IN (${inList})
+       GROUP BY machine, thread_id`,
+    );
+    for (const r of rows) {
+      const tid = str(r.thread_id);
+      const m = str(r.machine);
+      const title = str(r.live_title);
+      if (title && want.get(tid)?.has(m)) out.set(`${m}\u0000${tid}`, title);
+    }
+  }
+  return out;
 }
 
 function computeDepths(all: Map<string, T3ThreadRecord>, seedKeys?: Set<string>, subtreeOnly = false): Map<string, number> {
@@ -978,39 +1206,48 @@ function computeDepths(all: Map<string, T3ThreadRecord>, seedKeys?: Set<string>,
   return depths;
 }
 
-async function fetchFullsendThreads(ch: ClickHouse, runId: string, machine?: string): Promise<Map<string, T3ThreadRecord>> {
+async function fetchFullsendThreads(
+  ch: ClickHouse,
+  runId: string,
+  machine?: string,
+  tracker?: CapTracker,
+): Promise<Map<string, T3ThreadRecord>> {
   const machineCond = machine ? " AND machine = {m:String}" : "";
   const seeds = await queryThreadsWhere(
     ch,
     `(position(project_title, {rid:String}) > 0 OR position(title, {rid:String}) > 0 OR position(branch, {rid:String}) > 0)${machineCond}`,
     { rid: runId, m: machine ?? "" },
+    MAX_RUN_THREADS,
+    tracker,
   );
   // Filter to exact run_id token match so `fs-...-ab` cannot match `fs-...-abcd`.
   const exact = seeds.filter((s) => classifyFullsendThread(s).run_id === runId);
-  return expandDescendants(ch, exact);
+  return expandDescendants(ch, exact, undefined, { tracker });
 }
 
 /** Detect skills invoked across a set of canonical session IDs (fast `response_body` + `claude-cli` scan). */
 async function detectSkillsForSessions(
   ch: ClickHouse,
   sessionIds: readonly string[],
-  hintWindow: { from: string; to: string } | null,
+  hintWindow: TimeWindow | null,
 ): Promise<string[]> {
-  const unique = [...new Set(sessionIds.filter(Boolean))];
+  const unique = [...new Set(sessionIds.map(normalizeSessionId).filter(Boolean))];
   if (!unique.length) return [];
   const cols = await detectProxyUsageCols(ch);
   const skills = new Set<string>();
   const params: Record<string, string> = {};
   let winCond = "1";
-  if (hintWindow) {
+  // The unmigrated fallback scans headers per row, so it is always time-bounded.
+  const win = hintWindow ?? (cols.hasProxySessionId ? null : defaultFallbackWindow());
+  if (win) {
     winCond = "ts >= toDateTime64({from:String}, 3, 'UTC') AND ts < toDateTime64({to:String}, 3, 'UTC')";
-    params.from = hintWindow.from;
-    params.to = hintWindow.to;
+    params.from = win.from;
+    params.to = win.to;
   }
 
   if (cols.hasProxySessionId) {
     for (const chunk of chunkArray(unique, IN_CHUNK)) {
-      const inList = chunk.map(lit).join(",");
+      const inList = chunk.flatMap(sessionIdVariants).map(lit).join(",");
       const rows = await ch.query(
         `SELECT arrayDistinct(arrayConcat(
             extractAll(response_body, 'skills/([a-z0-9][a-z0-9_-]*)/SKILL\\\\.md'),
@@ -1029,8 +1266,8 @@ async function detectSkillsForSessions(
     }
   } else {
     const nonHash = unique.filter((s) => !s.startsWith("gemini:") && !s.startsWith("gap:"));
-    if (nonHash.length) {
-      const inList = nonHash.slice(0, IN_CHUNK).map(lit).join(",");
+    for (const chunk of chunkArray(nonHash, IN_CHUNK)) {
+      const inList = chunk.flatMap(sessionIdVariants).map(lit).join(",");
       const rows = await ch.query(
         `SELECT arrayDistinct(arrayConcat(
             extractAll(response_body, 'skills/([a-z0-9][a-z0-9_-]*)/SKILL\\\\.md'),
@@ -1073,6 +1310,7 @@ interface PricedSessionSummary extends RollupSessionMetrics {
   unpriced_requests: number;
   unpriced_tokens: number;
   unpriced_models: Set<string>;
+  long_context_requests: number;
 }
 
 interface ModelBucket {
@@ -1159,11 +1397,13 @@ function priceSessionGroups(
         unpriced_requests: 0,
         unpriced_tokens: 0,
         unpriced_models: new Set(),
+        long_context_requests: 0,
       };
       bySession.set(row.sid, acc);
     }
 
     acc.requests += row.requests;
+    acc.long_context_requests += row.long_context_requests;
     acc.error_requests += row.error_requests;
     acc.duration_ms += row.duration_ms;
     if (row.first_ts && (!acc.first_ts || row.first_ts < acc.first_ts)) acc.first_ts = row.first_ts;
@@ -1203,6 +1443,10 @@ function parseTsMs(ts: string | null): number | null {
 const pctShare = (part: number, whole: number): number | null =>
   whole > 0 ? Math.round((1000 * part) / whole) / 10 : null;
 
+/** 0-100 percentage rounded to 2 decimals (0 when the whole is 0). */
+const pct2 = (part: number, whole: number): number =>
+  whole > 0 ? Math.round((10_000 * part) / whole) / 100 : 0;
+
 // ============================================================================
 // Tool 1: `run_usage`
 // ============================================================================
@@ -1220,6 +1464,56 @@ export interface RunUsageArgs {
   to?: string;
 }
 
+function emptyModelBucket(provider: string, model: string, billing: BillingMode, source: CostSource): ModelBucket {
+  return {
+    provider,
+    model,
+    billing_mode: billing,
+    cost_source: source,
+    requests: 0,
+    error_requests: 0,
+    uncached_input_tokens: 0,
+    cached_input_tokens: 0,
+    cache_write_tokens: 0,
+    total_input_tokens: 0,
+    output_tokens: 0,
+    reasoning_tokens: 0,
+    total_tokens: 0,
+    api_equivalent_usd: 0,
+    metered_usd: 0,
+    subscription_covered_usd: 0,
+    cache_savings_usd: 0,
+  };
+}
+
+type PricedItem = {
+  row: RawSessionGroupRow;
+  norm: ReturnType<typeof normalizeRequestTokens>;
+  priced: ReturnType<typeof priceRequestUsage>;
+};
+
+function addToModelMap(modelMap: Map<string, ModelBucket>, item: PricedItem): void {
+  const mKey = `${item.row.provider}\u0000${item.row.model}\u0000${item.priced.billing_mode}\u0000${item.priced.cost_source}`;
+  let mb = modelMap.get(mKey);
+  if (!mb) {
+    mb = emptyModelBucket(item.row.provider, item.row.model, item.priced.billing_mode, item.priced.cost_source);
+    modelMap.set(mKey, mb);
+  }
+  mb.requests += item.row.requests;
+  mb.error_requests += item.row.error_requests;
+  mb.uncached_input_tokens += item.norm.uncached_input_tokens;
+  mb.cached_input_tokens += item.norm.cached_input_tokens;
+  mb.cache_write_tokens += item.norm.cache_write_tokens;
+  mb.total_input_tokens += item.norm.total_input_tokens;
+  mb.output_tokens += item.norm.output_tokens;
+  mb.reasoning_tokens += item.norm.reasoning_tokens;
+  mb.total_tokens += item.norm.total_tokens;
+  mb.api_equivalent_usd = round6(mb.api_equivalent_usd + item.priced.api_equivalent_usd);
+  mb.metered_usd = round6(mb.metered_usd + item.priced.metered_usd);
+  mb.subscription_covered_usd = round6(mb.subscription_covered_usd + item.priced.subscription_covered_usd);
+  mb.cache_savings_usd = round6(mb.cache_savings_usd + item.priced.cache_savings_usd);
+}
+
 export async function executeRunUsage(
   ch: ClickHouse,
   args: RunUsageArgs,
@@ -1227,13 +1521,14 @@ export async function executeRunUsage(
 ): Promise<unknown> {
   const runIdInput = args.run_id?.trim() || undefined;
   const threadId = args.thread_id?.trim() || undefined;
-  let sessionId = args.session_id?.trim() || undefined;
+  let sessionId = args.session_id ? normalizeSessionId(args.session_id) || undefined : undefined;
   const traceId = args.trace_id?.trim() || undefined;
   const project = args.project?.trim() || undefined;
   const branch = args.branch?.trim() || undefined;
   const machine = args.machine?.trim() || undefined;
   const scope = args.scope ?? "auto";
   const explicitRange = args.from || args.to ? range(args.from, args.to, 30) : null;
+  const tracker = newCapTracker();
 
   if (!runIdInput && !threadId && !sessionId && !traceId && !project && !branch) {
     throw new Error(
@@ -1261,47 +1556,53 @@ export async function executeRunUsage(
       { t: traceId },
     );
     if (!rows[0]) throw new Error(`no request with trace_id ${traceId}`);
-    sessionId = str(rows[0].sid).trim() || undefined;
+    sessionId = normalizeSessionId(str(rows[0].sid)) || undefined;
   }
 
   const pricing = pricingOverride ?? (await getLivePricingBundle());
+  const expandOpts: ExpandOpts = { tracker };
 
   // Resolve T3 threads unless caller explicitly requested standalone `scope: "session"`.
   let threadMap = new Map<string, T3ThreadRecord>();
-  let seedKeys = new Set<string>();
+  const seedKeys = new Set<string>();
   let resolvedRunId: string | null = runIdInput ?? null;
+
+  const addSeeds = async (seeds: T3ThreadRecord[]) => {
+    for (const s of seeds) {
+      threadMap.set(nodeKey(s), s);
+      seedKeys.add(nodeKey(s));
+    }
+    if (seeds.length) {
+      if (scope !== "subtree") await expandAncestors(ch, seeds, threadMap, expandOpts);
+      await expandDescendants(ch, [...threadMap.values()], threadMap, expandOpts);
+    }
+  };
 
   if (scope !== "session") {
     const machineCond = machine ? " AND machine = {m:String}" : "";
     if (runIdInput) {
-      threadMap = await fetchFullsendThreads(ch, runIdInput, machine);
+      threadMap = await fetchFullsendThreads(ch, runIdInput, machine, tracker);
     } else if (threadId) {
-      const seeds = await queryThreadsWhere(ch, `thread_id = {tid:String}${machineCond}`, {
-        tid: threadId,
-        m: machine ?? "",
-      });
-      for (const s of seeds) {
-        threadMap.set(nodeKey(s), s);
-        seedKeys.add(nodeKey(s));
-      }
-      if (seeds.length) {
-        if (scope !== "subtree") await expandAncestors(ch, seeds, threadMap);
-        await expandDescendants(ch, [...threadMap.values()], threadMap);
-      }
-    } else if (sessionId) {
-      const seeds = await queryThreadsWhere(
-        ch,
-        `(provider_session_id = {sid:String} OR has(provider_session_ids, {sid:String}))${machineCond}`,
-        { sid: sessionId, m: machine ?? "" },
+      await addSeeds(
+        await queryThreadsWhere(
+          ch,
+          `thread_id = {tid:String}${machineCond}`,
+          { tid: threadId, m: machine ?? "" },
+          MAX_RUN_THREADS,
+          tracker,
+        ),
       );
-      for (const s of seeds) {
-        threadMap.set(nodeKey(s), s);
-        seedKeys.add(nodeKey(s));
-      }
-      if (seeds.length) {
-        if (scope !== "subtree") await expandAncestors(ch, seeds, threadMap);
-        await expandDescendants(ch, [...threadMap.values()], threadMap);
-      }
+    } else if (sessionId) {
+      const variants = `[${sessionIdVariants(sessionId).map(lit).join(",")}]`;
+      await addSeeds(
+        await queryThreadsWhere(
+          ch,
+          `(has(${variants}, provider_session_id) OR hasAny(provider_session_ids, ${variants}))${machineCond}`,
+          { m: machine ?? "" },
+          MAX_RUN_THREADS,
+          tracker,
+        ),
+      );
     } else if (project || branch) {
       const conds: string[] = [];
       const qParams: Record<string, string> = { m: machine ?? "" };
@@ -1320,15 +1621,9 @@ export async function executeRunUsage(
         qParams.from = explicitRange.from;
         qParams.to = explicitRange.to;
       }
-      const seeds = await queryThreadsWhere(ch, `${conds.join(" AND ")}${machineCond}`, qParams);
-      for (const s of seeds) {
-        threadMap.set(nodeKey(s), s);
-        seedKeys.add(nodeKey(s));
-      }
-      if (seeds.length) {
-        if (scope !== "subtree") await expandAncestors(ch, seeds, threadMap);
-        await expandDescendants(ch, [...threadMap.values()], threadMap);
-      }
+      await addSeeds(
+        await queryThreadsWhere(ch, `${conds.join(" AND ")}${machineCond}`, qParams, MAX_RUN_THREADS, tracker),
+      );
     }
 
     // Rule R6: In `auto` scope, if any matched thread belongs to a `full-send` run_id,
@@ -1341,7 +1636,7 @@ export async function executeRunUsage(
         const fs = classifyFullsendThread(t);
         if (fs.run_id) {
           resolvedRunId = fs.run_id;
-          const fsThreads = await fetchFullsendThreads(ch, fs.run_id, machine);
+          const fsThreads = await fetchFullsendThreads(ch, fs.run_id, machine, tracker);
           for (const [k, v] of fsThreads) threadMap.set(k, v);
           break;
         }
@@ -1351,60 +1646,26 @@ export async function executeRunUsage(
 
   // Standalone session fallback when no `t3_threads` rows matched (e.g. CLI session or non-T3 `gemini:*`).
   if (threadMap.size === 0 && sessionId) {
-    const rawRows = await fetchProxyUsageBySessions(ch, [sessionId], { explicitRange });
-    if (!rawRows.length) {
+    const fetchWarnings: string[] = [];
+    const rawRows = await fetchProxyUsageBySessions(ch, [sessionId], { explicitRange, warnings: fetchWarnings });
+    const { bySession, rawBySession } = priceSessionGroups(rawRows, pricing);
+    const sKey = bySession.has(sessionId) ? sessionId : [...bySession.keys()][0];
+    const s = sKey !== undefined ? bySession.get(sKey) : undefined;
+    if (!s || sKey === undefined) {
       return {
         found: false,
         lookup,
         note: "no matching T3 threads in ai.t3_threads and no proxy_requests for session_id",
+        ...(fetchWarnings.length ? { warnings: fetchWarnings } : {}),
       };
     }
-    const { bySession, rawBySession } = priceSessionGroups(rawRows, pricing);
-    const s = bySession.get(sessionId)!;
     const hint = shiftIsoBounds(s.first_ts, s.last_ts);
-    const skills = await detectSkillsForSessions(ch, [sessionId], hint);
+    const skills = await detectSkillsForSessions(ch, [sKey], hint);
     const modelMap = new Map<string, ModelBucket>();
     const hostMap = new Map<string, { machine: string; requests: number; total_tokens: number; api_equivalent_usd: number }>();
 
-    for (const item of rawBySession.get(sessionId) ?? []) {
-      const mKey = `${item.row.provider}\u0000${item.row.model}\u0000${item.priced.billing_mode}\u0000${item.priced.cost_source}`;
-      let mb = modelMap.get(mKey);
-      if (!mb) {
-        mb = {
-          provider: item.row.provider,
-          model: item.row.model,
-          billing_mode: item.priced.billing_mode,
-          cost_source: item.priced.cost_source,
-          requests: 0,
-          error_requests: 0,
-          uncached_input_tokens: 0,
-          cached_input_tokens: 0,
-          cache_write_tokens: 0,
-          total_input_tokens: 0,
-          output_tokens: 0,
-          reasoning_tokens: 0,
-          total_tokens: 0,
-          api_equivalent_usd: 0,
-          metered_usd: 0,
-          subscription_covered_usd: 0,
-          cache_savings_usd: 0,
-        };
-        modelMap.set(mKey, mb);
-      }
-      mb.requests += item.row.requests;
-      mb.error_requests += item.row.error_requests;
-      mb.uncached_input_tokens += item.norm.uncached_input_tokens;
-      mb.cached_input_tokens += item.norm.cached_input_tokens;
-      mb.cache_write_tokens += item.norm.cache_write_tokens;
-      mb.total_input_tokens += item.norm.total_input_tokens;
-      mb.output_tokens += item.norm.output_tokens;
-      mb.reasoning_tokens += item.norm.reasoning_tokens;
-      mb.total_tokens += item.norm.total_tokens;
-      mb.api_equivalent_usd = round6(mb.api_equivalent_usd + item.priced.api_equivalent_usd);
-      mb.metered_usd = round6(mb.metered_usd + item.priced.metered_usd);
-      mb.subscription_covered_usd = round6(mb.subscription_covered_usd + item.priced.subscription_covered_usd);
-      mb.cache_savings_usd = round6(mb.cache_savings_usd + item.priced.cache_savings_usd);
-
+    for (const item of rawBySession.get(sKey) ?? []) {
+      addToModelMap(modelMap, item);
       const host = item.row.proxy_host || "unknown";
       let hb = hostMap.get(host);
       if (!hb) {
@@ -1419,15 +1680,20 @@ export async function executeRunUsage(
     const firstMs = parseTsMs(s.first_ts);
     const lastMs = parseTsMs(s.last_ts);
     const unpricedModels = [...s.unpriced_models].sort();
+    const warnings = [...fetchWarnings];
+    if (unpricedModels.length) {
+      warnings.push(`${s.unpriced_requests} request(s) used unpriced model(s): ${unpricedModels.join(", ")}`);
+    }
     return {
       found: true,
       kind: "standalone_session",
       lookup,
-      session_id: sessionId,
+      session_id: sKey,
       detected_skills: skills,
       window: {
         first_ts: s.first_ts,
         last_ts: s.last_ts,
+        source: "proxy",
         wall_ms: firstMs !== null && lastMs !== null ? Math.max(0, lastMs - firstMs) : 0,
         active_request_ms: s.duration_ms,
       },
@@ -1452,6 +1718,9 @@ export async function executeRunUsage(
         cache_savings_usd: s.cache_savings_usd,
         unpriced_requests: s.unpriced_requests,
         unpriced_tokens: s.unpriced_tokens,
+        unpriced_requests_pct: pct2(s.unpriced_requests, s.requests),
+        unpriced_tokens_pct: pct2(s.unpriced_tokens, s.total_tokens),
+        long_context_requests: s.long_context_requests,
       },
       by_stage: [
         {
@@ -1473,16 +1742,14 @@ export async function executeRunUsage(
         (a, b) => b.api_equivalent_usd - a.api_equivalent_usd || b.total_tokens - a.total_tokens,
       ),
       coverage: {
-        complete: s.unpriced_requests === 0,
+        complete: s.unpriced_requests === 0 && fetchWarnings.length === 0,
         unproxied_thread_ids: [],
         unlinked_subagent_thread_ids: [],
         missing_session_thread_ids: [],
         shared_parent_subagents_count: 0,
         deleted_threads_count: 0,
         unpriced_models: unpricedModels,
-        warnings: unpricedModels.length
-          ? [`${s.unpriced_requests} request(s) used unpriced model(s): ${unpricedModels.join(", ")}`]
-          : [],
+        warnings,
       },
       pricing: pricing.meta,
     };
@@ -1493,11 +1760,14 @@ export async function executeRunUsage(
       found: false,
       lookup,
       note: "no matching threads found in ai.t3_threads",
+      ...(tracker.hit ? { warnings: [capWarning(tracker)] } : {}),
     };
   }
 
   const threads = [...threadMap.values()];
   const depths = computeDepths(threadMap, seedKeys, scope === "subtree");
+  const liveTitles = await resolveLiveTitles(ch, threads);
+  const titleOf = (t: T3ThreadRecord) => liveTitles.get(nodeKey(t)) ?? t.title;
 
   let minThreadCreated: string | null = null;
   let maxThreadUpdated: string | null = null;
@@ -1509,7 +1779,8 @@ export async function executeRunUsage(
   }
   const hintWindow = shiftIsoBounds(minThreadCreated, maxThreadUpdated);
 
-  const rawRows = await fetchProxyUsageBySessions(ch, allSids, { explicitRange, hintWindow });
+  const fetchWarnings: string[] = [];
+  const rawRows = await fetchProxyUsageBySessions(ch, allSids, { explicitRange, hintWindow, warnings: fetchWarnings });
   const { bySession, rawBySession } = priceSessionGroups(rawRows, pricing);
 
   const rollupInputs: RollupThreadInput[] = threads.map((t) => ({
@@ -1517,7 +1788,7 @@ export async function executeRunUsage(
     thread_id: t.thread_id,
     depth: depths.get(nodeKey(t)) ?? 0,
     created_at: t.created_at,
-    title: t.title,
+    title: titleOf(t),
     project_title: t.project_title,
     branch: t.branch,
     provider: t.provider,
@@ -1565,8 +1836,8 @@ export async function executeRunUsage(
   let totalRequests = 0;
   let errorRequests = 0;
   let activeRequestMs = 0;
-  let firstTs: string | null = minThreadCreated;
-  let lastTs: string | null = maxThreadUpdated;
+  let firstTs: string | null = null;
+  let lastTs: string | null = null;
   let uncachedIn = 0;
   let cachedIn = 0;
   let cacheWrite = 0;
@@ -1582,6 +1853,7 @@ export async function executeRunUsage(
   let cacheSavingsUsd = 0;
   let unpricedReqs = 0;
   let unpricedToks = 0;
+  let longContextReqs = 0;
   const unpricedModelsSet = new Set<string>();
   let matchedSessionCount = 0;
   let proxiedThreadCount = 0;
@@ -1618,6 +1890,8 @@ export async function executeRunUsage(
   >();
 
   const coverageInputs: CoverageThreadInput[] = [];
+  const partialThreads: Array<{ thread: string; matched_sessions: number; unmatched_sessions: number }> = [];
+  let unmatchedSessionIds = 0;
   const threadSummaries: Array<{
     machine: string;
     thread_id: string;
@@ -1675,8 +1949,17 @@ export async function executeRunUsage(
     // Any session claimed by `t` counts toward `matched_requests` for coverage check (even if shared),
     // while token/dollar rollups strictly follow `sidsByOwner.get(tKey)` so nothing double-counts.
     let anyClaimedMatched = 0;
+    let matchedSids = 0;
+    let unmatchedSids = 0;
     for (const sid of t.provider_session_ids) {
-      anyClaimedMatched += bySession.get(sid)?.requests ?? 0;
+      const reqs = bySession.get(sid)?.requests ?? 0;
+      anyClaimedMatched += reqs;
+      if (reqs > 0) matchedSids += 1;
+      else unmatchedSids += 1;
+    }
+    unmatchedSessionIds += unmatchedSids;
+    if (matchedSids > 0 && unmatchedSids > 0) {
+      partialThreads.push({ thread: tKey, matched_sessions: matchedSids, unmatched_sessions: unmatchedSids });
     }
     if (anyClaimedMatched > 0) proxiedThreadCount += 1;
 
@@ -1725,6 +2008,7 @@ export async function executeRunUsage(
       cacheSavingsUsd = round6(cacheSavingsUsd + s.cache_savings_usd);
       unpricedReqs += s.unpriced_requests;
       unpricedToks += s.unpriced_tokens;
+      longContextReqs += s.long_context_requests;
       for (const um of s.unpriced_models) unpricedModelsSet.add(um);
 
       sb.requests += s.requests;
@@ -1750,54 +2034,17 @@ export async function executeRunUsage(
       tMetUsd = round6(tMetUsd + s.metered_usd);
       tSubUsd = round6(tSubUsd + s.subscription_covered_usd);
 
-      for (const item of rawBySession.get(sid) ?? []) {
-        const mKey = `${item.row.provider}\u0000${item.row.model}\u0000${item.priced.billing_mode}\u0000${item.priced.cost_source}`;
-        let mb = modelMap.get(mKey);
-        if (!mb) {
-          mb = {
-            provider: item.row.provider,
-            model: item.row.model,
-            billing_mode: item.priced.billing_mode,
-            cost_source: item.priced.cost_source,
-            requests: 0,
-            error_requests: 0,
-            uncached_input_tokens: 0,
-            cached_input_tokens: 0,
-            cache_write_tokens: 0,
-            total_input_tokens: 0,
-            output_tokens: 0,
-            reasoning_tokens: 0,
-            total_tokens: 0,
-            api_equivalent_usd: 0,
-            metered_usd: 0,
-            subscription_covered_usd: 0,
-            cache_savings_usd: 0,
-          };
-          modelMap.set(mKey, mb);
-        }
-        mb.requests += item.row.requests;
-        mb.error_requests += item.row.error_requests;
-        mb.uncached_input_tokens += item.norm.uncached_input_tokens;
-        mb.cached_input_tokens += item.norm.cached_input_tokens;
-        mb.cache_write_tokens += item.norm.cache_write_tokens;
-        mb.total_input_tokens += item.norm.total_input_tokens;
-        mb.output_tokens += item.norm.output_tokens;
-        mb.reasoning_tokens += item.norm.reasoning_tokens;
-        mb.total_tokens += item.norm.total_tokens;
-        mb.api_equivalent_usd = round6(mb.api_equivalent_usd + item.priced.api_equivalent_usd);
-        mb.metered_usd = round6(mb.metered_usd + item.priced.metered_usd);
-        mb.subscription_covered_usd = round6(mb.subscription_covered_usd + item.priced.subscription_covered_usd);
-        mb.cache_savings_usd = round6(mb.cache_savings_usd + item.priced.cache_savings_usd);
-      }
+      for (const item of rawBySession.get(sid) ?? []) addToModelMap(modelMap, item);
     }
 
+    const shownTitle = titleOf(t);
     threadSummaries.push({
       machine: t.machine,
       thread_id: t.thread_id,
       stage,
       provider: t.provider,
       model: t.model,
-      title: cut(t.title && t.title !== "Deleted thread" ? t.title : `[deleted] ${t.project_title}`, 140),
+      title: cut(shownTitle && shownTitle !== "Deleted thread" ? shownTitle : `[deleted] ${t.project_title}`, 140),
       project: cut(t.project_title || t.project_id, 100),
       deleted: Boolean(t.deleted_at) || t.title === "Deleted thread",
       requests: tReqs,
@@ -1808,12 +2055,54 @@ export async function executeRunUsage(
     });
   }
 
+  const windowSource = firstTs || lastTs ? "proxy" : "threads";
+  if (!firstTs && !lastTs) {
+    firstTs = minThreadCreated;
+    lastTs = maxThreadUpdated;
+  }
+
   const cov = evaluateRunCoverage({ unpriced_requests: unpricedReqs, threads: coverageInputs });
+
+  // With an explicit from/to, a (non-direct) thread with 0 requests is "no requests in range",
+  // not "unproxied": its requests may simply fall outside the window.
+  let unproxiedIds = cov.unproxied_thread_ids;
+  let noRequestsInRangeIds: string[] = [];
+  if (explicitRange) {
+    const directKeys = new Set(
+      coverageInputs.filter((c) => isDirectProvider(c)).map((c) => `${c.machine}/${c.thread_id}`),
+    );
+    noRequestsInRangeIds = unproxiedIds.filter((k) => !directKeys.has(k));
+    unproxiedIds = unproxiedIds.filter((k) => directKeys.has(k));
+  }
+  const partialCountsAgainstCoverage = !explicitRange && partialThreads.length > 0;
+  const complete =
+    unproxiedIds.length === 0 &&
+    cov.unlinked_subagent_thread_ids.length === 0 &&
+    cov.missing_session_thread_ids.length === 0 &&
+    unpricedReqs === 0 &&
+    !partialCountsAgainstCoverage &&
+    !tracker.hit &&
+    fetchWarnings.length === 0;
+
   const unpricedModels = [...unpricedModelsSet].sort();
-  const warnings: string[] = [];
-  if (cov.unproxied_thread_ids.length) {
+  const warnings: string[] = [...fetchWarnings];
+  if (tracker.hit) warnings.push(capWarning(tracker));
+  if (unproxiedIds.length) {
     warnings.push(
-      `${cov.unproxied_thread_ids.length} thread(s) had 0 proxied requests (e.g. direct/unproxied provider or unshipped proxy logs): ${cov.unproxied_thread_ids.slice(0, 5).join(", ")}`,
+      `${unproxiedIds.length} thread(s) had 0 proxied requests (e.g. direct/unproxied provider or unshipped proxy logs): ${unproxiedIds.slice(0, 5).join(", ")}`,
+    );
+  }
+  if (noRequestsInRangeIds.length) {
+    warnings.push(
+      `${noRequestsInRangeIds.length} thread(s) had no requests in range ${explicitRange!.from} .. ${explicitRange!.to}: ${noRequestsInRangeIds.slice(0, 5).join(", ")}`,
+    );
+  }
+  if (partialThreads.length) {
+    const unmatchedOnPartial = partialThreads.reduce((a, p) => a + p.unmatched_sessions, 0);
+    warnings.push(
+      explicitRange
+        ? `${unmatchedOnPartial} session id(s) on ${partialThreads.length} thread(s) had no requests in range: ${partialThreads.slice(0, 5).map((p) => p.thread).join(", ")}`
+        : `${partialThreads.length} thread(s) have some proxied and some unproxied session ids (${unmatchedOnPartial} unmatched): ${partialThreads.slice(0, 5).map((p) => p.thread).join(", ")}`,
     );
   }
   if (cov.unlinked_subagent_thread_ids.length) {
@@ -1830,7 +2119,7 @@ export async function executeRunUsage(
     warnings.push(`${unpricedReqs} request(s) used unpriced model(s): ${unpricedModels.join(", ")}`);
   }
 
-  const detectedSkills = await detectSkillsForSessions(ch, Object.keys(rollup.session_owners), hintWindow);
+  const detectedSkills = await detectSkillsForSessions(ch, Object.keys(rollup.session_owners), explicitRange ?? hintWindow);
   if (effectiveRunId && !detectedSkills.includes("full-send")) {
     detectedSkills.unshift("full-send");
   }
@@ -1883,6 +2172,7 @@ export async function executeRunUsage(
     window: {
       first_ts: firstTs,
       last_ts: lastTs,
+      source: windowSource,
       wall_ms: firstMs !== null && lastMs !== null ? Math.max(0, lastMs - firstMs) : 0,
       active_request_ms: activeRequestMs,
     },
@@ -1907,6 +2197,9 @@ export async function executeRunUsage(
       cache_savings_usd: cacheSavingsUsd,
       unpriced_requests: unpricedReqs,
       unpriced_tokens: unpricedToks,
+      unpriced_requests_pct: pct2(unpricedReqs, totalRequests),
+      unpriced_tokens_pct: pct2(unpricedToks, totalTok),
+      long_context_requests: longContextReqs,
     },
     by_stage: byStageArr,
     by_model: byModelArr,
@@ -1915,9 +2208,14 @@ export async function executeRunUsage(
     top_threads_truncated: threadSummaries.length > limitThreads,
     coverage: {
       ...cov,
-      unproxied_thread_ids: cov.unproxied_thread_ids.slice(0, 20),
+      complete,
+      unproxied_thread_ids: unproxiedIds.slice(0, 20),
+      ...(explicitRange ? { no_requests_in_range_thread_ids: noRequestsInRangeIds.slice(0, 20) } : {}),
       unlinked_subagent_thread_ids: cov.unlinked_subagent_thread_ids.slice(0, 20),
       missing_session_thread_ids: cov.missing_session_thread_ids.slice(0, 20),
+      partially_proxied_threads: partialThreads.slice(0, 20),
+      unmatched_session_ids: unmatchedSessionIds,
+      thread_cap_hit: tracker.hit,
       unpriced_models: unpricedModels,
       warnings,
     },
@@ -1936,11 +2234,11 @@ export async function executeRunUsage(
 export const runUsageTool: ToolDef = {
   name: "run_usage",
   description:
-    "Tokens and cost ($) for a tstack run (`full-send` run_id `fs-...`), any T3 thread tree (`council`, `sol-loop`, `hill-climb`, `babysit-pr`, `takeover`, `file-pr`), proxy `session_id`/`trace_id`, or `project`+`branch`. Rolls up all builder/checker/arbiter/delegated agents across machines, splits Total API-Equivalent $ into Metered Spend vs Subscription-Covered, breaks down by stage, model, machine, and top threads, and flags unproxied/missing coverage.",
+    "Tokens and cost ($) for a tstack run (`full-send` run_id `fs-...`), any T3 thread tree (`council`, `sol-loop`, `hill-climb`, `babysit-pr`, `takeover`, `file-pr`), proxy `session_id`/`trace_id`, or `project`+`branch`. Rolls up all builder/checker/arbiter/delegated agents across machines, splits Total API-Equivalent $ into Metered Spend vs Subscription-Covered, breaks down by stage, model, machine, and top threads, and flags unproxied/missing coverage (coverage.complete is false when any thread cap was hit). Limits: rates are flat list prices (LiteLLM above-200k tier rates ignored; see totals.long_context_requests), and cache-write / reasoning tokens / provider-reported cost come from the stored response_body, so they are lost when the proxy truncated it.",
   schema: {
     run_id: z.string().optional().describe("Headless full-send / full-stop run id, e.g. 'fs-20261209-195547-d63cfaee'."),
     thread_id: z.string().optional().describe("T3 thread_id (walks parent/delegated/subagent tree; auto-promotes full-send run_id in 'auto' scope)."),
-    session_id: z.string().optional().describe("Proxy session_id (UUID or 'gemini:<16-hex>')."),
+    session_id: z.string().optional().describe("Proxy session_id (UUID, matched case-insensitively, or 'gemini:<16-hex>')."),
     trace_id: z.string().optional().describe("Any proxy_requests.trace_id in the run."),
     project: z.string().optional().describe("T3 project_title or project_id (combine with branch)."),
     branch: z.string().optional().describe("Git branch name recorded on T3 threads."),
@@ -1982,14 +2280,80 @@ interface DiscoveredRun {
   skills: Set<string>;
   threads: Map<string, T3ThreadRecord>;
   standalone_sids: Set<string>;
+  /** True when this run's own thread cap truncated it. */
+  truncated: boolean;
+  /** Standalone session already owned by another run (dropped from totals). */
+  dropped?: boolean;
 }
+
+/** Start time encoded in a full-send run id (`fs-YYYYMMDD-HHMMSS-<hex>`, UTC), in ms. */
+function runIdStartMs(runId: string): number | null {
+  const m = runId.match(/^fs-(\d{4})(\d{2})(\d{2})-(\d{2})(\d{2})(\d{2})-/);
+  if (!m) return null;
+  const ms = Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3]), Number(m[4]), Number(m[5]), Number(m[6]));
+  return Number.isFinite(ms) ? ms : null;
+}
+
+/** Day slices of [from, to), newest first. */
+function daySlices(rg: Range): TimeWindow[] {
+  const fromMs = parseTsMs(rg.from);
+  const toMs = parseTsMs(rg.to);
+  if (fromMs === null || toMs === null) return [{ from: rg.from, to: rg.to }];
+  const out: TimeWindow[] = [];
+  let end = toMs;
+  while (end > fromMs) {
+    const start = Math.max(fromMs, end - 86_400_000);
+    out.push({ from: start === fromMs ? rg.from : chTime(new Date(start)), to: end === toMs ? rg.to : chTime(new Date(end)) });
+    end = start;
+  }
+  return out;
+}
+
+/** Keep at most `cap` threads of a run (seeds first, then shallowest / oldest). */
+function capRunThreads(
+  threads: Map<string, T3ThreadRecord>,
+  cap: number,
+  isSeed: (k: string) => boolean,
+): { threads: Map<string, T3ThreadRecord>; truncated: boolean } {
+  if (threads.size <= cap) return { threads, truncated: false };
+  const depths = computeDepths(threads);
+  const ordered = [...threads.entries()].sort(([ka, a], [kb, b]) => {
+    const sa = isSeed(ka) ? 0 : 1;
+    const sb = isSeed(kb) ? 0 : 1;
+    if (sa !== sb) return sa - sb;
+    const da = depths.get(ka) ?? 0;
+    const db = depths.get(kb) ?? 0;
+    if (da !== db) return da - db;
+    return a.created_at < b.created_at ? -1 : a.created_at > b.created_at ? 1 : ka < kb ? -1 : 1;
+  });
+  return { threads: new Map(ordered.slice(0, cap)), truncated: true };
+}
+
+const SKILL_EXTRACT_RESPONSE = `extractAll(response_body, 'skills/([a-z0-9][a-z0-9_-]*)/SKILL\\\\.md')`;
+const SKILL_EXTRACT_CLAUDE = `if(client = 'claude-cli' AND position(request_body, 'Launching skill:') > 0,
+                   extractAll(request_body, 'Launching skill:\\\\s*(?:[a-z0-9_.-]+:)?([a-z0-9][a-z0-9_-]*)'),
+                   CAST([], 'Array(String)'))`;
 
 export async function executeRunTrends(
   ch: ClickHouse,
   args: RunTrendsArgs,
   pricingOverride?: LivePricingBundle,
 ): Promise<unknown> {
-  const rg = range(args.from, args.to, 7);
+  let rg = range(args.from, args.to, 7);
+  const warnings: string[] = [];
+  const tracker = newCapTracker();
+  let partial = false;
+
+  // F9: cap the window at 14 days.
+  const reqFromMs = parseTsMs(rg.from)!;
+  const toMs = parseTsMs(rg.to)!;
+  if (toMs - reqFromMs > MAX_TREND_WINDOW_MS) {
+    const clampedFrom = chTime(new Date(toMs - MAX_TREND_WINDOW_MS));
+    warnings.push(`requested window ${rg.from} .. ${rg.to} is wider than 14 days; from was clamped to ${clampedFrom}`);
+    rg = { from: clampedFrom, to: rg.to };
+  }
+  const fromMs = parseTsMs(rg.from)!;
+
   const skillFilter = args.skill?.trim().toLowerCase() || undefined;
   const projectFilter = args.project?.trim() || undefined;
   const machineFilter = args.machine?.trim() || undefined;
@@ -2001,44 +2365,96 @@ export async function executeRunTrends(
 
   const runs = new Map<string, DiscoveredRun>();
 
-  // 1. Discover all headless `full-send` runs (`fs-YYYYMMDD-HHMMSS-<hex>`) in `t3_threads FINAL` overlapping `[from, to]`.
-  const fsThreadsRaw = await queryThreadsWhere(
+  // 1. Headless `full-send` runs that STARTED inside [from, to): start = min(run-id timestamp, first thread created_at).
+  const fsCandidates = await queryThreadsWhere(
     ch,
     `(position(project_title, 'fs-') > 0 OR position(title, 'fs-') > 0 OR position(branch, 'fs-') > 0)
-     AND updated_at >= toDateTime64({from:String}, 3, 'UTC')
-     AND created_at < toDateTime64({to:String}, 3, 'UTC')`,
-    rg,
+     AND created_at >= toDateTime64({lb:String}, 3, 'UTC')
+     AND created_at < toDateTime64({la:String}, 3, 'UTC')`,
+    { lb: chTime(new Date(fromMs - 2 * 86_400_000)), la: chTime(new Date(toMs + 3_600_000)) },
     3000,
+    tracker,
   );
-
-  const fsByRunId = new Map<string, T3ThreadRecord[]>();
-  for (const t of fsThreadsRaw) {
+  const firstCreatedMs = new Map<string, number>();
+  for (const t of fsCandidates) {
     const { run_id } = classifyFullsendThread(t);
     if (!run_id) continue;
-    let arr = fsByRunId.get(run_id);
-    if (!arr) {
-      arr = [];
-      fsByRunId.set(run_id, arr);
+    const c = parseTsMs(t.created_at);
+    const cur = firstCreatedMs.get(run_id);
+    if (c !== null && (cur === undefined || c < cur)) firstCreatedMs.set(run_id, c);
+    else if (cur === undefined) firstCreatedMs.set(run_id, Number.POSITIVE_INFINITY);
+  }
+  const runStartMs = new Map<string, number>();
+  for (const [rid, created] of firstCreatedMs) {
+    const encoded = runIdStartMs(rid);
+    const start = Math.min(created, encoded ?? Number.POSITIVE_INFINITY);
+    if (Number.isFinite(start) && start >= fromMs && start < toMs) runStartMs.set(rid, start);
+  }
+
+  // Load every thread of the selected runs, then their descendants (as run_usage does).
+  const fsThreadMap = new Map<string, T3ThreadRecord>();
+  const seedRunOf = new Map<string, string>();
+  for (const chunk of chunkArray([...runStartMs.keys()], 100)) {
+    const wanted = new Set(chunk);
+    const rows = await queryThreadsWhere(
+      ch,
+      `multiSearchAny(concat(project_title, ' ', title, ' ', branch), [${chunk.map(lit).join(",")}])`,
+      {},
+      Math.min(MAX_TREND_THREADS, MAX_RUN_THREADS * chunk.length),
+      tracker,
+    );
+    for (const t of rows) {
+      const rid = classifyFullsendThread(t).run_id;
+      if (!rid || !wanted.has(rid)) continue;
+      fsThreadMap.set(nodeKey(t), t);
+      seedRunOf.set(nodeKey(t), rid);
     }
-    arr.push(t);
+  }
+  if (fsThreadMap.size) {
+    await expandDescendants(ch, [...fsThreadMap.values()], fsThreadMap, { cap: MAX_TREND_THREADS, tracker });
+  }
+  const runOfFsThread = (rec: T3ThreadRecord): string | null => {
+    let cur = rec;
+    const seen = new Set<string>();
+    for (let i = 0; i <= MAX_BFS_DEPTH; i++) {
+      const k = nodeKey(cur);
+      const rid = seedRunOf.get(k);
+      if (rid) return rid;
+      seen.add(k);
+      const pk = findParentInMap(cur, fsThreadMap);
+      if (!pk || seen.has(pk)) return null;
+      cur = fsThreadMap.get(pk)!;
+    }
+    return null;
+  };
+  const fsThreadsByRun = new Map<string, Map<string, T3ThreadRecord>>();
+  for (const [k, t] of fsThreadMap) {
+    const rid = runOfFsThread(t);
+    if (!rid) continue;
+    let m = fsThreadsByRun.get(rid);
+    if (!m) {
+      m = new Map();
+      fsThreadsByRun.set(rid, m);
+    }
+    m.set(k, t);
   }
 
   const sidToFullsendRunId = new Map<string, string>();
-  for (const [runId, list] of fsByRunId.entries()) {
-    let minCreated = list[0]!.created_at;
+  const fsThreadKeys = new Set<string>();
+  for (const [runId, allThreads] of fsThreadsByRun) {
+    const { threads: tMap, truncated } = capRunThreads(allThreads, MAX_RUN_THREADS, (k) => seedRunOf.has(k));
+    if (truncated) noteCap(tracker, `full-send run ${runId} exceeded the ${MAX_RUN_THREADS}-thread cap`);
     let mainProject = "";
-    let mainMachine = list[0]!.machine;
-    const tMap = new Map<string, T3ThreadRecord>();
-    for (const t of list) {
-      tMap.set(nodeKey(t), t);
-      if (t.created_at && t.created_at < minCreated) minCreated = t.created_at;
-      if (!t.project_title.startsWith("fullsend-checker-") && t.project_title) {
+    let mainMachine = "";
+    for (const [k, t] of tMap) {
+      fsThreadKeys.add(k);
+      if (!mainMachine) mainMachine = t.machine;
+      if (t.project_title && !t.project_title.startsWith("fullsend-checker-") && seedRunOf.has(k)) {
         mainProject = t.project_title;
         mainMachine = t.machine;
       }
       for (const sid of t.provider_session_ids) sidToFullsendRunId.set(sid, runId);
     }
-
     runs.set(`fullsend:${runId}`, {
       run_key: `fullsend:${runId}`,
       kind: "fullsend_run",
@@ -2046,19 +2462,19 @@ export async function executeRunTrends(
       machine: mainMachine,
       project: mainProject || "fullsend",
       title: runId,
-      started_at: minCreated,
+      started_at: chTime(new Date(runStartMs.get(runId)!)),
       skills: new Set(["full-send"]),
       threads: tMap,
       standalone_sids: new Set(),
+      truncated,
     });
   }
 
-  // 2. Discover skill-invoking proxy sessions in `[from, to]` across all clients.
-  //    Uses `response_body` (`skills/<name>/SKILL.md` — small single-turn deltas, <1s over 7 days!)
-  //    plus non-Gemini `Launching skill:` markers in `request_body`.
+  // 2. Discover skill-invoking proxy sessions in [from, to), one day slice at a time (newest
+  //    first) so a ClickHouse timeout or the time budget yields a partial result, not an error.
   const sidSkills = new Map<string, { skills: Set<string>; first_ts: string }>();
   const recordSkillHit = (sid: string, skList: unknown, firstTs: string) => {
-    const cleanSid = sid.trim();
+    const cleanSid = normalizeSessionId(sid);
     if (!cleanSid || !Array.isArray(skList)) return;
     const valid = skList
       .map((x) => (typeof x === "string" ? x.trim().toLowerCase() : ""))
@@ -2073,83 +2489,102 @@ export async function executeRunTrends(
     for (const sk of valid) entry.skills.add(sk);
   };
 
-  const skillNeedleCond = skillFilter
+  const needleAny = skillFilter
     ? `AND (positionCaseInsensitive(response_body, ${lit(skillFilter)}) > 0 OR (client = 'claude-cli' AND positionCaseInsensitive(request_body, ${lit(skillFilter)}) > 0))`
     : "";
+  const needleResponse = skillFilter ? `AND positionCaseInsensitive(response_body, ${lit(skillFilter)}) > 0` : "";
+  const gemHitByGsid = new Map<string, { skills: unknown[]; first_ts: string }>();
 
-  if (cols.hasProxySessionId) {
-    const hitRows = await ch.query(
-      `SELECT ${PROXY_SESSION_ID_COL} AS sid,
+  const scanSlice = async (sl: TimeWindow) => {
+    const win = windowCond(sl);
+    const nonGemSid = cols.hasProxySessionId ? PROXY_SESSION_ID_COL : `trimRight(${SESSION_EXPR}, '\\r ')`;
+    const nonGem = await ch.query(
+      `SELECT ${nonGemSid} AS sid,
               min(ts) AS first_ts,
-              arrayDistinct(groupArrayArray(arrayConcat(
-                extractAll(response_body, 'skills/([a-z0-9][a-z0-9_-]*)/SKILL\\\\.md'),
-                if(client = 'claude-cli' AND position(request_body, 'Launching skill:') > 0,
-                   extractAll(request_body, 'Launching skill:\\\\s*(?:[a-z0-9_.-]+:)?([a-z0-9][a-z0-9_-]*)'),
-                   CAST([], 'Array(String)'))
-              ))) AS sk
+              arrayDistinct(groupArrayArray(arrayConcat(${SKILL_EXTRACT_RESPONSE}, ${SKILL_EXTRACT_CLAUDE}))) AS sk
        FROM proxy_requests
-       WHERE ts >= toDateTime64({from:String}, 3, 'UTC') AND ts < toDateTime64({to:String}, 3, 'UTC')
+       WHERE ${win} AND client != '${GEMINI_CLIENT}'
          AND (position(response_body, 'SKILL.md') > 0 OR (client = 'claude-cli' AND position(request_body, 'Launching skill:') > 0))
-         ${skillNeedleCond}
+         ${needleAny}
        GROUP BY sid
        HAVING sid != '' AND notEmpty(sk)`,
-      rg,
     );
-    for (const r of hitRows) recordSkillHit(str(r.sid), r.sk, str(r.first_ts));
-  } else {
-    // Non-Gemini skill hits (header session_id) + Gemini skill hits (`gemini_sid` -> Antigravity CID bridge).
-    const nonGemHits = await ch.query(
-      `SELECT trimRight(${SESSION_EXPR}, '\\r ') AS sid,
-              min(ts) AS first_ts,
-              arrayDistinct(groupArrayArray(arrayConcat(
-                extractAll(response_body, 'skills/([a-z0-9][a-z0-9_-]*)/SKILL\\\\.md'),
-                if(client = 'claude-cli' AND position(request_body, 'Launching skill:') > 0,
-                   extractAll(request_body, 'Launching skill:\\\\s*(?:[a-z0-9_.-]+:)?([a-z0-9][a-z0-9_-]*)'),
-                   CAST([], 'Array(String)'))
-              ))) AS sk
-       FROM proxy_requests
-       WHERE ts >= toDateTime64({from:String}, 3, 'UTC') AND ts < toDateTime64({to:String}, 3, 'UTC')
-         AND client != '${GEMINI_CLIENT}'
-         AND (position(response_body, 'SKILL.md') > 0 OR (client = 'claude-cli' AND position(request_body, 'Launching skill:') > 0))
-         ${skillNeedleCond}
-       GROUP BY sid
-       HAVING sid != '' AND notEmpty(sk)`,
-      rg,
-    );
-    for (const r of nonGemHits) recordSkillHit(str(r.sid), r.sk, str(r.first_ts));
+    for (const r of nonGem) recordSkillHit(str(r.sid), r.sk, str(r.first_ts));
 
-    const gemNeedle = skillFilter ? `AND positionCaseInsensitive(response_body, ${lit(skillFilter)}) > 0` : "";
-    const gemHits = await ch.query(
-      `SELECT ${GEMINI_SID_COL} AS gsid,
+    // Gemini rows: response_body only (their ~1 MB request bodies are never read here).
+    const gemSid = cols.hasProxySessionId ? PROXY_SESSION_ID_COL : GEMINI_SID_COL;
+    const gem = await ch.query(
+      `SELECT ${gemSid} AS gsid,
               min(ts) AS first_ts,
-              arrayDistinct(groupArrayArray(extractAll(response_body, 'skills/([a-z0-9][a-z0-9_-]*)/SKILL\\\\.md'))) AS sk
+              arrayDistinct(groupArrayArray(${SKILL_EXTRACT_RESPONSE})) AS sk
        FROM proxy_requests
-       WHERE ts >= toDateTime64({from:String}, 3, 'UTC') AND ts < toDateTime64({to:String}, 3, 'UTC')
-         AND client = '${GEMINI_CLIENT}' AND ${GEMINI_SID_COL} != ''
+       WHERE ${win} AND client = '${GEMINI_CLIENT}' AND ${gemSid} != ''
          AND position(response_body, 'SKILL.md') > 0
-         ${gemNeedle}
+         ${needleResponse}
        GROUP BY gsid
        HAVING notEmpty(sk)`,
-      rg,
     );
+    for (const r of gem) {
+      const g = str(r.gsid);
+      if (!g) continue;
+      if (cols.hasProxySessionId) {
+        recordSkillHit(g, r.sk, str(r.first_ts));
+        continue;
+      }
+      const prev = gemHitByGsid.get(g);
+      const sk = Array.isArray(r.sk) ? r.sk : [];
+      const ft = str(r.first_ts);
+      if (!prev) gemHitByGsid.set(g, { skills: [...sk], first_ts: ft });
+      else {
+        prev.skills.push(...sk);
+        if (ft && ft < prev.first_ts) prev.first_ts = ft;
+      }
+    }
+  };
 
-    if (gemHits.length) {
-      const hitGsids = gemHits.map((r) => str(r.gsid)).filter(Boolean);
-      const gsidToCid = new Map<string, string>();
-      for (const chunk of chunkArray(hitGsids, IN_CHUNK)) {
+  const deadline = Date.now() + TREND_DISCOVERY_BUDGET_MS;
+  let scannedFrom: string | null = null;
+  let stopReason: string | null = null;
+  for (const sl of daySlices(rg)) {
+    if (Date.now() > deadline) {
+      stopReason = `${Math.round(TREND_DISCOVERY_BUDGET_MS / 1000)}s discovery budget used`;
+      break;
+    }
+    try {
+      await scanSlice(sl);
+      scannedFrom = sl.from;
+    } catch (e) {
+      if (!isChTimeoutLike(e)) throw e;
+      stopReason = `ClickHouse timeout/limit: ${cut(e instanceof Error ? e.message : String(e), 160)}`;
+      break;
+    }
+  }
+  if (stopReason) {
+    partial = true;
+    warnings.push(
+      `skill discovery stopped early (${stopReason}); only ${scannedFrom ?? rg.to} .. ${rg.to} was scanned for skill sessions, so older skill runs are missing`,
+    );
+  }
+
+  // Unmigrated: map Gemini fingerprints to Antigravity Conversation IDs (any row of a gsid carries it).
+  if (gemHitByGsid.size) {
+    const gsidToCid = new Map<string, string>();
+    const bridgeWin = windowCond({ from: scannedFrom ?? rg.from, to: rg.to });
+    try {
+      for (const chunk of chunkArray([...gemHitByGsid.keys()], IN_CHUNK)) {
         const inList = chunk.map(lit).join(",");
         const bridge = await ch.query(
           `WITH first_traces AS (
              SELECT argMin(trace_id, ts) AS first_trace
              FROM proxy_requests
              PREWHERE ${GEMINI_SID_COL} IN (${inList})
-             WHERE client = '${GEMINI_CLIENT}'
+             WHERE ${bridgeWin} AND client = '${GEMINI_CLIENT}'
              GROUP BY ${GEMINI_SID_COL}
            )
            SELECT ${GEMINI_SID_COL} AS gsid, (${ANTIGRAVITY_CID_EXPR}) AS ag_cid
            FROM proxy_requests
            PREWHERE trace_id IN (SELECT first_trace FROM first_traces)
-           WHERE client = '${GEMINI_CLIENT}' AND position(request_body, 'Conversation ID:') > 0`,
+           WHERE ${bridgeWin} AND client = '${GEMINI_CLIENT}' AND position(request_body, 'Conversation ID:') > 0`,
         );
         for (const b of bridge) {
           const g = str(b.gsid);
@@ -2157,15 +2592,15 @@ export async function executeRunTrends(
           if (g && cid) gsidToCid.set(g, cid);
         }
       }
-      for (const r of gemHits) {
-        const gsid = str(r.gsid);
-        const canonical = gsidToCid.get(gsid) ?? gsid;
-        recordSkillHit(canonical, r.sk, str(r.first_ts));
-      }
+    } catch (e) {
+      if (!isChTimeoutLike(e)) throw e;
+      partial = true;
+      warnings.push("Antigravity Conversation ID bridge timed out; some Gemini skill sessions are reported by fingerprint only");
     }
+    for (const [gsid, hit] of gemHitByGsid) recordSkillHit(gsidToCid.get(gsid) ?? gsid, hit.skills, hit.first_ts);
   }
 
-  // 3. Map skill-hit sessions to their root T3 thread (or owning `full-send` run, or standalone session).
+  // 3. Map skill-hit sessions to their owning `full-send` run, root T3 thread, or standalone session.
   const candidateSids: string[] = [];
   for (const [sid, info] of sidSkills.entries()) {
     const fsRunId = sidToFullsendRunId.get(sid);
@@ -2177,18 +2612,19 @@ export async function executeRunTrends(
     }
   }
 
-  const matchedSeedThreads = new Map<string, T3ThreadRecord>();
+  const treeThreadMap = new Map<string, T3ThreadRecord>();
   const sidToThreads = new Map<string, T3ThreadRecord[]>();
   for (const chunk of chunkArray(candidateSids, IN_CHUNK)) {
-    const inList = chunk.map(lit).join(",");
+    const variants = chunk.flatMap(sessionIdVariants).map(lit).join(",");
     const rows = await queryThreadsWhere(
       ch,
-      `provider_session_id IN (${inList}) OR hasAny(provider_session_ids, [${inList}])`,
+      `provider_session_id IN (${variants}) OR hasAny(provider_session_ids, [${variants}])`,
       {},
       1500,
+      tracker,
     );
     for (const t of rows) {
-      matchedSeedThreads.set(nodeKey(t), t);
+      treeThreadMap.set(nodeKey(t), t);
       for (const sid of t.provider_session_ids) {
         if (!sidSkills.has(sid)) continue;
         let arr = sidToThreads.get(sid);
@@ -2200,30 +2636,30 @@ export async function executeRunTrends(
       }
     }
   }
+  const treeSeedKeys = new Set(treeThreadMap.keys());
 
-  if (matchedSeedThreads.size > 0) {
-    await expandAncestors(ch, [...matchedSeedThreads.values()], matchedSeedThreads);
-    await expandDescendants(ch, [...matchedSeedThreads.values()], matchedSeedThreads);
+  if (treeThreadMap.size > 0) {
+    const expOpts: ExpandOpts = { cap: MAX_TREND_THREADS, tracker };
+    await expandAncestors(ch, [...treeThreadMap.values()], treeThreadMap, expOpts);
+    await expandDescendants(ch, [...treeThreadMap.values()], treeThreadMap, expOpts);
   }
 
-  // Find root thread for every node in `matchedSeedThreads`.
   const findRootOf = (rec: T3ThreadRecord): T3ThreadRecord => {
     let cur = rec;
     const seen = new Set<string>([nodeKey(cur)]);
     for (let i = 0; i < MAX_BFS_DEPTH; i++) {
-      const pk = findParentInMap(cur, matchedSeedThreads);
+      const pk = findParentInMap(cur, treeThreadMap);
       if (!pk || seen.has(pk)) break;
       seen.add(pk);
-      cur = matchedSeedThreads.get(pk)!;
+      cur = treeThreadMap.get(pk)!;
     }
     return cur;
   };
 
-  // Pre-group all expanded threads under their root key.
+  // Group expanded threads under their root; each tree gets its own MAX_RUN_THREADS cap.
   const subtreeByRootKey = new Map<string, Map<string, T3ThreadRecord>>();
-  for (const rec of matchedSeedThreads.values()) {
-    const root = findRootOf(rec);
-    const rk = nodeKey(root);
+  for (const rec of treeThreadMap.values()) {
+    const rk = nodeKey(findRootOf(rec));
     let sub = subtreeByRootKey.get(rk);
     if (!sub) {
       sub = new Map();
@@ -2237,17 +2673,24 @@ export async function executeRunTrends(
     const linked = sidToThreads.get(sid);
     if (linked?.length) {
       for (const t of linked) {
-        const fsCheck = classifyFullsendThread(t);
-        if (fsCheck.run_id && runs.has(`fullsend:${fsCheck.run_id}`)) {
-          const fsRun = runs.get(`fullsend:${fsCheck.run_id}`)!;
-          for (const sk of info.skills) fsRun.skills.add(sk);
+        const root = findRootOf(t);
+        // Sessions of a full-send run belong to that run; runs that started outside the window are skipped.
+        const fsRunId = classifyFullsendThread(t).run_id ?? classifyFullsendThread(root).run_id;
+        if (fsRunId || fsThreadKeys.has(nodeKey(t))) {
+          const fsRun = fsRunId ? runs.get(`fullsend:${fsRunId}`) : undefined;
+          if (fsRun) for (const sk of info.skills) fsRun.skills.add(sk);
           continue;
         }
-        const root = findRootOf(t);
         const rk = nodeKey(root);
         const runKey = `tree:${root.machine}/${root.thread_id}`;
         let dr = runs.get(runKey);
         if (!dr) {
+          const { threads: sub, truncated } = capRunThreads(
+            subtreeByRootKey.get(rk) ?? new Map([[rk, root]]),
+            MAX_RUN_THREADS,
+            (k) => k === rk || treeSeedKeys.has(k),
+          );
+          if (truncated) noteCap(tracker, `thread tree ${root.machine}/${root.thread_id} exceeded the ${MAX_RUN_THREADS}-thread cap`);
           dr = {
             run_key: runKey,
             kind: "thread_tree",
@@ -2257,8 +2700,9 @@ export async function executeRunTrends(
             title: root.title,
             started_at: root.created_at || info.first_ts,
             skills: new Set(),
-            threads: subtreeByRootKey.get(rk) ?? new Map([[rk, root]]),
+            threads: sub,
             standalone_sids: new Set(),
+            truncated,
           };
           runs.set(runKey, dr);
         }
@@ -2276,6 +2720,7 @@ export async function executeRunTrends(
           skills: new Set(),
           threads: new Map(),
           standalone_sids: new Set([sid]),
+          truncated: false,
         };
         runs.set(runKey, dr);
       }
@@ -2283,9 +2728,42 @@ export async function executeRunTrends(
     }
   }
 
+  // 4. Assign every proxy session to exactly one run (full-send > tree > standalone, then by start),
+  //    so overall totals never double-count; full-send threads are excluded from tree runs.
+  const kindRank = { fullsend_run: 0, thread_tree: 1, standalone_session: 2 } as const;
+  const sessionOwner = new Map<string, string>();
+  const orderedRuns = [...runs.values()].sort(
+    (a, b) =>
+      kindRank[a.kind] - kindRank[b.kind] ||
+      (a.started_at < b.started_at ? -1 : a.started_at > b.started_at ? 1 : 0) ||
+      (a.run_key < b.run_key ? -1 : 1),
+  );
+  for (const r of orderedRuns) {
+    if (r.kind === "standalone_session") {
+      const sid = r.session_id ?? "";
+      if (!sid || sessionOwner.has(sid)) r.dropped = true;
+      else sessionOwner.set(sid, r.run_key);
+      continue;
+    }
+    for (const [k, t] of r.threads) {
+      if (r.kind === "thread_tree" && fsThreadKeys.has(k)) continue;
+      for (const sid of t.provider_session_ids) if (!sessionOwner.has(sid)) sessionOwner.set(sid, r.run_key);
+    }
+    const owned = new Map<string, T3ThreadRecord>();
+    for (const [k, t] of r.threads) {
+      if (r.kind === "thread_tree" && fsThreadKeys.has(k)) continue;
+      owned.set(k, {
+        ...t,
+        provider_session_ids: t.provider_session_ids.filter((s) => sessionOwner.get(s) === r.run_key),
+      });
+    }
+    r.threads = owned;
+  }
+
   // Apply optional skill / project / machine filters to candidate runs before fetching usage.
   const selectedRuns: DiscoveredRun[] = [];
   for (const r of runs.values()) {
+    if (r.dropped) continue;
     if (skillFilter && !r.skills.has(skillFilter)) continue;
     if (projectFilter) {
       const matchesProj =
@@ -2304,22 +2782,30 @@ export async function executeRunTrends(
     selectedRuns.push(r);
   }
 
-  // 4. Batch-fetch proxy usage once across all sessions referenced by `selectedRuns`.
-  const allNeededSids = new Set<string>();
+  // 5. Batch-fetch proxy usage once; each session is bounded by its run's thread-derived window
+  //    (same window run_usage uses), not clipped to [from, to].
+  const paddedRange: TimeWindow = { from: rg.from, to: shiftIsoBounds(rg.from, rg.to)?.to ?? rg.to };
+  const sessionWindows = new Map<string, TimeWindow>();
   for (const r of selectedRuns) {
-    for (const sid of r.standalone_sids) allNeededSids.add(sid);
-    for (const t of r.threads.values()) {
-      for (const sid of t.provider_session_ids) allNeededSids.add(sid);
+    if (r.kind === "standalone_session") {
+      for (const sid of r.standalone_sids) sessionWindows.set(sid, paddedRange);
+      continue;
     }
+    let minC: string | null = null;
+    let maxU: string | null = null;
+    for (const t of r.threads.values()) {
+      if (t.created_at && (!minC || t.created_at < minC)) minC = t.created_at;
+      if (t.updated_at && (!maxU || t.updated_at > maxU)) maxU = t.updated_at;
+    }
+    const w = shiftIsoBounds(minC, maxU) ?? paddedRange;
+    for (const t of r.threads.values()) for (const sid of t.provider_session_ids) sessionWindows.set(sid, w);
   }
-
-  const paddedRange: Range = {
-    from: rg.from,
-    to: shiftIsoBounds(rg.from, rg.to)?.to ?? rg.to,
-  };
-  const rawUsageRows = await fetchProxyUsageBySessions(ch, [...allNeededSids], {
-    explicitRange: paddedRange,
+  const fetchWarnings: string[] = [];
+  const rawUsageRows = await fetchProxyUsageBySessions(ch, [...sessionWindows.keys()], {
+    sessionWindows,
+    warnings: fetchWarnings,
   });
+  warnings.push(...fetchWarnings);
   const { bySession } = priceSessionGroups(rawUsageRows, pricing);
 
   const sessionMetricsMap: Record<string, RollupSessionMetrics> = {};
@@ -2333,7 +2819,7 @@ export async function executeRunTrends(
     };
   }
 
-  // 5. Evaluate each discovered run's deduplicated totals and coverage.
+  // 6. Evaluate each discovered run's deduplicated totals and coverage.
   interface EvaluatedTrendRun extends TrendRunInput {
     kind: DiscoveredRun["kind"];
     run_id?: string;
@@ -2355,7 +2841,7 @@ export async function executeRunTrends(
 
   for (const r of selectedRuns) {
     if (r.kind === "standalone_session") {
-      const sid = [...r.standalone_sids][0]!;
+      const sid = r.session_id ?? "";
       const s = bySession.get(sid);
       if (!s || s.requests === 0) continue;
       const complete = s.unpriced_requests === 0;
@@ -2439,8 +2925,9 @@ export async function executeRunTrends(
         ),
       })),
     });
+    const runComplete = cov.complete && !r.truncated;
 
-    if (cov.complete) overallComplete += 1;
+    if (runComplete) overallComplete += 1;
     overallCacheSavings = round6(overallCacheSavings + savings);
     overallMetered = round6(overallMetered + metered);
     overallSub = round6(overallSub + sub);
@@ -2462,9 +2949,12 @@ export async function executeRunTrends(
       metered_usd: metered,
       subscription_covered_usd: sub,
       cache_savings_usd: savings,
-      complete: cov.complete,
+      complete: runComplete,
     });
   }
+
+  if (tracker.hit) warnings.push(capWarning(tracker));
+  const resultComplete = !partial && !tracker.hit && fetchWarnings.length === 0;
 
   const agg = aggregateSkillTrends({ bucket, runs: evaluated });
 
@@ -2507,6 +2997,8 @@ export async function executeRunTrends(
       project: projectFilter ?? null,
       machine: machineFilter ?? null,
     },
+    complete: resultComplete,
+    warnings,
     overall: {
       runs: agg.overall_runs,
       complete_runs: overallComplete,
@@ -2520,6 +3012,8 @@ export async function executeRunTrends(
     skills_truncated: agg.skills.length > sLim,
     top_runs: topRuns.slice(0, rLim),
     recent_runs: recentRuns.slice(0, rLim),
+    attribution_note:
+      "Per-skill rows attribute the whole run (full-send run or the full tree of the skill-invoking root thread); a run that used several skills appears under each of them, while overall totals count every proxy session once.",
     pricing: pricing.meta,
   });
 
@@ -2535,9 +3029,9 @@ export async function executeRunTrends(
 export const runTrendsTool: ToolDef = {
   name: "run_trends",
   description:
-    "Multi-run token and cost ($) trends across tstack runs (`full-send` driver runs and skill runs like `council`, `sol-loop`, `hill-climb`, `babysit-pr`, `takeover`, `file-pr`). Reports per-skill run counts, average / p50 / p90 / max tokens and $, Metered vs Subscription-Covered $, daily or weekly time series, and costliest + most recent runs (ready for `run_usage`).",
+    "Multi-run token and cost ($) trends across tstack runs (`full-send` driver runs that started in the window, and skill runs like `council`, `sol-loop`, `hill-climb`, `babysit-pr`, `takeover`, `file-pr`). Reports per-skill run counts, average / p50 / p90 / max tokens and $, Metered vs Subscription-Covered $, daily or weekly time series, and costliest + most recent runs (ready for `run_usage`). Window is capped at 14 days; skill discovery scans proxy bodies day by day and returns a partial result (complete:false + warnings) if it hits the ClickHouse time limit. Per-skill rows attribute the whole tree of the skill-invoking root thread, and a run using several skills appears under each skill, while overall totals count every proxy session once.",
   schema: {
-    from: z.string().optional().describe("Start: ISO time or relative like 7d / 14d / 24h. Default 7d."),
+    from: z.string().optional().describe("Start: ISO time or relative like 7d / 14d / 24h. Default 7d; clamped to at most 14 days before `to`."),
     to: z.string().optional().describe("End: ISO time or relative. Default now."),
     skill: z.string().optional().describe("Optional skill filter, e.g. 'full-send', 'council', 'sol-loop', 'file-pr'."),
     project: z.string().optional().describe("Optional T3 project_title / project_id filter."),

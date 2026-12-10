@@ -10,8 +10,10 @@ import {
   priceRequestUsage,
 } from "../src/pricing.ts";
 import {
+  PROXY_USAGE_COLS_READY_MARKER,
   extractProxySessionId,
   extractResponseUsageExtras,
+  proxyUsageColsFromRows,
   round6,
 } from "../src/proxy-usage-cols.ts";
 import {
@@ -508,4 +510,95 @@ export async function assertRunUsage(): Promise<void> {
   expect(trendsRes.overall.runs).toBe(1);
   expect(trendsRes.overall.total_tokens).toBe(162_000);
   expect(trendsRes.overall.api_equivalent_usd).toBe(0.106);
+
+  // 6. Input-inclusive conventions subtract cache writes too (OpenRouter prompt_tokens semantics).
+  expect(
+    normalizeRequestTokens({
+      provider: "openrouter",
+      client: "t3",
+      input_tokens: 10_000,
+      cached_tokens: 6_000,
+      cache_write_tokens: 1_000,
+      output_tokens: 500,
+      reasoning_tokens: 0,
+    }),
+  ).toEqual({
+    uncached_input_tokens: 3_000,
+    cached_input_tokens: 6_000,
+    cache_write_tokens: 1_000,
+    total_input_tokens: 10_000,
+    output_tokens: 500,
+    reasoning_tokens: 0,
+    total_tokens: 10_500,
+  });
+
+  // 7. Materialized columns count only once the backfill readiness marker is set.
+  expect(
+    proxyUsageColsFromRows([
+      { name: "proxy_session_id", comment: PROXY_USAGE_COLS_READY_MARKER },
+      { name: "cache_write_tokens", comment: "" },
+      { name: "reasoning_tokens" },
+    ]),
+  ).toEqual({
+    hasProxySessionId: true,
+    hasCacheWriteTokens: false,
+    hasReasoningTokens: false,
+    hasReportedCostUsd: false,
+  });
+
+  // 8. Builder stage survives "Deleted thread" via its branch.
+  expect(
+    classifyFullsendThread({
+      title: "Deleted thread",
+      project_title: "tstack",
+      branch: "fullsend-build-fs-20261209-120000-cafe1234",
+    }),
+  ).toEqual({ run_id: "fs-20261209-120000-cafe1234", stage: "build" });
+
+  // 9. Standalone session ids are matched case-insensitively (UUIDs lowercased).
+  const sessionCh = {
+    async query<T = Row>(sql: string): Promise<T[]> {
+      if (sql.includes("system.columns")) {
+        return ["proxy_session_id", "cache_write_tokens", "reasoning_tokens", "reported_cost_usd"].map((name) => ({
+          name,
+          comment: PROXY_USAGE_COLS_READY_MARKER,
+        })) as unknown as T[];
+      }
+      if (sql.includes("GROUP BY sid, proxy_host")) {
+        return [
+          {
+            sid: "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+            proxy_host: "omarchy",
+            provider: "xai",
+            client: "t3",
+            model: "grok-4.7",
+            auth_label: "bhamlin@wattanasoft.com",
+            has_reported_cost: 0,
+            requests: 2,
+            error_requests: 0,
+            duration_ms: 5000,
+            first_ts: "2026-12-09 12:11:05.000",
+            last_ts: "2026-12-09 12:14:55.000",
+            input_tokens: 50_000,
+            cached_tokens: 40_000,
+            cache_write_tokens: 0,
+            output_tokens: 1_000,
+            reasoning_tokens: 0,
+            reported_cost_usd: 0,
+          },
+        ] as unknown as T[];
+      }
+      return [] as unknown as T[];
+    },
+  } as unknown as ClickHouse;
+  const sessionRes = (await executeRunUsage(
+    sessionCh,
+    { session_id: "AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE" },
+    offlinePricing,
+  )) as any;
+  expect(sessionRes.found).toBe(true);
+  expect(sessionRes.kind).toBe("standalone_session");
+  expect(sessionRes.session_id).toBe("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee");
+  expect(sessionRes.totals.total_tokens).toBe(51_000);
+  expect(sessionRes.totals.unpriced_requests_pct).toBe(0);
 }

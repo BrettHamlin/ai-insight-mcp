@@ -2,6 +2,10 @@
 -- systemInstruction Conversation ID -> Gemini fingerprint) plus materialized
 -- response-usage scalars (cache_write_tokens, reasoning_tokens, reported_cost_usd).
 -- Generated from src/proxy-usage-cols.ts (bun scripts/gen-proxy-usage-sql.ts > sql/proxy_usage_cols.sql).
+-- Metadata-only and idempotent: new rows get the columns at insert time; existing parts are NOT
+-- rewritten. Run sql/proxy_usage_cols_backfill.sql afterwards to backfill old parts and mark the
+-- columns ready ('ai-insight:materialized:v1' comment). Until then run_usage / run_trends keep
+-- using their range-bounded fallback path.
 -- Reversible:
 --   ALTER TABLE ai.proxy_requests DROP INDEX IF EXISTS idx_proxy_session_id;
 --   ALTER TABLE ai.proxy_requests DROP COLUMN IF EXISTS proxy_session_id, DROP COLUMN IF EXISTS cache_write_tokens, DROP COLUMN IF EXISTS reasoning_tokens, DROP COLUMN IF EXISTS reported_cost_usd;
@@ -157,11 +161,3 @@ ALTER TABLE ai.proxy_requests MODIFY COLUMN reported_cost_usd Float64 MATERIALIZ
 );
 
 ALTER TABLE ai.proxy_requests ADD INDEX IF NOT EXISTS idx_proxy_session_id proxy_session_id TYPE bloom_filter(0.01) GRANULARITY 4;
-
--- Backfill existing parts (runs as a background mutation):
-ALTER TABLE ai.proxy_requests
-  MATERIALIZE COLUMN proxy_session_id,
-  MATERIALIZE COLUMN cache_write_tokens,
-  MATERIALIZE COLUMN reasoning_tokens,
-  MATERIALIZE COLUMN reported_cost_usd,
-  MATERIALIZE INDEX idx_proxy_session_id;

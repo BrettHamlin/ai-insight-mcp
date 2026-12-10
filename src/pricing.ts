@@ -242,13 +242,20 @@ function addUnambiguousBareAliases(table: RateTable): void {
 
 /**
  * Rule R2: Normalize raw `proxy_requests` token columns into disjoint buckets.
- * - Anthropic (`provider === "claude"` or `client === "claude-cli"`): `input_tokens`
- *   is already uncached non-write input; `output_tokens` already includes thinking.
- * - Gemini (`client === "google-genai-sdk"` and `provider !== "claude"`): `input_tokens`
- *   includes `cached_tokens`; `output_tokens` (`candidatesTokenCount`) excludes
- *   `reasoning_tokens` (`thoughtsTokenCount`).
+ * The convention is decided by `provider` first; `client` only decides when
+ * `provider` is empty.
+ * - Anthropic (`provider === "claude"`, or empty provider with `client === "claude-cli"`):
+ *   `input_tokens` is already uncached non-write input; `output_tokens` already
+ *   includes thinking.
+ * - Gemini (`provider === "antigravity"`, or empty provider with
+ *   `client === "google-genai-sdk"`): `input_tokens` includes `cached_tokens` (and any
+ *   cache writes); `output_tokens` (`candidatesTokenCount`) excludes `reasoning_tokens`
+ *   (`thoughtsTokenCount`).
  * - OpenAI / Codex / xAI / OpenRouter / others: `input_tokens` includes
- *   `cached_tokens`; `output_tokens` already includes `reasoning_tokens`.
+ *   `cached_tokens` and cache writes (OpenRouter `prompt_tokens` semantics);
+ *   `output_tokens` already includes `reasoning_tokens`.
+ * For the input-inclusive conventions `total_input_tokens === input_tokens` whenever
+ * `input_tokens >= cached_tokens + cache_write_tokens`.
  */
 export function normalizeRequestTokens(input: {
   provider: string;
@@ -265,8 +272,10 @@ export function normalizeRequestTokens(input: {
   const rawOut = clampInt(input.output_tokens);
   const rawReason = clampInt(input.reasoning_tokens);
 
-  const isAnthropic = input.provider === "claude" || input.client === "claude-cli";
-  const isGemini = !isAnthropic && input.client === "google-genai-sdk";
+  const provider = (input.provider ?? "").trim();
+  const client = (input.client ?? "").trim();
+  const isAnthropic = provider === "claude" || (provider === "" && client === "claude-cli");
+  const isGemini = !isAnthropic && (provider === "antigravity" || (provider === "" && client === "google-genai-sdk"));
 
   if (isAnthropic) {
     const uncached = rawIn;
@@ -287,7 +296,7 @@ export function normalizeRequestTokens(input: {
 
   if (isGemini) {
     const cached = Math.min(rawIn, rawCached);
-    const uncached = Math.max(0, rawIn - rawCached);
+    const uncached = Math.max(0, rawIn - rawCached - rawWrite);
     const totalIn = uncached + cached + rawWrite;
     const out = rawOut + rawReason;
     return {
@@ -302,7 +311,7 @@ export function normalizeRequestTokens(input: {
   }
 
   const cached = Math.min(rawIn, rawCached);
-  const uncached = Math.max(0, rawIn - rawCached);
+  const uncached = Math.max(0, rawIn - rawCached - rawWrite);
   const totalIn = uncached + cached + rawWrite;
   const out = rawOut;
   const reason = Math.min(out, rawReason);
@@ -587,8 +596,20 @@ export interface LivePricingBundle {
     readonly sources: string[];
     readonly fetched_at: string | null;
     readonly known_models: number;
+    /** Present (true) when a refresh failed and the previous live table is being served. */
+    readonly stale?: boolean;
+    readonly limitations: readonly string[];
   };
 }
+
+/** Known pricing limits, surfaced in every `pricing` meta block. */
+export const PRICING_LIMITATIONS: readonly string[] = [
+  "Rates are flat per-token list prices: LiteLLM above-200k-token tier rates (e.g. *_above_200k_tokens) are ignored, so long-context requests (counted in totals.long_context_requests) may be under-priced.",
+  "cache_write_tokens, reasoning_tokens and provider-reported usage.cost are parsed from the stored response_body; when the proxy truncated that body the extras are lost (counted as 0 / not reported).",
+  "A user price override (PRICE_OVERRIDES_JSON) beats a provider-reported cost, matching T3 Code's priceUsage.",
+];
+
+const PRICING_RETRY_MS = 5 * 60 * 1000;
 
 interface CachedCatalogEntry {
   expiresAtMs: number;
@@ -596,6 +617,9 @@ interface CachedCatalogEntry {
   status: "fresh" | "cached" | "fallback";
   sources: string[];
   table: RateTable;
+  /** True when `table` includes at least one live (network) source. */
+  live: boolean;
+  stale: boolean;
 }
 
 let cachedCatalog: CachedCatalogEntry | null = null;
@@ -661,6 +685,7 @@ export async function getLivePricingBundle(opts?: { offlineOnly?: boolean }): Pr
         sources: ["baseline"],
         fetched_at: null,
         known_models: baseline.size,
+        limitations: PRICING_LIMITATIONS,
       },
     };
   }
@@ -673,10 +698,12 @@ export async function getLivePricingBundle(opts?: { offlineOnly?: boolean }): Pr
       meteredProviders,
       meteredAuthLabels,
       meta: {
-        status: "cached",
+        status: cachedCatalog.status === "fallback" ? "fallback" : "cached",
         sources: cachedCatalog.sources,
         fetched_at: cachedCatalog.fetchedAt,
         known_models: cachedCatalog.table.size,
+        ...(cachedCatalog.stale ? { stale: true } : {}),
+        limitations: PRICING_LIMITATIONS,
       },
     };
   }
@@ -709,13 +736,26 @@ export async function getLivePricingBundle(opts?: { offlineOnly?: boolean }): Pr
       }
 
       const fetchedLive = sources.length > 1;
-      const fetchedAt = fetchedLive ? new Date().toISOString() : cachedCatalog?.fetchedAt ?? null;
+      const previous = cachedCatalog;
+      if (!fetchedLive && previous?.live) {
+        // Both fetches failed after the TTL: keep serving the previous live table
+        // (marked stale) and retry in 5 minutes instead of degrading to baseline-only.
+        cachedCatalog = {
+          ...previous,
+          expiresAtMs: Date.now() + PRICING_RETRY_MS,
+          status: "cached",
+          stale: true,
+        };
+        return cachedCatalog;
+      }
       cachedCatalog = {
-        expiresAtMs: Date.now() + (fetchedLive ? PRICING_TTL_MS : 5 * 60 * 1000),
-        fetchedAt,
+        expiresAtMs: Date.now() + (fetchedLive ? PRICING_TTL_MS : PRICING_RETRY_MS),
+        fetchedAt: fetchedLive ? new Date().toISOString() : null,
         status: fetchedLive ? "fresh" : "fallback",
         sources,
         table: merged,
+        live: fetchedLive,
+        stale: false,
       };
       return cachedCatalog;
     })().finally(() => {
@@ -735,6 +775,8 @@ export async function getLivePricingBundle(opts?: { offlineOnly?: boolean }): Pr
       sources: resolved.sources,
       fetched_at: resolved.fetchedAt,
       known_models: resolved.table.size,
+      ...(resolved.stale ? { stale: true } : {}),
+      limitations: PRICING_LIMITATIONS,
     },
   };
 }

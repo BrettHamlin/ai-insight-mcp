@@ -27,6 +27,22 @@ export const CACHE_WRITE_TOKENS_COL = "cache_write_tokens";
 export const REASONING_TOKENS_COL = "reasoning_tokens";
 export const REPORTED_COST_USD_COL = "reported_cost_usd";
 
+export const PROXY_USAGE_COLS = [
+  PROXY_SESSION_ID_COL,
+  CACHE_WRITE_TOKENS_COL,
+  REASONING_TOKENS_COL,
+  REPORTED_COST_USD_COL,
+] as const;
+
+/**
+ * Column comment set by `sql/proxy_usage_cols_backfill.sql` only after the
+ * `MATERIALIZE COLUMN` mutations finish (`mutations_sync = 2`). Until a column
+ * carries this marker, un-backfilled parts would compute the MATERIALIZED
+ * expression on read (parsing headers / request_body / response_body), so the
+ * tools keep using their range-bounded fallback path instead.
+ */
+export const PROXY_USAGE_COLS_READY_MARKER = "ai-insight:materialized:v1";
+
 const UUID_RE_STR = "[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}";
 const ANTIGRAVITY_CID_JS_RE = new RegExp(`Conversation ID:\\s*(${UUID_RE_STR})`);
 
@@ -242,39 +258,60 @@ export interface ProxyUsageColsSupport {
   hasReportedCostUsd: boolean;
 }
 
-const colsCache = new WeakMap<ClickHouse, Promise<ProxyUsageColsSupport>>();
+const NO_PROXY_USAGE_COLS: ProxyUsageColsSupport = {
+  hasProxySessionId: false,
+  hasCacheWriteTokens: false,
+  hasReasoningTokens: false,
+  hasReportedCostUsd: false,
+};
+
+export const PROXY_USAGE_COLS_CACHE_TTL_MS = 60_000;
+
+const colsCache = new WeakMap<ClickHouse, { expiresAtMs: number; value: Promise<ProxyUsageColsSupport> }>();
 
 /**
- * Probe `system.columns` once per ClickHouse client so `run_usage` and
- * `run_trends` use materialized scalar columns when present and fall back
- * cleanly on unmigrated instances.
+ * Rule: a materialized column counts as usable only when it exists in
+ * `system.columns` AND its comment equals `PROXY_USAGE_COLS_READY_MARKER`
+ * (set by the backfill script after the mutation completes).
+ */
+export function proxyUsageColsFromRows(rows: ReadonlyArray<{ name?: unknown; comment?: unknown }>): ProxyUsageColsSupport {
+  const ready = new Set(
+    rows
+      .filter((r) => String(r.comment ?? "").trim() === PROXY_USAGE_COLS_READY_MARKER)
+      .map((r) => String(r.name ?? "")),
+  );
+  return {
+    hasProxySessionId: ready.has(PROXY_SESSION_ID_COL),
+    hasCacheWriteTokens: ready.has(CACHE_WRITE_TOKENS_COL),
+    hasReasoningTokens: ready.has(REASONING_TOKENS_COL),
+    hasReportedCostUsd: ready.has(REPORTED_COST_USD_COL),
+  };
+}
+
+/**
+ * Probe `system.columns` (cached ~60s per ClickHouse client; failures are not
+ * cached) so `run_usage` and `run_trends` use materialized scalar columns only
+ * once they are backfilled, and fall back cleanly otherwise.
  */
 export function detectProxyUsageCols(ch: ClickHouse): Promise<ProxyUsageColsSupport> {
-  let cached = colsCache.get(ch);
-  if (!cached) {
-    cached = ch
-      .query<{ name: string }>(
-        `SELECT name FROM system.columns
-         WHERE database = currentDatabase()
-           AND table = 'proxy_requests'
-           AND name IN ('${PROXY_SESSION_ID_COL}', '${CACHE_WRITE_TOKENS_COL}', '${REASONING_TOKENS_COL}', '${REPORTED_COST_USD_COL}')`,
-      )
-      .then((rows) => {
-        const names = new Set(rows.map((r) => String(r.name)));
-        return {
-          hasProxySessionId: names.has(PROXY_SESSION_ID_COL),
-          hasCacheWriteTokens: names.has(CACHE_WRITE_TOKENS_COL),
-          hasReasoningTokens: names.has(REASONING_TOKENS_COL),
-          hasReportedCostUsd: names.has(REPORTED_COST_USD_COL),
-        };
-      })
-      .catch(() => ({
-        hasProxySessionId: false,
-        hasCacheWriteTokens: false,
-        hasReasoningTokens: false,
-        hasReportedCostUsd: false,
-      }));
-    colsCache.set(ch, cached);
-  }
-  return cached;
+  const now = Date.now();
+  const cached = colsCache.get(ch);
+  if (cached && now < cached.expiresAtMs) return cached.value;
+
+  const entry = { expiresAtMs: now + PROXY_USAGE_COLS_CACHE_TTL_MS, value: null as unknown as Promise<ProxyUsageColsSupport> };
+  entry.value = ch
+    .query<{ name: string; comment: string }>(
+      `SELECT name, comment FROM system.columns
+       WHERE database = currentDatabase()
+         AND table = 'proxy_requests'
+         AND name IN (${PROXY_USAGE_COLS.map((c) => `'${c}'`).join(", ")})`,
+    )
+    .then((rows) => proxyUsageColsFromRows(rows))
+    .catch(() => {
+      // Do not cache failures: the next call probes again.
+      if (colsCache.get(ch) === entry) colsCache.delete(ch);
+      return { ...NO_PROXY_USAGE_COLS };
+    });
+  colsCache.set(ch, entry);
+  return entry.value;
 }

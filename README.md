@@ -27,7 +27,7 @@ reports. The fixed tools never return bodies; `query` returns whatever you selec
 | `thread_tree` | Parent/child tree of T3 threads (across machines, delegations, and subagents) for a `thread_id`, `session_id`, or `trace_id`, with linked proxy session ids. |
 | `skill_chains` | When a parent skill runs, counts and rates of expected child skills (`called` / `bypassed` / `missing`) split by model and day, with example session and trace IDs. |
 | `run_usage` | Disjoint tokens (`uncached_input`, `cached_input`, `cache_write`, `output`, `reasoning`) and cost (`api_equivalent_usd` split into `metered_usd` vs. `subscription_covered_usd`) for one `full-send` run (`fs-...`), T3 thread tree, proxy `session_id`/`trace_id`, or `project` + `branch`, with stage/model/machine breakdowns and coverage warnings. |
-| `run_trends` | Multi-run token and cost trends (`avg`, `p50`, `p90`, `max` per run, plus daily or weekly time series) across `full-send` runs and `tstack` skills (`council`, `sol-loop`, `test-integrity`, `answer-key`, `file-pr`, …). |
+| `run_trends` | Multi-run token and cost trends (`avg`, `p50`, `p90`, `max` per run, plus daily or weekly time series) across `full-send` runs that started in the window and `tstack` skills (`council`, `sol-loop`, `test-integrity`, `answer-key`, `file-pr`, …). Window capped at 14 days. |
 
 Time ranges: `from` / `to` take ISO times or relative values like `7d`, `24h`
 (default: last 7 days).
@@ -46,17 +46,47 @@ Time ranges: `from` / `to` take ISO times or relative values like `7d`, `24h`
   their ~1 MB bodies for skill markers exceeds the memory cap). Content-less Gemini rows and `grok`/`curl` still fall back to
   30-minute gaps as `gap:<client>:<startMs>`, and `get_conversation` accepts both `gemini:*`
   and `gap:*` ids.
-- **T3 thread ↔ proxy attribution & cost (`sql/proxy_usage_cols.sql`):** `sql/proxy_usage_cols.sql`
-  (regenerate with `bun scripts/gen-proxy-usage-sql.ts > sql/proxy_usage_cols.sql`) materializes
-  `proxy_session_id` (header session ID → Antigravity `Conversation ID: <uuid>` inside
-  `systemInstruction` → `gemini:<16-hex>`, indexed with a bloom filter), `cache_write_tokens`,
-  `reasoning_tokens`, and `reported_cost_usd` (`usage.cost`) at insert time. Before that DDL is
-  applied, `run_usage` and `run_trends` automatically fall back to a 1st-turn `gemini_sid`
-  primary-key bridge without scanning full Gemini bodies. Cost follows T3 Code's pricing waterfall
+- **T3 thread ↔ proxy attribution & cost (`sql/proxy_usage_cols.sql` + `sql/proxy_usage_cols_backfill.sql`):**
+  `sql/proxy_usage_cols.sql` (regenerate with `bun scripts/gen-proxy-usage-sql.ts > sql/proxy_usage_cols.sql`)
+  is metadata-only, idempotent DDL that adds `proxy_session_id` (header session ID → Antigravity
+  `Conversation ID: <uuid>` inside `systemInstruction` → `gemini:<16-hex>`, indexed with a bloom
+  filter), `cache_write_tokens`, `reasoning_tokens`, and `reported_cost_usd` (`usage.cost`) as
+  MATERIALIZED columns, so new rows get them at insert time. Existing parts are filled by
+  `sql/proxy_usage_cols_backfill.sql` (regenerate with
+  `bun scripts/gen-proxy-usage-sql.ts backfill > sql/proxy_usage_cols_backfill.sql`), which runs the
+  `MATERIALIZE COLUMN` / `MATERIALIZE INDEX` mutation with `mutations_sync = 2` and only then sets
+  the readiness comment `ai-insight:materialized:v1` on the four columns. Run it after the DDL; it
+  is heavy and long-running (it rewrites every part, parsing headers and bodies), so give the client
+  a long timeout (e.g. `clickhouse-client --receive_timeout=86400`). Re-running it re-queues the
+  mutation; re-run it after changing a column expression. `run_usage` and `run_trends` use a
+  column only once it carries the readiness comment (re-checked every ~60 s); until then they use a
+  fallback that is always time-bounded (explicit `from`/`to`, else the thread-derived window, else
+  the last 30 days with a coverage warning): header-only scans for non-Gemini sessions and a
+  1st-turn `gemini_sid` primary-key bridge for Antigravity, without scanning full Gemini bodies.
+  Cost follows T3 Code's pricing waterfall
   (user `PRICE_OVERRIDES_JSON` / `MODEL_ALIASES_JSON` → provider-reported `usage.cost` → LiteLLM +
   OpenRouter `/api/v1/models` rate tables → `unpriced`), and splits `api_equivalent_usd` into
   `metered_usd` (OpenRouter, xAI, direct API keys, or provider-reported cost) plus
   `subscription_covered_usd` (Antigravity, Claude subscription proxy, Codex subscription proxy).
+  Token buckets follow the provider's convention (Anthropic `input_tokens` excludes cache reads and
+  writes; Codex / xAI / Antigravity / OpenRouter `input_tokens` includes them). The live rate tables
+  are cached for 24 h; if a refresh fails, the previous live table is kept (`pricing.stale: true`)
+  and retried every 5 minutes. Known limits (also listed in `pricing.limitations`): rates are flat
+  per-token list prices, so LiteLLM above-200k-token tier rates are ignored (requests over 200k input
+  tokens are counted in `totals.long_context_requests`); cache-write / reasoning tokens and
+  provider-reported cost are parsed from the stored `response_body`, so they are lost when the proxy
+  truncated that body. `coverage.complete` is false when any thread cap was hit, when a thread has
+  proxied and unproxied session ids, or when requests were unpriced (`totals.unpriced_requests_pct`,
+  `totals.unpriced_tokens_pct`).
+- **`run_trends` attribution and timing:** full-send runs are selected by start time inside the
+  window and measured over their own thread-derived window (descendant threads included), like
+  `run_usage`. Skill runs are found by scanning proxy bodies for skill markers one day at a time
+  (newest first); on this fleet that is roughly 2–5 s per day of traffic, so a 7-day call takes tens
+  of seconds. The window is capped at 14 days, and if a scan hits the ClickHouse time limit or the
+  40 s discovery budget the result is partial (`complete: false` plus a warning naming the scanned
+  range). Per-skill rows attribute the whole tree of the skill-invoking root thread, and a run that
+  used several skills appears under each skill; overall totals assign every proxy session to exactly
+  one run (full-send runs before trees), so they are not double-counted.
 - **User turn:** a request whose conversation ends with a user message that has text (tool-loop
   follow-ups end in tool results). Deduped per session + prompt text.
 - **Request size:** the `Content-Length` header.
@@ -414,6 +444,8 @@ machine, do the following:
      "${CH_CLIENT[@]}" --multiquery < sql/bootstrap.sql
      "${CH_CLIENT[@]}" --multiquery < sql/gemini_sid.sql
      "${CH_CLIENT[@]}" --multiquery < sql/proxy_usage_cols.sql
+     # Heavy, long-running backfill of existing rows; marks the columns ready when done.
+     "${CH_CLIENT[@]}" --receive_timeout=86400 --multiquery < sql/proxy_usage_cols_backfill.sql
      ```
    - Generate separate random passwords for the read-only MCP user (`insight_mcp`) and the ingest writer user (`t3_ingest`), and create both users in ClickHouse:
      ```sh
