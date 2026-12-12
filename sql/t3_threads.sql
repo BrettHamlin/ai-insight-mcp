@@ -39,6 +39,7 @@ CREATE TABLE IF NOT EXISTS ai.t3_threads
     active_provider_thread_id  String DEFAULT '',
     provider_session_id        String DEFAULT '',
     provider_session_ids       Array(String) DEFAULT [],
+    tags                       Array(String) DEFAULT [],
     created_at                 DateTime64(3, 'UTC'),
     updated_at                 DateTime64(3, 'UTC'),
     archived_at                Nullable(DateTime64(3, 'UTC')),
@@ -48,6 +49,10 @@ CREATE TABLE IF NOT EXISTS ai.t3_threads
 ENGINE = ReplacingMergeTree(updated_at)
 ORDER BY (machine, thread_id)
 SETTINGS index_granularity = 8192;
+
+-- Upgrade for tables created before thread tags (idempotent). Apply before deploying a server
+-- that reads or writes `tags`, since its stored-row lookup selects every column.
+ALTER TABLE ai.t3_threads ADD COLUMN IF NOT EXISTS tags Array(String) DEFAULT [] AFTER provider_session_ids;
 
 -- Ensure read-only MCP user can query ai.t3_threads (already covered by SELECT ON ai.*).
 GRANT SELECT ON ai.t3_threads TO insight_mcp;

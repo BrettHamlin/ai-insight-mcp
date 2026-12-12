@@ -87,3 +87,26 @@ test("server logic: read-only SQL validation, small output, body parsing, ClickH
   // Pricing parity with T3 Code's usagePricing.ts (shared cases; see scripts/pricing-parity.ts)
   expect(aiInsightParityFailures()).toEqual([]);
 });
+
+test("thread tags: extracted from the v2 payload, optional on ingest, bounded", async () => {
+  const { tagsOf } = await import("../scripts/ship-t3-threads.ts");
+  const { validateThreadRow } = await import("../src/t3-thread-row.ts");
+  expect(tagsOf(["Sidebar", " sidebar ", "", 7, "Release"])).toEqual(["Sidebar", "Release"]);
+  expect(tagsOf(undefined)).toEqual([]);
+
+  const base = {
+    machine: "laptop", environment_id: "", thread_id: "t-1", project_id: "", project_title: "", title: "",
+    provider: "", driver: "", provider_instance_id: "", model: "", status: "", runtime_mode: "",
+    interaction_mode: "", creation_source: "", created_by: "", branch: "", parent_thread_id: "",
+    root_thread_id: "", relationship_to_parent: "", delegated_from_env_id: "", delegated_from_thread_id: "",
+    handoff_source_env_id: "", handoff_source_thread_id: "", active_provider_thread_id: "",
+    provider_session_id: "", provider_session_ids: [], created_at: "2026-12-12 10:00:00.000",
+    updated_at: "2026-12-12 10:00:00.000", archived_at: null, deleted_at: null,
+  };
+  const legacy = validateThreadRow(base);
+  expect("row" in legacy && legacy.row.tags).toEqual([]);
+  const tagged = validateThreadRow({ ...base, tags: ["Sidebar", "Release"] });
+  expect("row" in tagged && tagged.row.tags).toEqual(["Sidebar", "Release"]);
+  expect(validateThreadRow({ ...base, tags: [""] })).toEqual({ error: "tags must be an array of non-empty strings up to 64 chars" });
+  expect(validateThreadRow({ ...base, tags: Array.from({ length: 101 }, (_, i) => `t${i}`) })).toEqual({ error: "tags exceeds 100 entries" });
+});

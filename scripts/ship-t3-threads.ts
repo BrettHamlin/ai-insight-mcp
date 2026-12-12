@@ -57,6 +57,22 @@ function safeJson(raw: unknown): Record<string, any> {
   }
 }
 
+/** Thread tags from the v2 thread payload (`$.tags`, thread-tags patch): non-empty strings, first occurrence of each case-insensitive name. */
+export function tagsOf(v: unknown): string[] {
+  if (!Array.isArray(v)) return [];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const t of v) {
+    if (typeof t !== "string") continue;
+    const name = t.trim().slice(0, 64);
+    const key = name.toLowerCase();
+    if (!name || seen.has(key)) continue;
+    seen.add(key);
+    out.push(name);
+  }
+  return out.slice(0, 100);
+}
+
 function str(v: unknown): string {
   return typeof v === "string" ? v.trim() : "";
 }
@@ -330,6 +346,7 @@ function extractInSnapshot(
         active_provider_thread_id: activePtId,
         provider_session_id: primarySid,
         provider_session_ids: sessionIds,
+        tags: tagsOf(p.tags),
         created_at: toChDateTime(t.created_at),
         updated_at: effectiveMs !== undefined ? toChDateTime(new Date(effectiveMs).toISOString()) : toChDateTime(t.updated_at, toChDateTime(t.created_at)),
         archived_at: toNullableChDateTime(t.archived_at),
@@ -430,6 +447,7 @@ function extractInSnapshot(
         active_provider_thread_id: sess?.providerThreadId ?? "",
         provider_session_id: primarySid,
         provider_session_ids: primarySid ? [primarySid] : [],
+        tags: [],
         created_at: toChDateTime(t.created_at),
         updated_at: v1EffectiveMs !== undefined ? toChDateTime(new Date(v1EffectiveMs).toISOString()) : toChDateTime(t.updated_at, toChDateTime(t.created_at)),
         archived_at: toNullableChDateTime(t.archived_at),

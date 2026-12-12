@@ -32,6 +32,8 @@ export interface T3ThreadRow {
   active_provider_thread_id: string;
   provider_session_id: string;
   provider_session_ids: string[];
+  /** T3 thread tags (thread-tags patch), as the user cased them. */
+  tags: string[];
   created_at: string;
   updated_at: string;
   archived_at: string | null;
@@ -50,11 +52,13 @@ export const T3_TIME_FIELDS = ["created_at", "updated_at"] as const;
 export const T3_NULLABLE_TIME_FIELDS = ["archived_at", "deleted_at"] as const;
 /** All columns the shipper sends, in table order (shipped_at is filled by ClickHouse). */
 export const T3_ROW_FIELDS = [
-  ...T3_STRING_FIELDS, "provider_session_ids", ...T3_TIME_FIELDS, ...T3_NULLABLE_TIME_FIELDS,
+  ...T3_STRING_FIELDS, "provider_session_ids", "tags", ...T3_TIME_FIELDS, ...T3_NULLABLE_TIME_FIELDS,
 ] as const;
 
 export const MAX_FIELD_CHARS = 4096;
 export const MAX_SESSION_IDS = 2000;
+export const MAX_TAGS = 100;
+export const MAX_TAG_CHARS = 64;
 /** ClickHouse DateTime64(3) text as the shipper writes it (UTC, `toChDateTime`). */
 export const CH_TIME_RE = /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\.\d{3}$/;
 
@@ -79,6 +83,13 @@ export function validateThreadRow(x: unknown): { row: T3ThreadRow } | { error: s
   }
   if (ids.length > MAX_SESSION_IDS) return { error: `provider_session_ids exceeds ${MAX_SESSION_IDS} entries` };
   out.provider_session_ids = [...ids];
+  // Optional so senders from before the thread-tags patch still validate.
+  const tags = o.tags ?? [];
+  if (!Array.isArray(tags) || !tags.every((s) => typeof s === "string" && s.length > 0 && s.length <= MAX_TAG_CHARS)) {
+    return { error: `tags must be an array of non-empty strings up to ${MAX_TAG_CHARS} chars` };
+  }
+  if (tags.length > MAX_TAGS) return { error: `tags exceeds ${MAX_TAGS} entries` };
+  out.tags = [...tags];
   for (const f of T3_TIME_FIELDS) {
     const v = o[f];
     if (typeof v !== "string" || !CH_TIME_RE.test(v) || Number.isNaN(parseChTime(v))) return { error: `${f} must be 'YYYY-MM-DD hh:mm:ss.sss' UTC` };
