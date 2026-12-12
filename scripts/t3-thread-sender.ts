@@ -88,7 +88,8 @@ export function loadSenderConfig(path: string, opts: { checkPermissions?: boolea
 /** Stable hash of everything the sender ships except machine (server-assigned); shipped_at isn't sent. */
 export function rowHash(row: T3ThreadRow): string {
   const h = createHash("sha256");
-  for (const f of T3_ROW_FIELDS) if (f !== "machine") h.update(`${f}\u0000${JSON.stringify(row[f])}\u0001`);
+  // Untagged rows hash as before tags existed, so adding the column doesn't resend every thread.
+  for (const f of T3_ROW_FIELDS) if (f !== "machine" && !(f === "tags" && row.tags.length === 0)) h.update(`${f}\u0000${JSON.stringify(row[f])}\u0001`);
   return h.digest("hex").slice(0, 32);
 }
 

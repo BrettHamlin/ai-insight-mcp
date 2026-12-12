@@ -175,7 +175,16 @@ In T3 Code it is registered as the `ai-insight` MCP server (URL above + bearer h
 
 ## T3 thread metadata ingest (`ai.t3_threads`)
 
-Each T3 Code machine stores its thread lineage and provider session bindings locally in `~/.t3/userdata/statev2.sqlite`. `scripts/ship-t3-threads.ts` reads that DB read-only and ships **thread metadata only** (ids, machine/environment, project title, thread title capped at 256 chars, provider/model/status, timestamps, parent/delegation/handoff links, and provider session ids — never message bodies, tool outputs, or secrets). Note: T3 often titles a thread from the start of its first prompt, so a title can contain up to 256 characters of prompt text; the same database already stores every full prompt in `proxy_requests.request_body` into `ai.t3_threads` (`ReplacingMergeTree(updated_at)` ordered by `(machine, thread_id)`).
+Each T3 Code machine stores its thread lineage and provider session bindings locally in `~/.t3/userdata/statev2.sqlite`. `scripts/ship-t3-threads.ts` reads that DB read-only and ships **thread metadata only** (ids, machine/environment, project title, thread title capped at 256 chars, provider/model/status, timestamps, parent/delegation/handoff links, provider session ids, and thread tags — never message bodies, tool outputs, or secrets). Note: T3 often titles a thread from the start of its first prompt, so a title can contain up to 256 characters of prompt text; the same database already stores every full prompt in `proxy_requests.request_body` into `ai.t3_threads` (`ReplacingMergeTree(updated_at)` ordered by `(machine, thread_id)`).
+
+Thread tags (from the `thread-tags` T3 Patcher patch, read from `$.tags` in the thread payload) land in `tags Array(String)`. Tables created before it need the idempotent `ALTER TABLE` in `sql/t3_threads.sql`, applied before deploying a server with this column. Threads with a tag:
+
+```sql
+SELECT machine, thread_id, title, project_title, tags, updated_at
+FROM ai.t3_threads FINAL
+WHERE deleted_at IS NULL AND arrayExists(t -> lower(t) = lower({tag:String}), tags)
+ORDER BY updated_at DESC
+```
 
 1. **Create table and insert-only user (once, on the ClickHouse host as admin):**
    - Apply the table + read grant verbatim: `clickhouse-client --multiquery < sql/t3_threads.sql`.
