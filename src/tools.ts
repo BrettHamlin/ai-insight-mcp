@@ -2,7 +2,7 @@ import { z } from "zod";
 import type { ClickHouse, Row } from "./ch.ts";
 import { answerText, conversation, latestUserText } from "./bodies.ts";
 import { CORRECTION_HINT_RE, MAX_RAW_TURN, NOT_USER_RE, isCorrection, userOwnWords } from "./corrections.ts";
-import { ERROR_CAUSE_EXPR, LAST_MSG, MSG_KEY, PREV_ASSISTANT_TEXT, SESSION_EXPR, TURN_MSG, lit, msgRole, msgText } from "./sql.ts";
+import { ERROR_CAUSE_EXPR, LAST_MSG, MID_TURN_MARKER, MSG_KEY, PREV_ASSISTANT_TEXT, SESSION_EXPR, TURN_MSG, lit, msgRole, msgText } from "./sql.ts";
 import {
   GEMINI_CLIENT,
   GEMINI_SID_COL,
@@ -352,26 +352,31 @@ function turnStarts(extra = ""): string {
     FROM (SELECT ts, trace_id, model, client, sid0, ${GEMINI_SID_COL}, ${msgText("msg")} AS u
       FROM (SELECT ts, trace_id, model, client, ${SESSION_EXPR} AS sid0, ${GEMINI_SID_COL}, ${LAST_MSG} AS last, ${TURN_MSG} AS msg
         FROM proxy_requests WHERE ${RANGE_WHERE} AND NOT is_error)
-      WHERE ${msgRole("msg")} IN ('user', 'system'))
+      WHERE ${msgRole("msg")} = 'user' OR (${msgRole("msg")} = 'system' AND position(msg, ${lit(MID_TURN_MARKER)}) > 0))
     WHERE u != ''`;
 }
 
 /**
  * Per model, distinct user turns and the turns that correct the agent. ClickHouse prefilters; isCorrection() decides.
- * Two sequential half-range scans, so a default 7-day call stays well under the server's 30 s query limit
- * (a prompt repeated in one session across the midpoint counts as two user turns).
+ * Scans at most SCAN_DAYS at a time, because the server stops a query at 30 s
+ * (a prompt repeated in one session across a boundary counts as two user turns).
  */
+const SCAN_DAYS = 3.5;
 async function correctionStats(ch: ClickHouse, rg: { from: string; to: string }) {
   const ms = (t: string) => Date.parse(`${t.replace(" ", "T")}Z`);
-  const mid = new Date((ms(rg.from) + ms(rg.to)) / 2).toISOString().replace("T", " ").replace("Z", "");
+  const at = (t: number) => new Date(t).toISOString().replace("T", " ").replace("Z", "");
+  const span = ms(rg.to) - ms(rg.from);
+  const count = Math.max(1, Math.ceil(span / (SCAN_DAYS * 86_400_000)));
+  const edges = Array.from({ length: count + 1 }, (_, i) => (i === 0 ? rg.from : i === count ? rg.to : at(ms(rg.from) + (span * i) / count)));
   const byModel = new Map<string, { user_turns: number; hits: Map<string, CorrectionHit> }>();
-  for (const half of [{ from: rg.from, to: mid }, { from: mid, to: rg.to }]) {
+  for (const [i, from] of edges.slice(0, -1).entries()) {
+    const part = { from, to: edges[i + 1]! };
     const rows = await ch.query(`SELECT model, count() user_turns,
         groupArrayIf((toString(last_ts), last_trace, client, sid, ut, toString(h)),
           length(ut) <= ${MAX_RAW_TURN} AND NOT match(ut, ${lit(NOT_USER_RE)}) AND match(ut, ${lit(CORRECTION_HINT_RE)})) candidates
       FROM (SELECT model, sid, cityHash64(u) AS h, any(u) AS ut, max(ts) AS last_ts, argMax(trace_id, ts) AS last_trace, any(client) AS client
             FROM (${turnStarts()}) GROUP BY model, sid, h)
-      GROUP BY model LIMIT 500`, half);
+      GROUP BY model ORDER BY user_turns DESC LIMIT 500`, part);
     for (const r of rows) {
       const model = String(r.model);
       const m = byModel.get(model) ?? { user_turns: 0, hits: new Map() };

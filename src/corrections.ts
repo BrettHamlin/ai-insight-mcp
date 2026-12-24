@@ -47,11 +47,16 @@ const START_RE = new RegExp(`^(?:(?:but|and|ok|okay|yeah|well|wait|hey|sorry|hmm
 const ANYWHERE_RE = new RegExp(ANYWHERE.join("|"), "i");
 /** Before the phrase: it is a condition or a request ("if it's not right", "make them look the same"). */
 const CONDITION_RE = /\b(?:if|when|whenever|unless|until|whether|in case|make|ensure|verify|check|should|want \w+ to)\b/i;
+/** Before the phrase: it opens a task rather than judging the last result ("what's wrong with", "find out what is wrong"). */
+const TASK_RE = /\b(?:what|something|anything|nothing)\s*$/i;
+/** Sentences that open like a correction but agree or answer a question ("no, that's fine", "I said yes"). */
+const AGREES_RE =
+  /^(?:(?:actually,? )?no[,.! ]+(?:(?:that|this|it|these|those|they)(?:'?s| is|'?re| are| looks?)? (?:all |totally |perfectly )?(?:fine|ok|okay|good|great|perfect|enough|right|correct)\b|(?:you|u) (?:can|could|may|should|do not|don'?t)\b|not (?:yet|now|really|necessar|needed))|bro,? (?:(?:this|that|it)(?:'?s| is| looks?)|you(?:'?re| are)|nice|great|thanks?)\b(?!.*\b(?:not|wrong|bad|worse|broken|ugly)\b)|i (?:already )?said (?:yes|ok|go)\b|(?:you|u) (?:missed|forgot) nothing\b)/i;
 /** The phrase itself continues into something else ("not right now", "looks the same as"). */
 const CONTINUES_RE = /^(?:.*\bright\s+(?:now|away)|.*\bthe same as)\b/i;
 
 /** Unanchored superset of isCorrection(), for ClickHouse match() on the raw text (curly apostrophes included). */
-export const CORRECTION_HINT_RE = `(?i)${[...AT_START, ...ANYWHERE].join("|").replaceAll("'?", "['’]?").replaceAll("$)", "\\n|<|$)")}`;
+export const CORRECTION_HINT_RE = `(?i)\\b(?:${AT_START.join("|").replaceAll(END, "").replaceAll("'?", "['’]?")})|${ANYWHERE.join("|").replaceAll("'?", "['’]?").replace("|'s|", "|['’]s|")}`;
 
 /** Prompts written by agents, saved Bots or the harness, not typed by the user (RE2-safe; ClickHouse runs it too). */
 export const NOT_USER_RE = String.raw`(?i)^(?:\s|</?user_request>|<t3_code_instructions>[\s\S]*?</t3_code_instructions>)*(?:\[T3 Code:[^\]]*\bnot (?:from )?the user\b|Delegated task node:|You are (?:an?|the|acting as|solving a|performing a|chatting as) |You have been working on|You generate |Generate a |Use only the input below|Update on pull request|The thread you launched|The following is a <|Base directory for this skill|Skill tool loaded|Web page content:|Context handoff|This session is being continued|Another language model started|Another Claude session sent|CRITICAL: Respond|\[SUGGESTION MODE|<CONTEXT_SUMMARY>|<tools-used-before-summary>)`;
@@ -76,7 +81,7 @@ export function userOwnWords(text: string): string {
         .replace(/<([a-z][\w-]*)\b[^>]*>[\s\S]*?<\/\1>/gi, "\n")
         .replace(/^\s*>.*$/gm, "")
         .replace(/\[(?:Image|Attached|Request interrupted)[^\]]*\]/g, "\n")
-        .replace(/["“][^"“”]{40,}["”]/g, " ")
+        .replace(/["“][^"“”]*["”]/g, (quote) => (quote.length > 41 ? " " : quote))
         .replace(/^(?:The following (?:deferred tools|MCP servers)|\d+ deferred tools?) [\s\S]*/m, "")
         .trim();
     })
@@ -91,8 +96,10 @@ export function isCorrection(ownWords: string): boolean {
     .split(/(?<=[.!?;])\s+|\.{2,}|\n+/)
     .some((s) => {
       const sentence = s.replace(/^\W+/, "");
+      if (AGREES_RE.test(sentence)) return false;
       if (START_RE.test(sentence)) return true;
       const m = ANYWHERE_RE.exec(sentence);
-      return !!m && !CONDITION_RE.test(sentence.slice(0, m.index)) && !CONTINUES_RE.test(sentence.slice(m.index));
+      const before = m ? sentence.slice(0, m.index) : "";
+      return !!m && !CONDITION_RE.test(before) && !TASK_RE.test(before) && !CONTINUES_RE.test(sentence.slice(m.index));
     });
 }

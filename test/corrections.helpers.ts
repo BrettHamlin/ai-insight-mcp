@@ -18,6 +18,14 @@ const CORRECTIONS = [
   "undo that",
   "you are wrong about the port",
   "why did you delete the changelog?",
+  "stop [Image #1]",
+  "undo that [Image #1]",
+  "revert it ```diff\n-a\n```",
+  `stop "${"a long pasted quote ".repeat(3)}"`,
+  "it’s worse",
+  'the button says "Save" but it still doesn\'t work, it should say "Submit"',
+  "no, that's not fine",
+  "bro this is not right",
 ];
 const NOT_CORRECTIONS = [
   "stop the server when done",
@@ -32,6 +40,15 @@ const NOT_CORRECTIONS = [
   "don't do a release until friday",
   "what is still left to do?",
   "yes, merge it",
+  "no, that's fine",
+  "no it's ok, leave it",
+  "no you can skip the tests",
+  "no not yet",
+  "what's wrong with the build?",
+  "figure out what is wrong with the deploy script",
+  "bro this is amazing, ship it",
+  "I said yes already, go ahead",
+  "you missed nothing, great work",
 ];
 const BANNER = '[T3 Code: the agent in T3 thread "abc" sent this message, not the user.]\n\n';
 const midTurn = (s: string) => `Tool loaded.\n\nThe user sent a new message while you were working:\n${s}\n\nThis is how Claude Code surfaces messages the user sends mid-turn. That is not right.`;
@@ -68,7 +85,7 @@ export async function assertCorrections(): Promise<void> {
   const re = (s: string) => new RegExp(s.replace("(?i)", ""), "i");
   expect([...CORRECTIONS, ...wrapped].filter((s) => !re(CORRECTION_HINT_RE).test(s) || re(NOT_USER_RE).test(s))).toEqual([]);
 
-  // find_corrections and compare_models report the same decision (the store is scanned in two halves; repeats count once).
+  // find_corrections and compare_models report the same decision (a week is scanned in two parts; repeats count once).
   const row = (text: string, i: number) => [`2026-12-01 00:00:0${i}.000`, `trace-${i}`, "claude-cli", "s-1", text, String(i)];
   const texts = ["the chart is still broken", "check whether the build is still broken", midTurn("nope, the other one"), `${BANNER}nope`];
   const ch = {
