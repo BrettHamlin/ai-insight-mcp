@@ -20,7 +20,7 @@ reports. The fixed tools never return bodies; `query` returns whatever you selec
 | `usage_summary` | Requests, errors, tokens, p50/p95 latency grouped by `provider`, `model`, `machine`, `client` or `day`. |
 | `errors` | Failures grouped by normalized cause: count, statuses, providers, models, first/last seen, example trace. |
 | `t3_activity` | Per machine per day from `t3_events`: turns requested/completed, subagent turns, threads, MCP tool calls, delegations, tokens; top tools. |
-| `find_corrections` | User turns that correct the agent ("no", "bro", "wrong", "stop", "that's not", …) with the assistant turn before; correction rate per model. |
+| `find_corrections` | User turns that correct the agent ("no, that's…", "stop doing…", "not right", "looks exactly the same", …) with the assistant turn before; correction rate per model. |
 | `compare_models` | Per model: requests, error rate, latency, tokens per request and per user turn, cache hit rate, correction rate. |
 | `context_waste` | Cache hit rate (`cached_tokens / input_tokens`) per model and per session; largest sessions by request size. |
 | `skill_outcomes` | Skills loaded (from proxy bodies) and how those sessions end: finished / ended in a question / error; T3 turn terminal statuses. |
@@ -113,7 +113,12 @@ Time ranges: `from` / `to` take ISO times or relative values like `7d`, `24h`
   per-skill time series are trimmed first (`by_bucket_truncated`), then the lowest-cost skills
   (`skills_truncated`), and only then `top_runs` / `recent_runs`.
 - **User turn:** a request whose conversation ends with a user message that has text (tool-loop
-  follow-ups end in tool results). Deduped per session + prompt text.
+  follow-ups end in tool results). A trailing `system` message that Claude Code appends is skipped, and
+  messages sent mid-turn count too. Deduped per session + prompt text.
+- **Correction** (`src/corrections.ts`): judged on the user's own words, with banners, reminders, quotes and
+  pasted blocks removed; agent, saved-Bot and harness prompts never count. Matches phrases at sentence
+  starts plus phrases that say the result is wrong anywhere. It favours precision: complaints stated as
+  plain facts ("the lamp has no switch") are missed, so treat the rate as a lower bound.
 - **Request size:** the `Content-Length` header.
 - **Cache hit rate:** `cached_tokens / input_tokens` as specified. Anthropic's `input_tokens`
   excludes cached tokens, so Claude rates exceed 100%.

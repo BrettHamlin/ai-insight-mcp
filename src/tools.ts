@@ -1,7 +1,8 @@
 import { z } from "zod";
 import type { ClickHouse, Row } from "./ch.ts";
 import { answerText, conversation, latestUserText } from "./bodies.ts";
-import { CORRECTION_RE, ERROR_CAUSE_EXPR, LAST_MSG, MSG_KEY, PREV_ASSISTANT_TEXT, SESSION_EXPR, lit, msgRole, msgText } from "./sql.ts";
+import { CORRECTION_HINT_RE, MAX_RAW_TURN, NOT_USER_RE, isCorrection, userOwnWords } from "./corrections.ts";
+import { ERROR_CAUSE_EXPR, LAST_MSG, MID_TURN_MARKER, MSG_KEY, PREV_ASSISTANT_TEXT, SESSION_EXPR, TURN_MSG, lit, msgRole, msgText } from "./sql.ts";
 import {
   GEMINI_CLIENT,
   GEMINI_SID_COL,
@@ -348,26 +349,54 @@ function turnStarts(extra = ""): string {
   return `SELECT ts, trace_id, model, client,
       if(sid0 != '', sid0, ${GEMINI_SID_COL}) AS sid,
       u ${extra}
-    FROM (SELECT ts, trace_id, model, client, sid0, ${GEMINI_SID_COL}, ${msgText("last")} AS u
-      FROM (SELECT ts, trace_id, model, client, ${SESSION_EXPR} AS sid0, ${GEMINI_SID_COL}, ${LAST_MSG} AS last
+    FROM (SELECT ts, trace_id, model, client, sid0, ${GEMINI_SID_COL}, ${msgText("msg")} AS u
+      FROM (SELECT ts, trace_id, model, client, ${SESSION_EXPR} AS sid0, ${GEMINI_SID_COL}, ${LAST_MSG} AS last, ${TURN_MSG} AS msg
         FROM proxy_requests WHERE ${RANGE_WHERE} AND NOT is_error)
-      WHERE ${msgRole("last")} = 'user')
+      WHERE ${msgRole("msg")} = 'user' OR (${msgRole("msg")} = 'system' AND position(msg, ${lit(MID_TURN_MARKER)}) > 0))
     WHERE u != ''`;
 }
 
-/** One scan: per model, distinct user turns, corrections, and the newest distinct correction rows. */
+/**
+ * Per model, distinct user turns and the turns that correct the agent. ClickHouse prefilters; isCorrection() decides.
+ * Scans at most SCAN_DAYS at a time, because the server stops a query at 30 s
+ * (a prompt repeated in one session across a boundary counts as two user turns).
+ */
+const SCAN_DAYS = 3.5;
 async function correctionStats(ch: ClickHouse, rg: { from: string; to: string }) {
-  return ch.query(`SELECT model, count() user_turns, countIf(is_corr) corrections,
-      groupArraySortedIf(300)((-toUnixTimestamp64Milli(last_ts), toString(last_ts), last_trace, client, sid, substringUTF8(ut, 1, 400), toString(h)), is_corr) hits
-    FROM (SELECT model, sid, cityHash64(u) AS h, any(u) AS ut, max(ts) AS last_ts, argMax(trace_id, ts) AS last_trace, any(client) AS client,
-            max(match(u, ${lit(CORRECTION_RE)})) AS is_corr
-          FROM (${turnStarts()}) GROUP BY model, sid, h)
-    GROUP BY model ORDER BY user_turns DESC LIMIT 500`, rg);
+  const ms = (t: string) => Date.parse(`${t.replace(" ", "T")}Z`);
+  const at = (t: number) => new Date(t).toISOString().replace("T", " ").replace("Z", "");
+  const span = ms(rg.to) - ms(rg.from);
+  const count = Math.max(1, Math.ceil(span / (SCAN_DAYS * 86_400_000)));
+  const edges = Array.from({ length: count + 1 }, (_, i) => (i === 0 ? rg.from : i === count ? rg.to : at(ms(rg.from) + (span * i) / count)));
+  const byModel = new Map<string, { user_turns: number; hits: Map<string, CorrectionHit> }>();
+  for (const [i, from] of edges.slice(0, -1).entries()) {
+    const part = { from, to: edges[i + 1]! };
+    const rows = await ch.query(`SELECT model, count() user_turns,
+        groupArrayIf((toString(last_ts), last_trace, client, sid, ut, toString(h)),
+          length(ut) <= ${MAX_RAW_TURN} AND NOT match(ut, ${lit(NOT_USER_RE)}) AND match(ut, ${lit(CORRECTION_HINT_RE)})) candidates
+      FROM (SELECT model, sid, cityHash64(u) AS h, any(u) AS ut, max(ts) AS last_ts, argMax(trace_id, ts) AS last_trace, any(client) AS client
+            FROM (${turnStarts()}) GROUP BY model, sid, h)
+      GROUP BY model ORDER BY user_turns DESC LIMIT 500`, part);
+    for (const r of rows) {
+      const model = String(r.model);
+      const m = byModel.get(model) ?? { user_turns: 0, hits: new Map() };
+      byModel.set(model, m);
+      m.user_turns += Number(r.user_turns);
+      for (const [ts, trace_id, client, session_id, text, h] of r.candidates as [string, string, string, string, string, string][]) {
+        const correction = userOwnWords(text);
+        if (isCorrection(correction)) m.hits.set(`${session_id}\u0000${h}`, { ts, trace_id, model, client, session_id, correction, h });
+      }
+    }
+  }
+  return [...byModel]
+    .map(([model, m]) => ({ model, user_turns: m.user_turns, corrections: m.hits.size, hits: [...m.hits.values()] }))
+    .sort((x, y) => y.user_turns - x.user_turns);
 }
+type CorrectionHit = { ts: string; trace_id: string; model: string; client: string; session_id: string; correction: string; h: string };
 
 const findCorrections: ToolDef = {
   name: "find_corrections",
-  description: "User turns that correct the agent (start with no / bro / wrong / stop / that's not / ...), each with the assistant turn before it, plus the correction rate per model.",
+  description: "User turns that correct the agent (no that's / stop doing / not right / looks exactly the same / ...), judged on the user's own words only, each with the assistant turn before it, plus the correction rate per model.",
   schema: { ...fromTo, model: z.string().optional(), limit: z.number().int().min(1).max(30).optional() },
   async run(ch, { from, to, model, limit = 10 }) {
     const rg = range(from, to);
@@ -375,11 +404,11 @@ const findCorrections: ToolDef = {
     const seen = new Set<string>();
     const hits = stats
       .filter((r) => !model || r.model === model)
-      .flatMap((r) => (r.hits as [number, string, string, string, string, string, string][]).map(([, ts, trace_id, client, sid, correction, h]) => ({ ts, trace_id, model: r.model, client, session_id: sid, correction, h })))
+      .flatMap((r) => r.hits)
       .sort((x, y) => (x.ts < y.ts ? 1 : -1))
       .filter((h) => { const k = `${h.session_id}\u0000${h.h}`; if (seen.has(k)) return false; seen.add(k); return true; })
       .slice(0, limit)
-      .map(({ h: _h, ...rest }) => rest);
+      .map(({ h: _h, ...rest }) => ({ ...rest, correction: rest.correction.slice(0, 400) }));
     // The assistant turn before each correction, parsed only for the hits.
     const prev = new Map<string, string>();
     if (hits.length) {
@@ -388,7 +417,7 @@ const findCorrections: ToolDef = {
     }
     const examples = hits.map((h) => ({ ...h, assistant_before: prev.get(String(h.trace_id)) ?? "" }));
     const per = stats.map(({ hits: _h, ...r }) => ({ ...r, correction_rate_pct: pct(Number(r.corrections), Number(r.user_turns)) }));
-    return { range: rg, rate_per_model: per, examples, matcher: "start of the user's message; prompt deduped per session" };
+    return { range: rg, rate_per_model: per, examples, matcher: "sentence starts plus phrases that say the result is wrong, in the user's own words (agent, Bot and pasted text excluded); prompt deduped per session" };
   },
 };
 

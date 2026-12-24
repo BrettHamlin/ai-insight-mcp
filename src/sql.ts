@@ -43,6 +43,16 @@ export const MSG_KEY = `multiIf(client = 'claude-cli', 'messages', client = 'goo
 
 export const LAST_MSG = `JSONExtractRaw(request_body, ${MSG_KEY}, -1)`;
 
+/** How Claude Code introduces a message the user sent while the agent was working. */
+export const MID_TURN_MARKER = "The user sent a new message while you were working:";
+
+/**
+ * The message that may start a user turn, given LAST_MSG as `last`. Claude Code can append a `system`
+ * message after the prompt, so look one back, unless that system message itself carries a mid-turn user message.
+ */
+export const TURN_MSG = `if(JSONExtractString(last, 'role') = 'system' AND position(last, '${MID_TURN_MARKER}') = 0,
+  JSONExtractRaw(request_body, ${MSG_KEY}, -2), last)`;
+
 /**
  * Latest real user text in the request: the last user-role message whose text
  * is non-empty (skips tool_result-only messages and function outputs).
@@ -63,9 +73,6 @@ export const PREV_ASSISTANT_TEXT = `arrayLast(t -> t != '', arrayMap(m -> if(${m
 export function lit(s: string): string {
   return `'${s.replace(/\\/g, "\\\\").replace(/'/g, "\\'")}'`;
 }
-
-/** Correction phrases at the start of a user message (case-insensitive RE2). */
-export const CORRECTION_RE = String.raw`(?i)^\W*(no\b|nope\b|bro\b|wrong\b|stop\b|that'?s not|that is not|not what i|why (did|would) you|you didn'?t|i (said|told you|asked)|don'?t do|undo\b|revert\b|wtf\b|ugh\b|actually,? no)`;
 
 /** Normalized failure cause from response_body (JSON error or SSE error event). */
 export const ERROR_CAUSE_EXPR = `if(provider = '', 'rejected before routing: ', '') || replaceRegexpAll(substring(multiIf(
