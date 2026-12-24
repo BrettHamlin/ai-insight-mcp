@@ -504,7 +504,7 @@ export async function assertRunUsage(): Promise<void> {
 
   const trendsRes = (await executeRunTrends(
     fakeCh,
-    { from: "7d", bucket: "day" },
+    { from: "2026-12-05T00:00:00Z", to: "2026-12-12T00:00:00Z", bucket: "day" },
     offlinePricing,
   )) as any;
   expect(trendsRes.overall.runs).toBe(1);
