@@ -480,7 +480,7 @@ function collectTriggerMatchers(config: SkillExpectConfig): Array<{ skill: strin
 }
 
 /** Strip <system-reminder> tags and leading `[T3 Code: ...]` dispatch banners before trigger matching. */
-function cleanUserPromptForTrigger(text: string): string {
+export function cleanUserPromptForTrigger(text: string): string {
   let s = stripReminders(text);
   while (/^\[T3 Code:[^\]]*\]\s*/i.test(s)) {
     s = s.replace(/^\[T3 Code:[^\]]*\]\s*/i, "");
