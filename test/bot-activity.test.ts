@@ -92,26 +92,42 @@ function fixture(events: Row[], threads: Row[]) {
 test("bot_activity preserves full totals, unknown roles and separate named thread coverage", async () => {
   const thread = { machine: "laptop", bot_name: "Legacy", ...routing, provider_instance_id: "c1", bot_model_role: "unknown", bot_fallback_reason: "", threads: "3", last_updated_at: time };
   const { ch, calls } = fixture([
-    { breakdown: "total", runs: "3", primary_runs: "1", secondary_runs: "1", turns: "5", primary_turns: "2", secondary_turns: "2", failed_runs: "2", input_tokens: "50", output_tokens: "15" },
+    { breakdown: "total", runs: "4", primary_runs: "2", secondary_runs: "1", turns: "6", primary_turns: "3", secondary_turns: "2", failed_runs: "2", input_tokens: "60", output_tokens: "18" },
     { breakdown: "provider", ...routing, ...counts, ...named },
     { breakdown: "bot", ...routing, ...counts, ...named },
   ], [thread]);
   const out = await tool.run(ch, { ...window, limit: 1 }) as Record<string, unknown>;
   expect(out.totals).toEqual({
-    runs: 3, primary_runs: 1, secondary_runs: 1, unknown_role_runs: 1, secondary_rate_pct: 33.3, failed_runs: 2,
-    turns: 5, primary_turns: 2, secondary_turns: 2, unknown_role_turns: 1, input_tokens: 50, output_tokens: 15,
+    runs: 4, primary_runs: 2, secondary_runs: 1, unknown_role_runs: 1, secondary_rate_pct: 25, failed_runs: 2,
+    turns: 6, primary_turns: 3, secondary_turns: 2, unknown_role_turns: 1, input_tokens: 60, output_tokens: 18,
   });
   const summary = { ...routing, runs: 1, turns: 2, failed_runs: 1, input_tokens: 20, output_tokens: 6, avg_duration_ms: 430 };
   expect(out.by_provider_role).toEqual([summary]);
   expect(out.by_bot_provider_role).toEqual([{ ...summary, ...named }]);
   expect(out.by_bot_threads).toEqual([{ ...thread, threads: 3 }]);
-  const sql = calls[0]!.sql;
-  expect(sql).toContain("argMax(bot_name, updated_at)");
+  expect(out.limits).toContain("provider.request.completed events lack botId");
+  expect(out.limits).toContain("runs that never started");
+  const sql = calls[0]!.sql.replace(/\s+/g, " ");
+  expect(sql).toContain("FROM t3_threads FINAL");
+  expect(sql).toContain("argMaxIf(bot_name, updated_at, bot_name != '') AS name");
   expect(sql).toContain("lower(hex(SHA256(bot_id))) AS bot_id_hash");
   expect(sql).toContain("LEFT JOIN names USING (machine, bot_id_hash)");
   expect(sql).toContain("bot_id_hash != '' OR event = 'bot.run.failed'");
+  expect(sql).toContain("event = 'provider.request.completed' AS is_run");
+  expect(sql).toContain("event = 'provider.turn.completed' AS is_turn");
+  expect(sql).toContain("countIf(is_run) AS runs");
+  expect(sql).toContain("countIf(is_turn) AS turns");
+  expect(sql).toContain("countIf(event = 'bot.run.failed') AS failed_runs");
+  for (const role of ["primary", "secondary"]) {
+    expect(sql).toContain(`countIf(is_run AND bot_model_role = '${role}') AS ${role}_runs`);
+    expect(sql).toContain(`countIf(is_turn AND bot_model_role = '${role}') AS ${role}_turns`);
+  }
+  expect(sql).toContain("if(raw_role = 'secondary', JSONExtractString(properties, 'botFallbackReason'), '') AS bot_fallback_reason");
+  expect(sql).toContain("(provider, model, bot_model_role, bot_fallback_reason)");
+  expect(sql).toContain("(machine, bot_name, bot_id_hash, trigger_type, provider, model, bot_model_role, bot_fallback_reason)");
   expect(sql).toContain("sumIf(input_count, is_turn)");
   expect(sql).toContain("LIMIT {lim:UInt32} BY breakdown");
+  expect(calls[1]!.sql).toContain("FROM t3_threads AS t FINAL");
   expect(calls[1]!.sql).toContain("startsWith(title, '◇ ')");
   expect(calls[1]!.sql).toContain("updated_at < toDateTime64({to:String}");
   const legacy = fixture([], [thread]);
@@ -127,6 +143,9 @@ test("bot_activity binds name, raw id, hash, machine, provider and role filters 
     const args = { ...window, machine: "laptop", provider: "codex", bot, role, limit: 100 };
     await tool.run(ch, schema.parse(args));
     expect(calls.length).toBe(2);
+    expect(calls[0]!.sql).not.toContain("driver = {provider:String}");
+    expect(calls[1]!.sql).toContain("SELECT machine, provider, driver, provider_instance_id");
+    expect(calls[1]!.sql).toContain("(provider = {provider:String} OR driver = {provider:String})");
     for (const { sql, params } of calls) {
       expect(params).toMatchObject({ machine: "laptop", provider: "codex", role, bot, botHash: role === "unknown" ? hash : "", lim: 100 });
       expect(sql).toContain("machine = {machine:String}");

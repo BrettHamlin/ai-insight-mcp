@@ -374,8 +374,10 @@ const botActivity: ToolDef = {
       botHash: bot && /^[a-f0-9]{64}$/i.test(bot) ? bot.toLowerCase() : "",
     };
     const onMachine = machine ? "AND machine = {machine:String}" : "";
-    const filters = [
-      provider && "provider = {provider:String}",
+    const filters = (source: "events" | "threads") => [
+      provider && (source === "threads"
+        ? "(provider = {provider:String} OR driver = {provider:String})"
+        : "provider = {provider:String}"),
       role && "bot_model_role = {role:String}",
       bot && `(lowerUTF8(bot_name) = lowerUTF8({bot:String})
         OR bot_id_hash = lower(hex(SHA256({bot:String})))
@@ -385,7 +387,7 @@ const botActivity: ToolDef = {
     // Resolve names across all dates. A later sender snapshot can name an earlier event.
     // Grouping sets keep totals independent of both limits and scan telemetry only once.
     const events = await ch.query(`WITH names AS (
-        SELECT machine, lower(hex(SHA256(bot_id))) AS bot_id_hash, argMax(bot_name, updated_at) AS name
+        SELECT machine, lower(hex(SHA256(bot_id))) AS bot_id_hash, argMaxIf(bot_name, updated_at, bot_name != '') AS name
         FROM t3_threads FINAL WHERE bot_id != '' ${onMachine} GROUP BY machine, bot_id_hash
       ), telemetry AS (
         SELECT machine, timestamp, event, JSONExtractString(properties, 'botId') AS bot_id_hash,
@@ -413,7 +415,7 @@ const botActivity: ToolDef = {
         countIf(is_turn AND bot_model_role = 'secondary') AS secondary_turns,
         sumIf(input_count, is_turn) AS input_tokens, sumIf(output_count, is_turn) AS output_tokens,
         round(avgIf(duration, is_run), 1) AS avg_duration_ms, max(timestamp) AS last_seen
-      FROM named WHERE ${filters}
+      FROM named WHERE ${filters("events")}
       GROUP BY GROUPING SETS ((), (provider, model, bot_model_role, bot_fallback_reason),
         (machine, bot_name, bot_id_hash, trigger_type, provider, model, bot_model_role, bot_fallback_reason))
       ORDER BY runs DESC, turns DESC, failed_runs DESC, last_seen DESC, provider, model, bot_model_role,
@@ -424,7 +426,7 @@ const botActivity: ToolDef = {
     const threads = await ch.query(`SELECT machine, bot_name, provider, provider_instance_id, model,
         bot_model_role, bot_fallback_reason, count() AS threads, max(updated_at) AS last_updated_at
       FROM (
-        SELECT machine, provider, provider_instance_id, model, updated_at,
+        SELECT machine, provider, driver, provider_instance_id, model, updated_at,
           if(bot_id = '', '', lower(hex(SHA256(bot_id)))) AS bot_id_hash,
           if(t.bot_name = '' AND startsWith(title, '◇ '),
             trim(splitByString(' · ', substringUTF8(title, 3))[1]), t.bot_name) AS bot_name,
@@ -432,7 +434,7 @@ const botActivity: ToolDef = {
           if(t.bot_model_role = 'secondary', t.bot_fallback_reason, '') AS bot_fallback_reason
         FROM t3_threads AS t FINAL WHERE (bot_id != '' OR startsWith(title, '◇ ')) ${onMachine}
           AND updated_at >= toDateTime64({from:String}, 3, 'UTC') AND updated_at < toDateTime64({to:String}, 3, 'UTC')
-      ) WHERE ${filters}
+      ) WHERE ${filters("threads")}
       GROUP BY machine, bot_name, provider, provider_instance_id, model, bot_model_role, bot_fallback_reason
       ORDER BY threads DESC, last_updated_at DESC, machine, bot_name, provider, provider_instance_id, model,
         bot_model_role, bot_fallback_reason LIMIT {lim:UInt32}`, params);
@@ -463,7 +465,7 @@ const botActivity: ToolDef = {
         ...summary(r), last_seen: r.last_seen,
       })),
       by_bot_threads: threads.map((r) => ({ ...r, threads: Number(r.threads) })),
-      limits: "Legacy roles are unknown. Event bot_name resolves once t3-thread-sender ships bot_id. Tokens count turns, durations count requests.",
+      limits: "Legacy provider.request.completed events lack botId, so runs can be 0 with turns > 0. failed_runs counts bot.run.failed, including runs that never started. Legacy roles are unknown. Event bot_name resolves once t3-thread-sender ships bot_id. Tokens count turns, durations count requests.",
     };
   },
 };
