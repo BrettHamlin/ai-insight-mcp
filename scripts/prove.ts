@@ -37,6 +37,7 @@ await call("usage_summary", { group_by: "day" });
 await call("usage_summary", { group_by: "machine" });
 await call("errors", { limit: 10 });
 await call("t3_activity");
+await call("bot_activity");
 await call("find_corrections", { limit: 5 });
 await call("compare_models");
 await call("context_waste", { limit: 8 });
