@@ -144,6 +144,44 @@ function extractInSnapshot(
     if (!Number.isNaN(ms) && ms > (lastChange.get(threadId) ?? -Infinity)) lastChange.set(threadId, ms);
   };
 
+  // Only project the latest run's identity and routing metadata, never its assignment
+  // or the full Bot definition. Older databases may have runs but no model_choice.
+  const bots = new Map<string, Pick<T3ThreadRow, "bot_id" | "bot_name" | "bot_model_role" | "bot_fallback_reason">>();
+  if (tableExists(db, "ultra_bot_runs")) {
+    const hasBots = tableExists(db, "ultra_bots");
+    const hasChoice = db.query<{ name: string }, []>("PRAGMA table_info(ultra_bot_runs)").all().some((c) => c.name === "model_choice");
+    const runs = db.query(`
+      WITH ranked AS (
+        SELECT thread_id, bot_id, requested_at, ${hasChoice ? "model_choice" : "NULL"} AS choice,
+               row_number() OVER (PARTITION BY thread_id ORDER BY requested_at DESC, message_id DESC) AS rn
+        FROM ultra_bot_runs WHERE thread_id != ''
+      )
+      SELECT r.thread_id, r.bot_id, r.requested_at,
+             ${hasBots ? "CASE WHEN json_valid(b.definition) THEN json_extract(b.definition, '$.name') END" : "NULL"} AS name,
+             CASE WHEN json_valid(choice) THEN json_extract(choice, '$.role') END AS role,
+             CASE WHEN json_valid(choice) THEN json_extract(choice, '$.fallbackReason') END AS reason
+      FROM ranked r ${hasBots ? "LEFT JOIN ultra_bots b ON b.id = r.bot_id" : ""}
+      WHERE r.rn = 1`).all() as {
+      thread_id: string; bot_id: string; requested_at: string; name: unknown; role: unknown; reason: unknown;
+    }[];
+    for (const r of runs) {
+      bump(r.thread_id, r.requested_at);
+      bots.set(r.thread_id, {
+        bot_id: str(r.bot_id),
+        bot_name: str(r.name).slice(0, TITLE_CAP),
+        bot_model_role: r.role === "primary" || r.role === "secondary" ? r.role : "",
+        bot_fallback_reason: r.role === "secondary" ? str(r.reason) : "",
+      });
+    }
+  }
+  function botFields(t: { thread_id: string; title: string }) {
+    const bot = bots.get(t.thread_id);
+    if (!bot) return { bot_id: "", bot_name: "", bot_model_role: "" as const, bot_fallback_reason: "" };
+    const title = str(t.title).slice(0, TITLE_CAP);
+    const name = title.startsWith("◇ ") ? title.slice(2).split(" · ")[0]!.trim() : "";
+    return { ...bot, bot_name: bot.bot_name || name };
+  }
+
   // Map project_id -> title (no scripts_json or secrets), plus when the project last changed.
   const projects = new Map<string, string>();
   const projectChangedAt = new Map<string, string>();
@@ -347,6 +385,7 @@ function extractInSnapshot(
         provider_session_id: primarySid,
         provider_session_ids: sessionIds,
         tags: tagsOf(p.tags),
+        ...botFields(t),
         created_at: toChDateTime(t.created_at),
         updated_at: effectiveMs !== undefined ? toChDateTime(new Date(effectiveMs).toISOString()) : toChDateTime(t.updated_at, toChDateTime(t.created_at)),
         archived_at: toNullableChDateTime(t.archived_at),
@@ -448,6 +487,7 @@ function extractInSnapshot(
         provider_session_id: primarySid,
         provider_session_ids: primarySid ? [primarySid] : [],
         tags: [],
+        ...botFields(t),
         created_at: toChDateTime(t.created_at),
         updated_at: v1EffectiveMs !== undefined ? toChDateTime(new Date(v1EffectiveMs).toISOString()) : toChDateTime(t.updated_at, toChDateTime(t.created_at)),
         archived_at: toNullableChDateTime(t.archived_at),

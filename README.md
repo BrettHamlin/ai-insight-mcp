@@ -20,6 +20,7 @@ reports. The fixed tools never return bodies; `query` returns whatever you selec
 | `usage_summary` | Requests, errors, tokens, p50/p95 latency grouped by `provider`, `model`, `machine`, `client` or `day`. |
 | `errors` | Failures grouped by normalized cause: count, statuses, providers, models, first/last seen, example trace. |
 | `t3_activity` | Per machine per day from `t3_events`: turns requested/completed, subagent turns, threads, MCP tool calls, delegations, tokens; top tools. |
+| `bot_activity` | Bot runs, failures, turns and tokens by provider, model, primary/secondary role and fallback reason. Includes named Bot threads for older installs. |
 | `find_corrections` | User turns that correct the agent ("no, that's…", "stop doing…", "not right", "looks exactly the same", …) with the assistant turn before; correction rate per model. |
 | `compare_models` | Per model: requests, error rate, latency, tokens per request and per user turn, cache hit rate, correction rate. |
 | `context_waste` | Cache hit rate (`cached_tokens / input_tokens`) per model and per session; largest sessions by request size. |
@@ -31,6 +32,24 @@ reports. The fixed tools never return bodies; `query` returns whatever you selec
 
 Time ranges: `from` / `to` take ISO times or relative values like `7d`, `24h`
 (default: last 7 days).
+
+### Bot activity
+
+For example, call `bot_activity` with `{"from":"7d","bot":"Scout","role":"secondary"}` to see
+which providers handled Scout's fallback runs and why. Filter by `machine`, `provider`,
+`role` (`primary`, `secondary`, `unknown`) or `bot` (exact case-insensitive display name,
+raw local ID or 64-hex telemetry hash). Each breakdown returns up to `limit` rows
+(1–100, default 50), subject to the response budget. Totals cover all matching events.
+
+- Runs and average duration use `provider.request.completed`. The secondary rate is the
+  percentage of all matching runs on a secondary model, or null for no runs. Turns and
+  token counts use `provider.turn.completed` so request tokens are never added twice.
+  Failures count `bot.run.failed` even when the Bot ID is missing.
+- Bot names on events resolve by machine and SHA-256 of the local Bot ID once the sender ships
+  it. Legacy events without a model role report `unknown`. A thread's latest role never
+  fills in historical events.
+- `by_bot_threads` counts threads updated in the window, including legacy `◇ Name · Topic`
+  titles. It shows each thread's latest routing metadata independently of event coverage.
 
 ### How data is interpreted
 
@@ -205,7 +224,13 @@ In T3 Code it is registered as the `ai-insight` MCP server (URL above + bearer h
 
 ## T3 thread metadata ingest (`ai.t3_threads`)
 
-Each T3 Code machine stores its thread lineage and provider session bindings locally in `~/.t3/userdata/statev2.sqlite`. `scripts/ship-t3-threads.ts` reads that DB read-only and ships **thread metadata only** (ids, machine/environment, project title, thread title capped at 256 chars, provider/model/status, timestamps, parent/delegation/handoff links, provider session ids, and thread tags — never message bodies, tool outputs, or secrets). Note: T3 often titles a thread from the start of its first prompt, so a title can contain up to 256 characters of prompt text; the same database already stores every full prompt in `proxy_requests.request_body` into `ai.t3_threads` (`ReplacingMergeTree(updated_at)` ordered by `(machine, thread_id)`).
+Each T3 Code machine stores its thread lineage and provider session bindings locally in `~/.t3/userdata/statev2.sqlite`. `scripts/ship-t3-threads.ts` reads that DB read-only and ships **thread metadata only** (ids, machine/environment, project title, thread title capped at 256 chars, provider/model/status, timestamps, parent/delegation/handoff links, provider session ids, thread tags, and Bot metadata — never message bodies, tool outputs, or secrets). Note: T3 often titles a thread from the start of its first prompt, so a title can contain up to 256 characters of prompt text; the same database already stores every full prompt in `proxy_requests.request_body` into `ai.t3_threads` (`ReplacingMergeTree(updated_at)` ordered by `(machine, thread_id)`).
+
+Bot metadata comes from the latest `ultra_bot_runs` row per thread. The sender ships
+`bot_id`, `bot_name` (from `ultra_bots` or the title prefix), `bot_model_role` and
+`bot_fallback_reason`. Missing fields default to empty strings. The upgrade applies
+the idempotent additions in `sql/t3_threads.sql` before the server reads them.
+Upgrade the server before the senders. Existing senders can continue posting older rows.
 
 Thread tags (from the `thread-tags` T3 Patcher patch, read from `$.tags` in the thread payload) land in `tags Array(String)`. Tables created before it need the idempotent `ALTER TABLE` in `sql/t3_threads.sql`, applied before deploying a server with this column. Threads with a tag:
 

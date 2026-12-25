@@ -40,6 +40,10 @@ CREATE TABLE IF NOT EXISTS ai.t3_threads
     provider_session_id        String DEFAULT '',
     provider_session_ids       Array(String) DEFAULT [],
     tags                       Array(String) DEFAULT [],
+    bot_id                     String DEFAULT '',
+    bot_name                   String DEFAULT '',
+    bot_model_role             LowCardinality(String) DEFAULT '',
+    bot_fallback_reason        LowCardinality(String) DEFAULT '',
     created_at                 DateTime64(3, 'UTC'),
     updated_at                 DateTime64(3, 'UTC'),
     archived_at                Nullable(DateTime64(3, 'UTC')),
@@ -53,6 +57,12 @@ SETTINGS index_granularity = 8192;
 -- Upgrade for tables created before thread tags (idempotent). Apply before deploying a server
 -- that reads or writes `tags`, since its stored-row lookup selects every column.
 ALTER TABLE ai.t3_threads ADD COLUMN IF NOT EXISTS tags Array(String) DEFAULT [] AFTER provider_session_ids;
+
+-- Bot metadata is empty on rows from older senders.
+ALTER TABLE ai.t3_threads ADD COLUMN IF NOT EXISTS bot_id String DEFAULT '' AFTER tags;
+ALTER TABLE ai.t3_threads ADD COLUMN IF NOT EXISTS bot_name String DEFAULT '' AFTER bot_id;
+ALTER TABLE ai.t3_threads ADD COLUMN IF NOT EXISTS bot_model_role LowCardinality(String) DEFAULT '' AFTER bot_name;
+ALTER TABLE ai.t3_threads ADD COLUMN IF NOT EXISTS bot_fallback_reason LowCardinality(String) DEFAULT '' AFTER bot_model_role;
 
 -- Ensure read-only MCP user can query ai.t3_threads (already covered by SELECT ON ai.*).
 GRANT SELECT ON ai.t3_threads TO insight_mcp;

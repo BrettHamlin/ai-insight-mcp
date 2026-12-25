@@ -86,7 +86,10 @@ const describeData: ToolDef = {
         t3_events: {
           about: "T3 Code telemetry events from each machine. properties is a JSON string.",
           columns: { uuid: "event id", event: "event name", distinct_id: "install/person id", timestamp: "event time UTC", received_at: "receiver time", inserted_at: "insert time", properties: "JSON payload", user_agent: "sender UA", to_posthog: "forwarded to PostHog", client_ip: "sender IP", machine: "machine label" },
+          bot_fields: "On Bot requests, turns and failures: botId (SHA-256 of bot_id), triggerId (hashed task id), triggerType, provider, model, botModelRole (primary/secondary, unknown if missing), botFallbackReason (secondary only). Use bot_activity.",
           events: {
+            "provider.request.completed": "One request (run), provider, model, inputTokens, cachedInputTokens, outputTokens, durationMs, terminalStatus",
+            "bot.run.failed": "Bot failure, outcome and available Bot fields",
             "provider.turn.completed": "provider, model, inputTokens, cachedInputTokens, outputTokens, durationMs, subagent, terminalStatus",
             "client.turn.requested": "a user sent a turn", "client.thread.started": "new thread (workspaceStrategy)",
             "mcp.tool.invoked": "tool, callerProvider, targetProvider/Model, outcome, durationMs",
@@ -95,12 +98,21 @@ const describeData: ToolDef = {
           },
         },
         cliproxy_usage: { about: "Historical per-request usage rows from the Air's old proxy: latency_ms, ttft_ms, failed, failure_status, provider, model, tokens (input/output/reasoning/cached/cache_read/cache_creation)." },
-        t3_threads: { about: "T3 thread metadata per (machine, thread_id): lineage, provider session ids, status. ReplacingMergeTree(updated_at): read with FINAL. Use the thread_tree tool." },
+        t3_threads: {
+          about: "T3 thread metadata per (machine, thread_id): lineage, provider session ids, status, tags. Read with FINAL. Use thread_tree or bot_activity.",
+          columns: {
+            bot_id: "Local Bot id, hashed for the machine-specific join to t3_events.botId",
+            bot_name: "Bot display name or ◇ title prefix",
+            bot_model_role: "Latest run's primary or secondary role, empty if unknown",
+            bot_fallback_reason: "Reason the latest run used a secondary model, otherwise empty",
+          },
+        },
         t3_ingest_heartbeats: { about: "One row per T3 thread ingest request per machine (seen_at, rows_received/written/scanned, sender_version, error, ok); 30-day TTL." },
       },
       row_counts: counts,
       t3_thread_ingest: t3ThreadIngest,
       example_questions: [
+        "Which Bots used a secondary model this week, on which providers and why? (bot_activity)",
         "Which model had the most errors this week, and why? (errors, compare_models)",
         "How many tokens did each machine use per day? (usage_summary group_by=day / machine)",
         "When did I last ask about X? (search_prompts)",
@@ -344,6 +356,118 @@ const t3Activity: ToolDef = {
   },
 };
 
+const botActivity: ToolDef = {
+  name: "bot_activity",
+  description: "Bot runs, turns, failures and tokens by provider, model, primary/secondary role and fallback reason. Includes Bot thread counts by last update, even before role telemetry.",
+  schema: {
+    ...fromTo,
+    machine: z.string().optional(),
+    bot: z.string().trim().min(1).optional().describe("Exact name (case-insensitive), raw Bot id or SHA-256 botId"),
+    provider: z.string().optional(),
+    role: z.enum(["primary", "secondary", "unknown"]).optional(),
+    limit: z.number().int().min(1).max(100).optional().describe("Rows per breakdown, default 50"),
+  },
+  async run(ch, { from, to, machine, bot, provider, role, limit = 50 }) {
+    const rg = range(from, to);
+    const params = {
+      ...rg, machine: machine ?? "", provider: provider ?? "", role: role ?? "", bot: bot ?? "", lim: limit,
+      botHash: bot && /^[a-f0-9]{64}$/i.test(bot) ? bot.toLowerCase() : "",
+    };
+    const onMachine = machine ? "AND machine = {machine:String}" : "";
+    const filters = [
+      provider && "provider = {provider:String}",
+      role && "bot_model_role = {role:String}",
+      bot && `(lowerUTF8(bot_name) = lowerUTF8({bot:String})
+        OR bot_id_hash = lower(hex(SHA256({bot:String})))
+        OR ({botHash:String} != '' AND bot_id_hash = {botHash:String}))`,
+    ].filter(Boolean).join(" AND ") || "1";
+
+    // Resolve names across all dates. A later sender snapshot can name an earlier event.
+    // Grouping sets keep totals independent of both limits and scan telemetry only once.
+    const events = await ch.query(`WITH names AS (
+        SELECT machine, lower(hex(SHA256(bot_id))) AS bot_id_hash, argMax(bot_name, updated_at) AS name
+        FROM t3_threads FINAL WHERE bot_id != '' ${onMachine} GROUP BY machine, bot_id_hash
+      ), telemetry AS (
+        SELECT machine, timestamp, event, JSONExtractString(properties, 'botId') AS bot_id_hash,
+          JSONExtractString(properties, 'triggerType') AS trigger_type,
+          JSONExtractString(properties, 'provider') AS provider, JSONExtractString(properties, 'model') AS model,
+          JSONExtractString(properties, 'botModelRole') AS raw_role,
+          if(raw_role IN ('primary', 'secondary'), raw_role, 'unknown') AS bot_model_role,
+          if(raw_role = 'secondary', JSONExtractString(properties, 'botFallbackReason'), '') AS bot_fallback_reason,
+          JSONExtractUInt(properties, 'inputTokens') AS input_count, JSONExtractUInt(properties, 'outputTokens') AS output_count,
+          JSONExtract(properties, 'durationMs', 'Nullable(Float64)') AS duration,
+          event = 'provider.request.completed' AS is_run, event = 'provider.turn.completed' AS is_turn
+        FROM t3_events WHERE ${T3_RANGE_WHERE} ${onMachine}
+          AND event IN ('provider.request.completed', 'provider.turn.completed', 'bot.run.failed')
+          AND (bot_id_hash != '' OR event = 'bot.run.failed')
+      ), named AS (
+        SELECT telemetry.*, ifNull(names.name, '') AS bot_name
+        FROM telemetry LEFT JOIN names USING (machine, bot_id_hash)
+      )
+      SELECT multiIf(grouping(provider) = 1, 'total', grouping(machine) = 1, 'provider', 'bot') AS breakdown,
+        machine, bot_name, bot_id_hash, trigger_type, provider, model, bot_model_role, bot_fallback_reason,
+        countIf(is_run) AS runs, countIf(is_turn) AS turns, countIf(event = 'bot.run.failed') AS failed_runs,
+        countIf(is_run AND bot_model_role = 'primary') AS primary_runs,
+        countIf(is_run AND bot_model_role = 'secondary') AS secondary_runs,
+        countIf(is_turn AND bot_model_role = 'primary') AS primary_turns,
+        countIf(is_turn AND bot_model_role = 'secondary') AS secondary_turns,
+        sumIf(input_count, is_turn) AS input_tokens, sumIf(output_count, is_turn) AS output_tokens,
+        round(avgIf(duration, is_run), 1) AS avg_duration_ms, max(timestamp) AS last_seen
+      FROM named WHERE ${filters}
+      GROUP BY GROUPING SETS ((), (provider, model, bot_model_role, bot_fallback_reason),
+        (machine, bot_name, bot_id_hash, trigger_type, provider, model, bot_model_role, bot_fallback_reason))
+      ORDER BY runs DESC, turns DESC, failed_runs DESC, last_seen DESC, provider, model, bot_model_role,
+        bot_fallback_reason, machine, bot_id_hash, trigger_type
+      LIMIT {lim:UInt32} BY breakdown`, params);
+
+    // Title-only legacy threads can be counted but cannot be joined to hashed events.
+    const threads = await ch.query(`SELECT machine, bot_name, provider, provider_instance_id, model,
+        bot_model_role, bot_fallback_reason, count() AS threads, max(updated_at) AS last_updated_at
+      FROM (
+        SELECT machine, provider, provider_instance_id, model, updated_at,
+          if(bot_id = '', '', lower(hex(SHA256(bot_id)))) AS bot_id_hash,
+          if(t.bot_name = '' AND startsWith(title, '◇ '),
+            trim(splitByString(' · ', substringUTF8(title, 3))[1]), t.bot_name) AS bot_name,
+          if(t.bot_model_role IN ('primary', 'secondary'), t.bot_model_role, 'unknown') AS bot_model_role,
+          if(t.bot_model_role = 'secondary', t.bot_fallback_reason, '') AS bot_fallback_reason
+        FROM t3_threads AS t FINAL WHERE (bot_id != '' OR startsWith(title, '◇ ')) ${onMachine}
+          AND updated_at >= toDateTime64({from:String}, 3, 'UTC') AND updated_at < toDateTime64({to:String}, 3, 'UTC')
+      ) WHERE ${filters}
+      GROUP BY machine, bot_name, provider, provider_instance_id, model, bot_model_role, bot_fallback_reason
+      ORDER BY threads DESC, last_updated_at DESC, machine, bot_name, provider, provider_instance_id, model,
+        bot_model_role, bot_fallback_reason LIMIT {lim:UInt32}`, params);
+
+    // ClickHouse JSONEachRow can quote UInt64 counts.
+    const counts = (r: Row) => ({
+      runs: Number(r.runs ?? 0), turns: Number(r.turns ?? 0), failed_runs: Number(r.failed_runs ?? 0),
+      input_tokens: Number(r.input_tokens ?? 0), output_tokens: Number(r.output_tokens ?? 0),
+    });
+    const total = events.find((r) => r.breakdown === "total") ?? {};
+    const all = counts(total);
+    const primaryRuns = Number(total.primary_runs ?? 0), secondaryRuns = Number(total.secondary_runs ?? 0);
+    const primaryTurns = Number(total.primary_turns ?? 0), secondaryTurns = Number(total.secondary_turns ?? 0);
+    const summary = (r: Row) => ({
+      provider: r.provider, model: r.model, bot_model_role: r.bot_model_role, bot_fallback_reason: r.bot_fallback_reason,
+      ...counts(r), avg_duration_ms: r.avg_duration_ms,
+    });
+    return {
+      range: rg,
+      totals: {
+        ...all, primary_runs: primaryRuns, secondary_runs: secondaryRuns, unknown_role_runs: all.runs - primaryRuns - secondaryRuns,
+        secondary_rate_pct: pct(secondaryRuns, all.runs),
+        primary_turns: primaryTurns, secondary_turns: secondaryTurns, unknown_role_turns: all.turns - primaryTurns - secondaryTurns,
+      },
+      by_provider_role: events.filter((r) => r.breakdown === "provider").map(summary),
+      by_bot_provider_role: events.filter((r) => r.breakdown === "bot").map((r) => ({
+        machine: r.machine, bot_name: r.bot_name, bot_id_hash: r.bot_id_hash, trigger_type: r.trigger_type,
+        ...summary(r), last_seen: r.last_seen,
+      })),
+      by_bot_threads: threads.map((r) => ({ ...r, threads: Number(r.threads) })),
+      limits: "Legacy roles are unknown. Event bot_name resolves once t3-thread-sender ships bot_id. Tokens count turns, durations count requests.",
+    };
+  },
+};
+
 /** Turn-start requests (the conversation ends with a user text message) in range, with session and text. */
 function turnStarts(extra = ""): string {
   return `SELECT ts, trace_id, model, client,
@@ -539,4 +663,4 @@ const skillOutcomes: ToolDef = {
   },
 };
 
-export const TOOLS: ToolDef[] = [describeData, query, getRequest, searchPrompts, getConversation, usageSummary, errors, t3Activity, findCorrections, compareModels, contextWaste, skillOutcomes, threadTreeTool, skillChains, runUsageTool, runTrendsTool];
+export const TOOLS: ToolDef[] = [describeData, query, getRequest, searchPrompts, getConversation, usageSummary, errors, t3Activity, botActivity, findCorrections, compareModels, contextWaste, skillOutcomes, threadTreeTool, skillChains, runUsageTool, runTrendsTool];

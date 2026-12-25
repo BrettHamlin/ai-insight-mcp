@@ -34,13 +34,19 @@ export interface T3ThreadRow {
   provider_session_ids: string[];
   /** T3 thread tags (thread-tags patch), as the user cased them. */
   tags: string[];
+  bot_id: string;
+  bot_name: string;
+  bot_model_role: "" | "primary" | "secondary";
+  bot_fallback_reason: string;
   created_at: string;
   updated_at: string;
   archived_at: string | null;
   deleted_at: string | null;
 }
 
-/** Every String column, in table order (machine first). */
+/** Optional for senders predating Bot metadata. */
+export const T3_BOT_FIELDS = ["bot_id", "bot_name", "bot_model_role", "bot_fallback_reason"] as const;
+/** Original String columns, in table order (machine first). */
 export const T3_STRING_FIELDS = [
   "machine", "environment_id", "thread_id", "project_id", "project_title", "title", "provider", "driver",
   "provider_instance_id", "model", "status", "runtime_mode", "interaction_mode", "creation_source", "created_by",
@@ -52,7 +58,7 @@ export const T3_TIME_FIELDS = ["created_at", "updated_at"] as const;
 export const T3_NULLABLE_TIME_FIELDS = ["archived_at", "deleted_at"] as const;
 /** All columns the shipper sends, in table order (shipped_at is filled by ClickHouse). */
 export const T3_ROW_FIELDS = [
-  ...T3_STRING_FIELDS, "provider_session_ids", "tags", ...T3_TIME_FIELDS, ...T3_NULLABLE_TIME_FIELDS,
+  ...T3_STRING_FIELDS, "provider_session_ids", "tags", ...T3_BOT_FIELDS, ...T3_TIME_FIELDS, ...T3_NULLABLE_TIME_FIELDS,
 ] as const;
 
 export const MAX_FIELD_CHARS = 4096;
@@ -70,11 +76,15 @@ export function validateThreadRow(x: unknown): { row: T3ThreadRow } | { error: s
   if (!x || typeof x !== "object" || Array.isArray(x)) return { error: "row is not an object" };
   const o = x as Record<string, unknown>;
   const out: Record<string, unknown> = {};
-  for (const f of T3_STRING_FIELDS) {
-    const v = o[f] ?? (f === "machine" ? "" : undefined);
+  for (const f of [...T3_STRING_FIELDS, ...T3_BOT_FIELDS]) {
+    let v = o[f];
+    if ((f === "machine" && v == null) || (f.startsWith("bot_") && v === undefined)) v = "";
     if (typeof v !== "string") return { error: `${f} must be a string` };
     if (v.length > MAX_FIELD_CHARS) return { error: `${f} exceeds ${MAX_FIELD_CHARS} chars` };
     out[f] = v;
+  }
+  if (out.bot_model_role !== "" && out.bot_model_role !== "primary" && out.bot_model_role !== "secondary") {
+    return { error: "bot_model_role must be empty, primary or secondary" };
   }
   if (!(out.thread_id as string)) return { error: "thread_id must not be empty" };
   const ids = o.provider_session_ids;

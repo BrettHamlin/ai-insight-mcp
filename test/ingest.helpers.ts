@@ -113,7 +113,8 @@ function fakeClickHouseHttp() {
       const prev = latest.get(String(r.thread_id));
       if (!prev || String(r.updated_at) >= String(prev.updated_at)) latest.set(String(r.thread_id), r);
     }
-    return new Response([...latest.values()].map((r) => JSON.stringify(r)).join("\n") + "\n", { status: 200 });
+    const columns = body.slice("SELECT ".length, body.indexOf(" FROM t3_threads")).split(", ");
+    return new Response([...latest.values()].map((r) => JSON.stringify(r, columns)).join("\n") + "\n", { status: 200 });
   }) as typeof fetch;
   const latest = (machine: string, threadId: string) =>
     state.threads.filter((r) => r.machine === machine && r.thread_id === threadId)
@@ -248,6 +249,17 @@ export async function assertIngest(): Promise<void> {
     .toEqual({ write: [{ ...back, updated_at: "2026-12-09 12:05:00.000" }], bumped: 0 });
   res = await post(AIR_TOKEN, { rows: [back], sender });
   expect(await res.json()).toEqual({ ok: true, machine: "laptop", received: 1, written: 1, bumped: 0 });
+
+  // A legacy sender can omit Bot fields. Adding only Bot data bumps the stored version
+  // once, and the next lookup sees that same metadata and skips the resend.
+  const old = { ...back, thread_id: "t-bot", bot_id: undefined, bot_name: undefined, bot_model_role: undefined, bot_fallback_reason: undefined };
+  expect((await post(MINI_TOKEN, { rows: [old], sender })).status).toBe(200);
+  expect(ch.latest("workstation", "t-bot")).toMatchObject({ bot_id: "", bot_name: "", bot_model_role: "", bot_fallback_reason: "" });
+  const bot = { bot_id: "b-1", bot_name: "Scout", bot_model_role: "secondary", bot_fallback_reason: "usage_limited" };
+  const sendBot = async () => (await post(MINI_TOKEN, { rows: [{ ...old, ...bot }], sender })).json();
+  expect(await sendBot()).toMatchObject({ written: 1, bumped: 1 });
+  expect(ch.latest("workstation", "t-bot")).toMatchObject(bot);
+  expect(await sendBot()).toMatchObject({ written: 0, bumped: 0 });
 
   // (d) an empty heartbeat records ok=1. One carrying the sender's error is ok=0 (the sender's
   // uploads are failing), with the error sanitized and tokens redacted.
