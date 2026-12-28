@@ -23,12 +23,13 @@ const TURNS = `SELECT rules, machine, turn,
     maxIf(recovery_input_tokens, after_block) AS rec_input,
     maxIf(recovery_output_tokens, after_block) AS rec_output,
     maxIf(recovery_tool_calls, after_block) AS rec_tools,
-    was_blocked AND (block_outcome IN ('check_failed', 'claimed_pass') OR recovered) AS caught,
+    was_blocked AND (block_outcome IN ('check_failed', 'claimed_pass') OR (recovered AND rec_tools > 0)) AS caught,
     was_blocked AND NOT caught AND followed AND rec_tools = 0 AS reworded
   FROM (SELECT * FROM ai.verify_outcomes FINAL
     WHERE at >= toDateTime64({from:String}, 3, 'UTC') AND at < toDateTime64({to:String}, 3, 'UTC')
       AND ({machine:String} = '' OR machine = {machine:String}) AND ({project:String} = '' OR project = {project:String}))
-  GROUP BY rules, machine, turn`;
+  GROUP BY rules, machine, turn
+  HAVING was_blocked OR NOT followed`;
 
 const METRICS = `count() AS turns, countIf(claimed) AS claim_turns,
     if(rules = 1, NULL, countIf(claimed AND first_outcome NOT IN ${NO_CHECK})) AS checkable_first_claims,
@@ -42,7 +43,7 @@ const METRICS = `count() AS turns, countIf(claimed) AS claim_turns,
     countIf(caught) AS blocks_that_caught_something,
     countIf(reworded) AS blocks_only_reworded,
     countIf(was_blocked AND NOT followed) AS blocks_without_follow_up,
-    countIf(last_outcome NOT IN ('passed', 'no_check', 'not_set_up')) AS delivered_unverified,
+    countIf(claimed AND last_outcome NOT IN ('passed', 'no_check', 'not_set_up')) AS delivered_unverified,
     round(sumIf(rec_seconds, was_blocked)) AS recovery_seconds,
     sumIf(rec_input, was_blocked) AS recovery_input_tokens,
     sumIf(rec_output, was_blocked) AS recovery_output_tokens,
@@ -80,8 +81,8 @@ export const verifyOutcomesTool: ToolDef = {
       notes: [
         "rules is the version of the blocking rules. Do not compare block rates across versions. Version 1 is history read from transcripts and holds blocks only, so its rates are null.",
         "first_attempt_pass_pct leaves out claims where Verify had no check to run. Those are claims_with_no_check.",
-        "blocks_that_caught_something: a check failed, the answer falsely said Verify passed, or a later check passed after more work. blocks_only_reworded: no tool was used after the block, so it probably got in the way. Other blocks are unclear.",
-        "delivered_unverified: the last decision was neither a pass nor a missing check. It includes answers that said so themselves.",
+        "blocks_that_caught_something: a check failed, the answer falsely said Verify passed, or a later check passed after more work. blocks_only_reworded: no tool was used after the block, so it probably got in the way. Other blocks are unclear. Antigravity answers are not rechecked, so its blocks always count as blocks_without_follow_up.",
+        "delivered_unverified: work was claimed as done and the last decision was neither a pass nor a missing check. It includes answers that said so themselves.",
         "recovery_input_tokens includes cached tokens.",
       ],
     };
