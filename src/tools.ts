@@ -20,6 +20,7 @@ import { threadTreeTool } from "./thread-tree.ts";
 import { ingestFreshness } from "./ingest.ts";
 import { skillChains } from "./skill-chains.ts";
 import { runTrendsTool, runUsageTool } from "./run-usage.ts";
+import { verifyOutcomesTool } from "./verify-outcomes.ts";
 
 export interface ToolDef {
   name: string;
@@ -107,6 +108,15 @@ const describeData: ToolDef = {
             bot_fallback_reason: "Reason the latest run used a secondary model, otherwise empty",
           },
         },
+        verify_outcomes: {
+          about: "One row per decision of the Fleet Verify Stop hook on each Mac, sent every five minutes. Read with FINAL. Use the verify_outcomes tool for rates.",
+          columns: {
+            turn: "hashed request id shared by a block and its follow-up", attempt: "1 for the first answer", project: "repository name; scratch = disposable folder, none = not a repository",
+            rules: "version of the blocking rules; 1 = history, blocks only", claim: "the answer said the work was done", blocked: "the answer was sent back",
+            outcome: "passed; disclosed = the agent said it is unverified; no_check / not_set_up = Verify had nothing it could run; check_failed; evidence_unusable; claimed_pass = the answer falsely said Verify passed; others are missing input or an unavailable tool",
+            after_block: "follow-up of a blocked answer", recovery_seconds: "time since the block", recovery_input_tokens: "tokens since the block, cached included; null = unknown",
+          },
+        },
         t3_ingest_heartbeats: { about: "One row per T3 thread ingest request per machine (seen_at, rows_received/written/scanned, sender_version, error, ok); 30-day TTL." },
       },
       row_counts: counts,
@@ -119,6 +129,7 @@ const describeData: ToolDef = {
         "Show me the conversation behind trace X. (get_request, get_conversation)",
         "How often do I correct each model, and what did it do wrong? (find_corrections)",
         "Which sessions waste the most context / have poor cache hit rates? (context_waste)",
+        "How often does Verify catch unfinished work, and how often does it only get in the way? (verify_outcomes)",
         "Do Full Send threads finish or end in a question? (skill_outcomes)",
         "After full-send runs, how often is file-pr called, bypassed via gh pr create, or missing? (skill_chains)",
         "How many tokens and dollars (metered vs subscription-covered) did full-send run fs-... or T3 thread X use? (run_usage)",
@@ -665,4 +676,4 @@ const skillOutcomes: ToolDef = {
   },
 };
 
-export const TOOLS: ToolDef[] = [describeData, query, getRequest, searchPrompts, getConversation, usageSummary, errors, t3Activity, botActivity, findCorrections, compareModels, contextWaste, skillOutcomes, threadTreeTool, skillChains, runUsageTool, runTrendsTool];
+export const TOOLS: ToolDef[] = [describeData, query, getRequest, searchPrompts, getConversation, usageSummary, errors, t3Activity, botActivity, findCorrections, compareModels, contextWaste, skillOutcomes, threadTreeTool, skillChains, runUsageTool, runTrendsTool, verifyOutcomesTool];
