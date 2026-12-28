@@ -21,6 +21,7 @@ reports. The fixed tools never return bodies; `query` returns whatever you selec
 | `errors` | Failures grouped by normalized cause: count, statuses, providers, models, first/last seen, example trace. |
 | `t3_activity` | Per machine per day from `t3_events`: turns requested/completed, subagent turns, threads, MCP tool calls, delegations, tokens; top tools. |
 | `bot_activity` | Bot runs, failures, turns and tokens by provider, model, primary/secondary role and fallback reason. Includes named Bot threads for older installs. |
+| `verify_outcomes` | How the Fleet Verify Stop hook treats finished work, by project, model, agent, machine or day: first-attempt pass rate, blocks by reason, recovery, work delivered unverified, recovery time and tokens, and whether blocks caught something or only made the agent reword its answer. |
 | `find_corrections` | User turns that correct the agent ("no, that's…", "stop doing…", "not right", "looks exactly the same", …) with the assistant turn before; correction rate per model. |
 | `compare_models` | Per model: requests, error rate, latency, tokens per request and per user turn, cache hit rate, correction rate. |
 | `context_waste` | Cache hit rate (`cached_tokens / input_tokens`) per model and per session; largest sessions by request size. |
