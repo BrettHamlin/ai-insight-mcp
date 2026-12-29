@@ -2,7 +2,7 @@ import { z } from "zod";
 import type { ClickHouse, Row } from "./ch.ts";
 import { answerText, conversation, latestUserText } from "./bodies.ts";
 import { CORRECTION_HINT_RE, MAX_RAW_TURN, NOT_USER_RE, isCorrection, userOwnWords } from "./corrections.ts";
-import { ERROR_CAUSE_EXPR, LAST_MSG, MID_TURN_MARKER, MSG_KEY, PREV_ASSISTANT_TEXT, SESSION_EXPR, TURN_MSG, lit, msgRole, msgText } from "./sql.ts";
+import { AUTOMATED_EXPR, ERROR_CAUSE_EXPR, LAST_MSG, MID_TURN_MARKER, MSG_KEY, PREV_ASSISTANT_TEXT, REQ_BYTES, SESSION_EXPR, TURN_MSG, lit, msgRole, msgText } from "./sql.ts";
 import {
   GEMINI_CLIENT,
   GEMINI_SID_COL,
@@ -15,11 +15,12 @@ import {
   isGeminiSessionId,
   mergeTopSessions,
 } from "./gemini-sessions.ts";
+import { scanNewestFirst } from "./scan.ts";
 import { MAX_QUERY_ROWS, OUTPUT_BUDGET, STRING_CAP, capStrings, cut, range, validateReadOnlySql } from "./util.ts";
 import { threadTreeTool } from "./thread-tree.ts";
 import { ingestFreshness } from "./ingest.ts";
 import { skillChains } from "./skill-chains.ts";
-import { runTrendsTool, runUsageTool } from "./run-usage.ts";
+import { isChTimeoutLike, runTrendsTool, runUsageTool } from "./run-usage.ts";
 import { verifyOutcomesTool } from "./verify-outcomes.ts";
 
 export interface ToolDef {
@@ -36,10 +37,7 @@ const fromTo = {
 const RANGE_WHERE = "ts >= toDateTime64({from:String}, 3, 'UTC') AND ts < toDateTime64({to:String}, 3, 'UTC')";
 const T3_RANGE_WHERE = "timestamp >= toDateTime64({from:String}, 3, 'UTC') AND timestamp < toDateTime64({to:String}, 3, 'UTC')";
 const GAP_SECONDS = 1800;
-/** Request size from the Content-Length header; avoids reading request_body (multi-GB granules). */
-const REQ_BYTES = "toUInt64OrZero(extract(headers, '(?i)(?:^|\\n)Content-Length: (\\d+)'))"; // Gemini (and other id-less clients) sessions split on 30-minute gaps.
-
-/** Rows in range with a stable session_id (id-less clients grouped by time gap). */
+/** Rows in range with a stable session_id (id-less clients, such as Gemini, split on 30-minute gaps). */
 function sessionized(cols: string, where = "1"): string {
   return `SELECT *, if(sid0 != '', sid0, 'gap:' || client || ':' || toString(toUnixTimestamp64Milli(min(ts) OVER (PARTITION BY client, sid0, grp)))) AS session_id
 FROM (SELECT *, sum(brk) OVER (PARTITION BY client, sid0 ORDER BY ts ROWS UNBOUNDED PRECEDING) AS grp
@@ -141,7 +139,7 @@ const describeData: ToolDef = {
 
 const query: ToolDef = {
   name: "query",
-  description: `Run one read-only SQL SELECT on the ai database. Max ${MAX_QUERY_ROWS} rows; any string over ~2 KB is cut with a marker. Prefer substring()/JSONExtract over raw bodies.`,
+  description: `Run one read-only SQL SELECT on the ai database. Max ${MAX_QUERY_ROWS} rows; any string over ~2 KB is cut with a marker. Prefer substring()/JSONExtract over raw bodies. Stops at 30 s: request_body holds up to 36 GiB a day, so a query that reads it needs a ts range of about a day; run longer ranges one day at a time, and filter on ts, client or proxy_session_id too.`,
   schema: { sql: z.string().describe("A single SELECT or WITH statement. No FORMAT/SETTINGS.") },
   async run(ch, { sql }) {
     const s = validateReadOnlySql(sql);
@@ -149,6 +147,9 @@ const query: ToolDef = {
     const rows = await ch.query(`SELECT * FROM (\n${s}\n) LIMIT ${MAX_QUERY_ROWS + 1}`, {}, {
       maxBytes: 1024 * 1024 * 1024,
       mapRow: (r) => capStrings(r, STRING_CAP) as Row,
+    }).catch((e) => {
+      if (isChTimeoutLike(e)) throw new Error(`${e instanceof Error ? e.message : e} Hint: the same query will stop again. Narrow the ts range (about a day if it reads request_body) and run it once per day.`);
+      throw e;
     });
     const more = rows.length > MAX_QUERY_ROWS;
     // Keep whole rows up to the output budget so the counts below are exact.
@@ -219,13 +220,24 @@ const searchPrompts: ToolDef = {
   schema: { text: z.string().min(2), ...fromTo, limit: z.number().int().min(1).max(50).optional() },
   async run(ch, { text, from, to, limit = 20 }) {
     const rg = range(from, to, 30);
-    const rows = await ch.query(`SELECT trace_id, ts, client, model, session_id, u,
+    const rows: Row[] = [];
+    const seen = new Set<string>();
+    // Newest first, so older slices are not read at all once there are enough hits.
+    const partial = await scanNewestFirst(ch, rg, async (part) => {
+      const found = await ch.query(`SELECT trace_id, ts, client, model, session_id, toString(cityHash64(u)) AS h,
         substringUTF8(u, greatest(1, toInt64(positionCaseInsensitiveUTF8(u, {q:String})) - 120), 360) AS snippet
       FROM (SELECT *, ${msgText("last")} AS u FROM (SELECT ts, trace_id, client, model, ${SESSION_EXPR} AS session_id, ${LAST_MSG} AS last FROM proxy_requests
             WHERE ${RANGE_WHERE} AND positionCaseInsensitive(request_body, {pre:String}) > 0)
         WHERE ${msgRole("last")} = 'user')
       WHERE positionCaseInsensitiveUTF8(u, {q:String}) > 0
-      ORDER BY ts DESC LIMIT 1 BY cityHash64(u) LIMIT {lim:UInt32}`, { ...rg, q: text, pre: jsonSafeToken(text), lim: limit });
+      ORDER BY ts DESC LIMIT 1 BY h LIMIT {lim:UInt32}`, { ...part, q: text, pre: jsonSafeToken(text), lim: limit });
+      for (const { h, ...r } of found) {
+        if (rows.length >= limit || seen.has(String(h))) continue;
+        seen.add(String(h));
+        rows.push(r);
+      }
+      return rows.length >= limit;
+    });
     // Compute Gemini session fingerprints only for the small set of returned Gemini hits.
     const geminiTraces = rows.filter((r) => !r.session_id && r.client === GEMINI_CLIENT).map((r) => String(r.trace_id));
     if (geminiTraces.length) {
@@ -239,7 +251,7 @@ const searchPrompts: ToolDef = {
         if (!r.session_id && r.client === GEMINI_CLIENT) r.session_id = byTrace.get(String(r.trace_id)) ?? "";
       }
     }
-    return { range: rg, hits: rows.map(({ u: _u, ...r }) => r), note: "Matches only turn-start requests (the prompt as first sent)." };
+    return { range: rg, ...partial, hits: rows, note: "Matches only turn-start requests (the prompt as first sent)." };
   },
 };
 
@@ -481,71 +493,66 @@ const botActivity: ToolDef = {
   },
 };
 
-/** Turn-start requests (the conversation ends with a user text message) in range, with session and text. */
-function turnStarts(extra = ""): string {
+/** Turn-start requests (the conversation ends with a user text message) in range, with session, text and whether no person typed it. */
+function turnStarts(): string {
   return `SELECT ts, trace_id, model, client,
       if(sid0 != '', sid0, ${GEMINI_SID_COL}) AS sid,
-      u ${extra}
-    FROM (SELECT ts, trace_id, model, client, sid0, ${GEMINI_SID_COL}, ${msgText("msg")} AS u
-      FROM (SELECT ts, trace_id, model, client, ${SESSION_EXPR} AS sid0, ${GEMINI_SID_COL}, ${LAST_MSG} AS last, ${TURN_MSG} AS msg
+      u, automated
+    FROM (SELECT ts, trace_id, model, client, sid0, ${GEMINI_SID_COL}, automated, ${msgText("msg")} AS u
+      FROM (SELECT ts, trace_id, model, client, ${SESSION_EXPR} AS sid0, ${GEMINI_SID_COL}, ${AUTOMATED_EXPR} AS automated, ${LAST_MSG} AS last, ${TURN_MSG} AS msg
         FROM proxy_requests WHERE ${RANGE_WHERE} AND NOT is_error)
       WHERE ${msgRole("msg")} = 'user' OR (${msgRole("msg")} = 'system' AND position(msg, ${lit(MID_TURN_MARKER)}) > 0))
     WHERE u != ''`;
 }
 
 /**
- * Per model, distinct user turns and the turns that correct the agent. ClickHouse prefilters; isCorrection() decides.
- * Scans at most SCAN_DAYS at a time, because the server stops a query at 30 s
- * (a prompt repeated in one session across a boundary counts as two user turns).
+ * Per model, distinct user turns, how many of them no person typed, and the people's turns that correct the agent.
+ * ClickHouse prefilters; isCorrection() decides. Turns are deduped over the whole range, not per slice.
  */
-const SCAN_DAYS = 3.5;
 async function correctionStats(ch: ClickHouse, rg: { from: string; to: string }) {
-  const ms = (t: string) => Date.parse(`${t.replace(" ", "T")}Z`);
-  const at = (t: number) => new Date(t).toISOString().replace("T", " ").replace("Z", "");
-  const span = ms(rg.to) - ms(rg.from);
-  const count = Math.max(1, Math.ceil(span / (SCAN_DAYS * 86_400_000)));
-  const edges = Array.from({ length: count + 1 }, (_, i) => (i === 0 ? rg.from : i === count ? rg.to : at(ms(rg.from) + (span * i) / count)));
-  const byModel = new Map<string, { user_turns: number; hits: Map<string, CorrectionHit> }>();
-  for (const [i, from] of edges.slice(0, -1).entries()) {
-    const part = { from, to: edges[i + 1]! };
-    const rows = await ch.query(`SELECT model, count() user_turns,
-        groupArrayIf((toString(last_ts), last_trace, client, sid, ut, toString(h)),
-          length(ut) <= ${MAX_RAW_TURN} AND NOT match(ut, ${lit(NOT_USER_RE)}) AND match(ut, ${lit(CORRECTION_HINT_RE)})) candidates
-      FROM (SELECT model, sid, cityHash64(u) AS h, any(u) AS ut, max(ts) AS last_ts, argMax(trace_id, ts) AS last_trace, any(client) AS client
+  const byModel = new Map<string, { turns: Set<string>; people: Set<string>; hits: Map<string, CorrectionHit> }>();
+  const partial = await scanNewestFirst(ch, rg, async (part) => {
+    const rows = await ch.query(`SELECT model, groupArrayIf(k, NOT auto) people, groupArrayIf(k, auto) automated,
+        groupArrayIf((toString(last_ts), last_trace, client, sid, ut, k),
+          NOT auto AND length(ut) <= ${MAX_RAW_TURN} AND NOT match(ut, ${lit(NOT_USER_RE)}) AND match(ut, ${lit(CORRECTION_HINT_RE)})) candidates
+      FROM (SELECT model, sid, cityHash64(u) AS h, toString(cityHash64(sid, h)) AS k, min(automated) AS auto, any(u) AS ut, max(ts) AS last_ts, argMax(trace_id, ts) AS last_trace, any(client) AS client
             FROM (${turnStarts()}) GROUP BY model, sid, h)
-      GROUP BY model ORDER BY user_turns DESC LIMIT 500`, part);
+      GROUP BY model LIMIT 500`, part);
     for (const r of rows) {
       const model = String(r.model);
-      const m = byModel.get(model) ?? { user_turns: 0, hits: new Map() };
+      const m = byModel.get(model) ?? { turns: new Set(), people: new Set(), hits: new Map() };
       byModel.set(model, m);
-      m.user_turns += Number(r.user_turns);
-      for (const [ts, trace_id, client, session_id, text, h] of r.candidates as [string, string, string, string, string, string][]) {
+      for (const k of r.people as string[]) { m.turns.add(k); m.people.add(k); }
+      for (const k of r.automated as string[]) m.turns.add(k);
+      for (const [ts, trace_id, client, session_id, text, k] of r.candidates as [string, string, string, string, string, string][]) {
+        if (m.hits.has(k)) continue; // newest copy wins
         const correction = userOwnWords(text);
-        if (isCorrection(correction)) m.hits.set(`${session_id}\u0000${h}`, { ts, trace_id, model, client, session_id, correction, h });
+        if (isCorrection(correction)) m.hits.set(k, { ts, trace_id, model, client, session_id, correction, k });
       }
     }
-  }
-  return [...byModel]
-    .map(([model, m]) => ({ model, user_turns: m.user_turns, corrections: m.hits.size, hits: [...m.hits.values()] }))
+  });
+  const models = [...byModel]
+    .map(([model, m]) => ({ model, user_turns: m.people.size, automated_turns: m.turns.size - m.people.size, corrections: m.hits.size, hits: [...m.hits.values()] }))
     .sort((x, y) => y.user_turns - x.user_turns);
+  return { models, partial };
 }
-type CorrectionHit = { ts: string; trace_id: string; model: string; client: string; session_id: string; correction: string; h: string };
+type CorrectionHit = { ts: string; trace_id: string; model: string; client: string; session_id: string; correction: string; k: string };
 
 const findCorrections: ToolDef = {
   name: "find_corrections",
-  description: "User turns that correct the agent (no that's / stop doing / not right / looks exactly the same / ...), judged on the user's own words only, each with the assistant turn before it, plus the correction rate per model.",
+  description: "User turns that correct the agent (no that's / stop doing / not right / looks exactly the same / ...), judged on the user's own words only, each with the assistant turn before it, plus the correction rate per model. Test, script and subagent prompts are left out.",
   schema: { ...fromTo, model: z.string().optional(), limit: z.number().int().min(1).max(30).optional() },
   async run(ch, { from, to, model, limit = 10 }) {
     const rg = range(from, to);
-    const stats = await correctionStats(ch, rg);
+    const { models: stats, partial } = await correctionStats(ch, rg);
     const seen = new Set<string>();
     const hits = stats
       .filter((r) => !model || r.model === model)
       .flatMap((r) => r.hits)
       .sort((x, y) => (x.ts < y.ts ? 1 : -1))
-      .filter((h) => { const k = `${h.session_id}\u0000${h.h}`; if (seen.has(k)) return false; seen.add(k); return true; })
+      .filter(({ k }) => { if (seen.has(k)) return false; seen.add(k); return true; })
       .slice(0, limit)
-      .map(({ h: _h, ...rest }) => ({ ...rest, correction: rest.correction.slice(0, 400) }));
+      .map(({ k: _k, ...rest }) => ({ ...rest, correction: rest.correction.slice(0, 400) }));
     // The assistant turn before each correction, parsed only for the hits.
     const prev = new Map<string, string>();
     if (hits.length) {
@@ -554,13 +561,13 @@ const findCorrections: ToolDef = {
     }
     const examples = hits.map((h) => ({ ...h, assistant_before: prev.get(String(h.trace_id)) ?? "" }));
     const per = stats.map(({ hits: _h, ...r }) => ({ ...r, correction_rate_pct: pct(Number(r.corrections), Number(r.user_turns)) }));
-    return { range: rg, rate_per_model: per, examples, matcher: "sentence starts plus phrases that say the result is wrong, in the user's own words (agent, Bot and pasted text excluded); prompt deduped per session" };
+    return { range: rg, ...partial, rate_per_model: per, examples, matcher: "sentence starts plus phrases that say the result is wrong, in the user's own words (agent, Bot and pasted text excluded); prompt deduped per session. automated_turns (scripts, subagent briefs, test runs in temp folders) are in neither user_turns nor the rate" };
   },
 };
 
 const compareModels: ToolDef = {
   name: "compare_models",
-  description: "Per model: requests, error rate, p50/p95 latency, tokens per request and per user turn, cache hit rate, correction rate.",
+  description: "Per model: requests, error rate, p50/p95 latency, tokens per request and per user turn, cache hit rate, correction rate (over turns a person typed: user_turns minus automated_turns).",
   schema: { ...fromTo },
   async run(ch, { from, to }) {
     const rg = range(from, to);
@@ -570,18 +577,19 @@ const compareModels: ToolDef = {
         FROM proxy_requests WHERE ${RANGE_WHERE} AND model != '' GROUP BY model ORDER BY requests DESC LIMIT 40`, rg),
       correctionStats(ch, rg),
     ]);
-    const cm = new Map(corr.map((r) => [String(r.model), r]));
+    const cm = new Map(corr.models.map((r) => [String(r.model), r]));
     return {
-      range: rg,
+      range: rg, ...corr.partial,
       models: base.map((r) => {
         const c = cm.get(String(r.model));
-        const turns = Number(c?.user_turns ?? 0);
+        const people = c?.user_turns ?? 0;
+        const turns = people + (c?.automated_turns ?? 0); // tokens cover every request, so tokens_per_turn needs every turn
         return {
           model: r.model, requests: r.requests, error_rate_pct: pct(Number(r.errors), Number(r.requests)), p50_ms: r.p50_ms, p95_ms: r.p95_ms,
           avg_input_tokens: r.avg_input_tokens, avg_output_tokens: r.avg_output_tokens,
-          user_turns: turns, tokens_per_turn: turns ? Math.round((Number(r.in_sum) + Number(r.out_sum)) / turns) : null,
+          user_turns: turns, automated_turns: turns - people, tokens_per_turn: turns ? Math.round((Number(r.in_sum) + Number(r.out_sum)) / turns) : null,
           cache_hit_pct: pct(Number(r.cached_sum), Number(r.in_sum)),
-          correction_rate_pct: pct(Number(c?.corrections ?? 0), turns),
+          correction_rate_pct: pct(c?.corrections ?? 0, people),
         };
       }),
     };
@@ -626,12 +634,25 @@ const skillOutcomes: ToolDef = {
   schema: { ...fromTo, skill: z.string().optional().describe("Only this skill, e.g. full-send"), limit: z.number().int().min(1).max(40).optional() },
   async run(ch, { from, to, skill, limit = 25 }) {
     const rg = range(from, to);
-    // Per session: skills seen, and its last request (classified below).
-    const sessions = await ch.query(`SELECT sid, arrayDistinct(arrayFlatten(groupArray(skills))) skills, count() requests, max(ts) last_ts, argMax(trace_id, ts) last_trace, argMax(is_error, ts) last_is_error
-      FROM (SELECT ts, trace_id, is_error, ${SESSION_WITH_GEMINI_EXPR} AS sid, ${SKILL_EXPR} AS skills FROM proxy_requests
-            WHERE ${RANGE_WHERE} AND client != '${GEMINI_CLIENT}' AND (position(request_body, 'Launching skill: ') > 0 OR position(request_body, '/SKILL.md') > 0))
-      WHERE sid != '' GROUP BY sid HAVING notEmpty(skills) ${skill ? "AND has(skills, {sk:String})" : ""} ORDER BY last_ts DESC LIMIT {lim:UInt32}`,
-      { ...rg, sk: skill ?? "", lim: limit });
+    // Per session: skills seen, and its last skill-bearing request (classified below).
+    const bySid = new Map<string, Row & { skills: string[] }>();
+    const wanted = (s: { skills: string[] }) => (skill ? s.skills.includes(skill) : s.skills.length > 0);
+    let known = ""; // set once the newest `limit` sessions are certain to be among those already seen
+    const partial = await scanNewestFirst(ch, rg, async (part) => {
+      const found = await ch.query(`SELECT sid, arrayDistinct(arrayFlatten(groupArray(skills))) skills, max(ts) last_ts, argMax(is_error, ts) last_is_error
+      FROM (SELECT ts, is_error, ${SESSION_WITH_GEMINI_EXPR} AS sid, ${SKILL_EXPR} AS skills FROM proxy_requests
+            WHERE ${RANGE_WHERE} AND client != '${GEMINI_CLIENT}' ${known} AND (position(request_body, 'Launching skill: ') > 0 OR position(request_body, '/SKILL.md') > 0))
+      WHERE sid != '' GROUP BY sid`, part);
+      for (const r of found) {
+        const s = bySid.get(String(r.sid));
+        if (s) s.skills = [...new Set([...s.skills, ...(r.skills as string[])])];
+        else bySid.set(String(r.sid), { ...r, skills: r.skills as string[] });
+      }
+      // An unseen session is older than every seen one, so from here only the seen ones' earlier skills matter
+      // (skipped for a very long list, which would not fit in a query).
+      if (!known && bySid.size <= 2000 && [...bySid.values()].filter(wanted).length >= limit) known = `AND ${SESSION_WITH_GEMINI_EXPR} IN (${[...bySid.keys()].map(lit).join(",")})`;
+    });
+    const sessions = [...bySid.values()].filter(wanted).sort((x, y) => (String(x.last_ts) < String(y.last_ts) ? 1 : -1)).slice(0, limit);
     const per: Record<string, { sessions: number; finished: number; question: number; error: number; last_seen: string; example_session: string }> = {};
     const lastBySid = new Map<string, Row>();
     if (sessions.length) {
@@ -658,7 +679,7 @@ const skillOutcomes: ToolDef = {
       const last = lastBySid.get(String(s.sid));
       const ans = answerText(String(last?.response_body ?? ""));
       const outcome = Number(last?.is_error ?? s.last_is_error) ? "error" : /\?\s*$/.test(ans.split("\n").filter((l) => l.trim()).pop() ?? "") ? "question" : "finished";
-      for (const k of s.skills as string[]) {
+      for (const k of s.skills) {
         if (skill && k !== skill) continue;
         const p = (per[k] ??= { sessions: 0, finished: 0, question: 0, error: 0, last_seen: "", example_session: String(s.sid) });
         p.sessions++; p[outcome]++;
@@ -668,7 +689,7 @@ const skillOutcomes: ToolDef = {
     const t3 = await ch.query(`SELECT JSONExtractString(properties, 'terminalStatus') terminal_status, JSONExtractString(properties, 'interactionMode') mode, count() turns
       FROM t3_events WHERE ${T3_RANGE_WHERE} AND event = 'provider.turn.completed' GROUP BY 1, 2 ORDER BY turns DESC LIMIT 10`, rg);
     return {
-      range: rg, sessions_scanned: sessions.length,
+      range: rg, ...partial, sessions_scanned: sessions.length,
       skills: Object.entries(per).map(([skill, v]) => ({ skill, ...v })).sort((a, b) => b.sessions - a.sessions),
       t3_turn_status: t3,
       limits: "Outcome = how the session's last proxied request ended (error / final line ends with '?' / otherwise finished). t3_events has no thread or skill ids, so per-thread outcomes (PR merged, stopped for owner) need each machine's T3 thread SQLite ingested — follow-up.",
