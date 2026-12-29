@@ -44,6 +44,8 @@ CREATE TABLE IF NOT EXISTS ai.t3_threads
     bot_name                   String DEFAULT '',
     bot_model_role             LowCardinality(String) DEFAULT '',
     bot_fallback_reason        LowCardinality(String) DEFAULT '',
+    outcome_kind               LowCardinality(String) DEFAULT '',
+    outcome_reason             LowCardinality(String) DEFAULT '',
     created_at                 DateTime64(3, 'UTC'),
     updated_at                 DateTime64(3, 'UTC'),
     archived_at                Nullable(DateTime64(3, 'UTC')),
@@ -63,6 +65,9 @@ ALTER TABLE ai.t3_threads ADD COLUMN IF NOT EXISTS bot_id String DEFAULT '' AFTE
 ALTER TABLE ai.t3_threads ADD COLUMN IF NOT EXISTS bot_name String DEFAULT '' AFTER bot_id;
 ALTER TABLE ai.t3_threads ADD COLUMN IF NOT EXISTS bot_model_role LowCardinality(String) DEFAULT '' AFTER bot_name;
 ALTER TABLE ai.t3_threads ADD COLUMN IF NOT EXISTS bot_fallback_reason LowCardinality(String) DEFAULT '' AFTER bot_model_role;
+-- What the latest Bot run came to. Empty on other threads and while the run is unsettled.
+ALTER TABLE ai.t3_threads ADD COLUMN IF NOT EXISTS outcome_kind LowCardinality(String) DEFAULT '';
+ALTER TABLE ai.t3_threads ADD COLUMN IF NOT EXISTS outcome_reason LowCardinality(String) DEFAULT '';
 
 -- Ensure read-only MCP user can query ai.t3_threads (already covered by SELECT ON ai.*).
 GRANT SELECT ON ai.t3_threads TO insight_mcp;

@@ -104,6 +104,8 @@ const describeData: ToolDef = {
             bot_name: "Bot display name or ◇ title prefix",
             bot_model_role: "Latest run's primary or secondary role, empty if unknown",
             bot_fallback_reason: "Reason the latest run used a secondary model, otherwise empty",
+            outcome_kind: "What the latest Bot run came to: fixed, noop, escalated, failed or unknown. Empty if not a Bot run or unsettled",
+            outcome_reason: "Fixed code behind outcome_kind, such as nothing_to_do, not_reported or usage_limit",
           },
         },
         verify_outcomes: {

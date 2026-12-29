@@ -38,6 +38,10 @@ export interface T3ThreadRow {
   bot_name: string;
   bot_model_role: "" | "primary" | "secondary";
   bot_fallback_reason: string;
+  /** fixed, noop, escalated, failed or unknown; empty while the latest Bot run is unsettled. */
+  outcome_kind: string;
+  /** A fixed code such as nothing_to_do or usage_limit, never free text. */
+  outcome_reason: string;
   created_at: string;
   updated_at: string;
   archived_at: string | null;
@@ -45,7 +49,8 @@ export interface T3ThreadRow {
 }
 
 /** Optional for senders predating Bot metadata. */
-export const T3_BOT_FIELDS = ["bot_id", "bot_name", "bot_model_role", "bot_fallback_reason"] as const;
+export const T3_BOT_FIELDS = ["bot_id", "bot_name", "bot_model_role", "bot_fallback_reason", "outcome_kind", "outcome_reason"] as const;
+const OPTIONAL_FIELDS: ReadonlySet<string> = new Set(T3_BOT_FIELDS);
 /** Original String columns, in table order (machine first). */
 export const T3_STRING_FIELDS = [
   "machine", "environment_id", "thread_id", "project_id", "project_title", "title", "provider", "driver",
@@ -78,7 +83,7 @@ export function validateThreadRow(x: unknown): { row: T3ThreadRow } | { error: s
   const out: Record<string, unknown> = {};
   for (const f of [...T3_STRING_FIELDS, ...T3_BOT_FIELDS]) {
     let v = o[f];
-    if ((f === "machine" && v == null) || (f.startsWith("bot_") && v === undefined)) v = "";
+    if ((f === "machine" && v == null) || (OPTIONAL_FIELDS.has(f) && v === undefined)) v = "";
     if (typeof v !== "string") return { error: `${f} must be a string` };
     if (v.length > MAX_FIELD_CHARS) return { error: `${f} exceeds ${MAX_FIELD_CHARS} chars` };
     out[f] = v;
