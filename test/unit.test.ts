@@ -10,6 +10,7 @@ import { assertShipT3Threads, assertThreadTree } from "./thread-tree.helpers.ts"
 import { assertSkillChains } from "./skill-chains.helpers.ts";
 import { assertIngest } from "./ingest.helpers.ts";
 import { assertCorrections } from "./corrections.helpers.ts";
+import { assertScan } from "./scan.helpers.ts";
 import { assertRunUsage } from "./run-usage.helpers.ts";
 import { aiInsightParityFailures } from "./pricing-parity.ts";
 import { assertUpgradePlan } from "./upgrade.helpers.ts";
@@ -94,6 +95,7 @@ test("server logic: read-only SQL validation, small output, body parsing, ClickH
 });
 
 test("corrections: judged on the user's own words, same result in every tool", assertCorrections);
+test("body scans run in bounded slices with the same results as one scan", assertScan);
 
 test("thread tags: extracted from the v2 payload, optional on ingest, bounded", async () => {
   const { tagsOf } = await import("../scripts/ship-t3-threads.ts");

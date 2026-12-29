@@ -15,6 +15,9 @@ export const SESSION_EXPR = `multiIf(
   extract(headers, '(?:^|\\n)Session-Id: ([^\\n]+)') != '', extract(headers, '(?:^|\\n)Session-Id: ([^\\n]+)'),
   extract(headers, '"session_id":"([^"]+)"'))`;
 
+/** Request size from the Content-Length header; avoids reading request_body (multi-GB granules). */
+export const REQ_BYTES = "toUInt64OrZero(extract(headers, '(?i)(?:^|\\n)Content-Length: (\\d+)'))";
+
 /** The conversation array: Anthropic `messages`, OpenAI Responses `input`, Gemini `contents`. */
 export const MSGS_EXPR = `multiIf(
   JSONType(request_body, 'messages') = 'Array', JSONExtractArrayRaw(request_body, 'messages'),
@@ -68,6 +71,20 @@ export const TURN_START_COND = `(${msgRole(LAST_MSG)} = 'user' AND ${msgText(LAS
 
 /** The model's previous message text (the assistant turn just before the last user message). */
 export const PREV_ASSISTANT_TEXT = `arrayLast(t -> t != '', arrayMap(m -> if(${msgRole("m")} = 'assistant', ${msgText("m")}, ''), arrayPopBack(${MSGS_EXPR})))`;
+
+/** Callers that are scripts, never a person typing. */
+const SCRIPT_CLIENTS = ["Python-urllib", "python", "node", "curl", "OpenAI", "ultra-bots-test"];
+const CWD_LABEL = "Primary working directory: ";
+
+/**
+ * 1 when no person typed this request's prompt: a script called the API, an agent briefed its subagent, or a test or
+ * benchmark ran the agent in a temp folder. Every folder named must be a temp one, so a real session that only quotes
+ * such a prompt still counts.
+ */
+export const AUTOMATED_EXPR = `(client IN (${SCRIPT_CLIENTS.map((c) => `'${c}'`).join(", ")})
+  OR position(headers, 'X-Claude-Code-Agent-Id: ') > 0
+  OR (client = 'claude-cli' AND position(request_body, '${CWD_LABEL}') > 0
+    AND countSubstrings(request_body, '${CWD_LABEL}') = countMatches(request_body, '${CWD_LABEL}(?:/private)?/(?:tmp|var/folders)/')))`;
 
 /** Quote a JS string as a ClickHouse string literal. */
 export function lit(s: string): string {

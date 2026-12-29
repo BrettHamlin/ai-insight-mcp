@@ -2,6 +2,7 @@
 import { expect } from "bun:test";
 import type { ClickHouse } from "../src/ch.ts";
 import { CORRECTION_HINT_RE, NOT_USER_RE, isCorrection, userOwnWords } from "../src/corrections.ts";
+import { AUTOMATED_EXPR } from "../src/sql.ts";
 import { TOOLS } from "../src/tools.ts";
 
 const CORRECTIONS = [
@@ -85,16 +86,46 @@ export async function assertCorrections(): Promise<void> {
   const re = (s: string) => new RegExp(s.replace("(?i)", ""), "i");
   expect([...CORRECTIONS, ...wrapped].filter((s) => !re(CORRECTION_HINT_RE).test(s) || re(NOT_USER_RE).test(s))).toEqual([]);
 
-  // find_corrections and compare_models report the same decision (a week is scanned in two parts; repeats count once).
-  const row = (text: string, i: number) => [`2026-12-01 00:00:0${i}.000`, `trace-${i}`, "claude-cli", "s-1", text, String(i)];
+  // find_corrections and compare_models report the same decision. A repeat in another slice counts once, and turns no
+  // person typed are in neither the hits nor the rate. Two heavy buckets make the scan run in two slices.
+  const row = (text: string, i: number) => [`2026-12-01 00:00:0${i}.000`, `trace-${i}`, "claude-cli", "s-1", text, `k${i}`];
   const texts = ["the chart is still broken", "check whether the build is still broken", midTurn("nope, the other one"), `${BANNER}nope`];
-  const ch = {
-    query: async (sql: string) =>
-      sql.includes("candidates") ? [{ model: "m", user_turns: 4, candidates: texts.map(row) }] : sql.includes("count() requests") ? [{ model: "m", requests: 10, errors: 0 }] : [],
-  } as unknown as ClickHouse;
-  const run = (name: string) => TOOLS.find((t) => t.name === name)!.run(ch, {}) as Promise<any>;
+  const day = Date.parse("2026-12-01T00:00:00Z") / 1000;
+  const slices: { model: string; people: string[]; automated: string[]; candidates: unknown[] }[] = [
+    { model: "m", people: ["k2", "k3", "k9"], automated: ["a1", "a2"], candidates: [row(texts[2]!, 2), row(texts[3]!, 3)] },
+    { model: "m", people: ["k0", "k1", "k2"], automated: ["a2", "k9"], candidates: [row(texts[0]!, 0), row(texts[1]!, 1), row(texts[2]!, 2)] },
+  ];
+  const run = (name: string) => {
+    const left = [...slices];
+    const ch = {
+      query: async (sql: string) => {
+        if (sql.includes("buckets")) return [{ buckets: [[day, 4e9], [day + 900, 4e9]] }];
+        if (sql.includes("candidates")) {
+          expect(sql).toContain(AUTOMATED_EXPR);
+          return [left.shift()];
+        }
+        return sql.includes("count() requests") ? [{ model: "m", requests: 10, errors: 0, in_sum: 60, out_sum: 10 }] : [];
+      },
+    } as unknown as ClickHouse;
+    return TOOLS.find((t) => t.name === name)!.run(ch, { from: "2026-12-01T00:00:00Z", to: "2026-12-02T00:00:00Z" }) as Promise<any>;
+  };
   const found = await run("find_corrections");
   expect(found.examples.map((e: any) => e.correction)).toEqual(["nope, the other one", "the chart is still broken"]);
-  expect(found.rate_per_model).toEqual([{ model: "m", user_turns: 8, corrections: 2, correction_rate_pct: 25 }]);
-  expect((await run("compare_models")).models[0].correction_rate_pct).toBe(25);
+  expect(found.rate_per_model).toEqual([{ model: "m", user_turns: 5, automated_turns: 2, corrections: 2, correction_rate_pct: 40 }]);
+  // tokens_per_turn still counts every turn: 70 tokens over 7 turns.
+  expect((await run("compare_models")).models[0]).toMatchObject({ user_turns: 7, automated_turns: 2, tokens_per_turn: 10, correction_rate_pct: 40 });
+
+  // Which requests count as automated (the same regexes ClickHouse runs, on invented bodies).
+  for (const client of ["Python-urllib", "python", "node", "curl", "OpenAI"]) expect(AUTOMATED_EXPR).toContain(`'${client}'`);
+  expect(AUTOMATED_EXPR).toContain("position(headers, 'X-Claude-Code-Agent-Id: ')");
+  const temp = new RegExp(/countMatches\(request_body, '([^']+)'\)/.exec(AUTOMATED_EXPR)![1]!, "g");
+  const inTempFolder = (body: string) => {
+    const all = body.split("Primary working directory: ").length - 1;
+    return all > 0 && all === (body.match(temp) ?? []).length;
+  };
+  const cwd = (dir: string) => `- Primary working directory: ${dir}\\n`;
+  expect(["/private/tmp/bench", "/private/var/folders/ab/cd/T/run-1", "/tmp/x", "/var/folders/ab/T/y"].filter((d) => !inTempFolder(cwd(d)))).toEqual([]);
+  expect(["/Users/ada/Code/shop", "/home/ada/tmp/shop", "/Users/ada/private/tmp/x"].filter((d) => inTempFolder(cwd(d)))).toEqual([]);
+  expect(inTempFolder(cwd("/tmp/x") + cwd("/Users/ada/Code/shop"))).toBe(false); // a real session quoting a test prompt
+  expect(inTempFolder("no folder named")).toBe(false);
 }

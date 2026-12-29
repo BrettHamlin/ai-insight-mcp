@@ -13,7 +13,7 @@ reports. The fixed tools never return bodies; `query` returns whatever you selec
 | Tool | Purpose |
 | --- | --- |
 | `describe_data` | What each table and column means, how sessions are identified, row counts, example questions. Start here. |
-| `query` | One read-only `SELECT`/`WITH`. Max 200 rows, long strings cut. No `FORMAT`/`SETTINGS`. |
+| `query` | One read-only `SELECT`/`WITH`. Max 200 rows, long strings cut. No `FORMAT`/`SETTINGS`. Stops at 30 s: a query that reads `request_body` needs a `ts` range of about a day. |
 | `get_request` | One request by `trace_id`: latest user prompt, final answer text, model, tokens, timing, session. `page` pages through the full conversation. |
 | `search_prompts` | Text match against the **latest** user message only (turn-start requests). Snippets + `trace_id` + `session_id`. Default window 30 days. |
 | `get_conversation` | One session (by `session_id` or a `trace_id` in it) as ordered user/assistant turns, tool calls collapsed, paged. |
@@ -22,7 +22,7 @@ reports. The fixed tools never return bodies; `query` returns whatever you selec
 | `t3_activity` | Per machine per day from `t3_events`: turns requested/completed, subagent turns, threads, MCP tool calls, delegations, tokens; top tools. |
 | `bot_activity` | Bot runs, failures, turns and tokens by provider, model, primary/secondary role and fallback reason. Includes named Bot threads for older installs. |
 | `verify_outcomes` | How the Fleet Verify Stop hook treats finished work, by project, model, agent, machine or day: first-attempt pass rate, blocks by reason, recovery, work delivered unverified, recovery time and tokens, and whether blocks caught something or only made the agent reword its answer. |
-| `find_corrections` | User turns that correct the agent ("no, that's…", "stop doing…", "not right", "looks exactly the same", …) with the assistant turn before; correction rate per model. |
+| `find_corrections` | User turns that correct the agent ("no, that's…", "stop doing…", "not right", "looks exactly the same", …) with the assistant turn before; correction rate per model. Test, script and subagent prompts are left out. |
 | `compare_models` | Per model: requests, error rate, latency, tokens per request and per user turn, cache hit rate, correction rate. |
 | `context_waste` | Cache hit rate (`cached_tokens / input_tokens`) per model and per session; largest sessions by request size. |
 | `skill_outcomes` | Skills loaded (from proxy bodies) and how those sessions end: finished / ended in a question / error; T3 turn terminal statuses. |
@@ -139,6 +139,15 @@ raw local ID or 64-hex telemetry hash). Each breakdown returns up to `limit` row
   pasted blocks removed; agent, saved-Bot and harness prompts never count. Matches phrases at sentence
   starts plus phrases that say the result is wrong anywhere. It favours precision: complaints stated as
   plain facts ("the lamp has no switch") are missed, so treat the rate as a lower bound.
+- **Automated turns:** nobody typed these: bare script clients (`Python-urllib`, `python`, `node`, `curl`, `OpenAI`,
+  `ultra-bots-test`), subagent requests (`X-Claude-Code-Agent-Id` header), and Claude Code runs whose working folder is a
+  temp folder (`/tmp`, `/var/folders`), which is how tests and benchmarks run. They are never corrections and are not in
+  the correction rate. `find_corrections` leaves them out of `user_turns`; `compare_models` keeps them there, because
+  `tokens_per_turn` covers every request. Both report them as `automated_turns`. A person working in a temp folder is missed.
+- **Sliced scans** (`src/scan.ts`): `find_corrections`, `compare_models`, `search_prompts` and `skill_outcomes` read message
+  bodies in slices of about 4 GiB, newest first, sized from the `Content-Length` header. A slice that still hits a
+  ClickHouse limit is halved. `search_prompts` stops once it has `limit` hits. After 75 s a call returns what it has with
+  `complete: false` and says which range was scanned.
 - **Request size:** the `Content-Length` header.
 - **Cache hit rate:** `cached_tokens / input_tokens` as specified. Anthropic's `input_tokens`
   excludes cached tokens, so Claude rates exceed 100%.
