@@ -19,7 +19,7 @@ import { spawnSync } from "node:child_process";
 import { hostname, homedir } from "node:os";
 import { dirname, join } from "node:path";
 
-import { KNOWN_MACHINES, type T3ThreadRow } from "../src/t3-thread-row.ts";
+import { KNOWN_MACHINES, type T3_BOT_FIELDS, type T3ThreadRow } from "../src/t3-thread-row.ts";
 export type { T3ThreadRow };
 export { KNOWN_MACHINES };
 
@@ -146,37 +146,49 @@ function extractInSnapshot(
 
   // Only project the latest run's identity and routing metadata, never its assignment
   // or the full Bot definition. Older databases may have runs but no model_choice.
-  const bots = new Map<string, Pick<T3ThreadRow, "bot_id" | "bot_name" | "bot_model_role" | "bot_fallback_reason">>();
+  const bots = new Map<string, Pick<T3ThreadRow, (typeof T3_BOT_FIELDS)[number]>>();
   if (tableExists(db, "ultra_bot_runs")) {
     const hasBots = tableExists(db, "ultra_bots");
     const hasChoice = db.query<{ name: string }, []>("PRAGMA table_info(ultra_bot_runs)").all().some((c) => c.name === "model_choice");
+    // T3 settles a run into one terminal fact. Facts from before outcomes existed carry only how the run ended.
+    const hasFacts = tableExists(db, "ultra_bot_telemetry_events");
     const runs = db.query(`
       WITH ranked AS (
-        SELECT thread_id, bot_id, requested_at, ${hasChoice ? "model_choice" : "NULL"} AS choice,
+        SELECT message_id, thread_id, bot_id, requested_at, ${hasChoice ? "model_choice" : "NULL"} AS choice,
                row_number() OVER (PARTITION BY thread_id ORDER BY requested_at DESC, message_id DESC) AS rn
         FROM ultra_bot_runs WHERE thread_id != ''
       )
       SELECT r.thread_id, r.bot_id, r.requested_at,
              ${hasBots ? "CASE WHEN json_valid(b.definition) THEN json_extract(b.definition, '$.name') END" : "NULL"} AS name,
              CASE WHEN json_valid(choice) THEN json_extract(choice, '$.role') END AS role,
-             CASE WHEN json_valid(choice) THEN json_extract(choice, '$.fallbackReason') END AS reason
+             CASE WHEN json_valid(choice) THEN json_extract(choice, '$.fallbackReason') END AS reason,
+             ${hasFacts ? `f.recorded_at AS settled_at, json_extract(f.payload_json, '$.outcome') AS ended,
+             json_extract(f.payload_json, '$.outcomeKind') AS outcome_kind, json_extract(f.payload_json, '$.outcomeReason') AS outcome_reason`
+             : "NULL AS settled_at, NULL AS ended, NULL AS outcome_kind, NULL AS outcome_reason"}
       FROM ranked r ${hasBots ? "LEFT JOIN ultra_bots b ON b.id = r.bot_id" : ""}
+      ${hasFacts ? "LEFT JOIN ultra_bot_telemetry_events f ON f.event_id = 'bot.run.terminal:' || r.message_id" : ""}
       WHERE r.rn = 1`).all() as {
       thread_id: string; bot_id: string; requested_at: string; name: unknown; role: unknown; reason: unknown;
+      settled_at: string | null; ended: unknown; outcome_kind: unknown; outcome_reason: unknown;
     }[];
     for (const r of runs) {
       bump(r.thread_id, r.requested_at);
+      bump(r.thread_id, r.settled_at);
+      const ended = str(r.ended);
+      const failed = ended === "failed" || ended === "timed_out" || ended === "never_started";
       bots.set(r.thread_id, {
         bot_id: str(r.bot_id),
         bot_name: str(r.name).slice(0, TITLE_CAP),
         bot_model_role: r.role === "primary" || r.role === "secondary" ? r.role : "",
         bot_fallback_reason: r.role === "secondary" ? str(r.reason) : "",
+        outcome_kind: str(r.outcome_kind) || (failed ? "failed" : ended && "unknown"),
+        outcome_reason: str(r.outcome_reason) || (ended === "completed" ? "not_reported" : ended),
       });
     }
   }
   function botFields(t: { thread_id: string; title: string }) {
     const bot = bots.get(t.thread_id);
-    if (!bot) return { bot_id: "", bot_name: "", bot_model_role: "" as const, bot_fallback_reason: "" };
+    if (!bot) return { bot_id: "", bot_name: "", bot_model_role: "" as const, bot_fallback_reason: "", outcome_kind: "", outcome_reason: "" };
     const title = str(t.title).slice(0, TITLE_CAP);
     const name = title.startsWith("◇ ") ? title.slice(2).split(" · ")[0]!.trim() : "";
     return { ...bot, bot_name: bot.bot_name || name };

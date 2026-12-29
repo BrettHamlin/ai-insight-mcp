@@ -90,7 +90,7 @@ export function rowHash(row: T3ThreadRow): string {
   const h = createHash("sha256");
   // Preserve existing hashes for rows without tags or Bot metadata during rolling upgrades.
   for (const f of T3_ROW_FIELDS) {
-    if (f === "machine" || (f === "tags" && !row.tags.length) || (f.startsWith("bot_") && !row[f])) continue;
+    if (f === "machine" || (f === "tags" && !row.tags.length) || ((f.startsWith("bot_") || f.startsWith("outcome_")) && !row[f])) continue;
     h.update(`${f}\u0000${JSON.stringify(row[f])}\u0001`);
   }
   return h.digest("hex").slice(0, 32);

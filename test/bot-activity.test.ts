@@ -8,7 +8,7 @@ import { bytes, fit, OUTPUT_BUDGET } from "../src/util.ts";
 import { TOOLS } from "../src/tools.ts";
 import { buildFixtureSqlite } from "./thread-tree.helpers.ts";
 
-const empty = { bot_id: "", bot_name: "", bot_model_role: "", bot_fallback_reason: "" };
+const empty = { bot_id: "", bot_name: "", bot_model_role: "", bot_fallback_reason: "", outcome_kind: "", outcome_reason: "" };
 const secondary = { bot_id: "b1", bot_name: "Daily Scout", bot_model_role: "secondary", bot_fallback_reason: "usage_limited" } as const;
 
 test("Bot rows validate during rolling upgrades and every routing field affects the sender hash", () => {
@@ -19,7 +19,7 @@ test("Bot rows validate during rolling upgrades and every routing field affects 
     const legacy = { ...row };
     for (const key of T3_BOT_FIELDS) delete (legacy as Row)[key];
     expect(validateThreadRow(legacy)).toEqual({ row });
-    const bot = { ...row, ...secondary };
+    const bot = { ...row, ...secondary, outcome_kind: "noop", outcome_reason: "nothing_to_do" };
     expect(validateThreadRow(bot)).toEqual({ row: bot });
     for (const key of T3_BOT_FIELDS) {
       expect(rowHash({ ...bot, [key]: "" })).not.toBe(rowHash(bot));
@@ -60,6 +60,15 @@ test("Bot extraction tolerates pre-migration databases and selects only the late
     expect(rows.find((r) => r.thread_id === "t-v1-legacy")).toMatchObject({ ...empty, bot_id: "b1", bot_name: "Renamed", bot_model_role: "primary" });
     expect(rows.find((r) => r.thread_id === "t-deleg")).toMatchObject({ ...empty, bot_id: "b2" });
     expect(JSON.stringify(rows)).not.toContain("PRIVATE_");
+    db.exec(`
+      CREATE TABLE ultra_bot_telemetry_events (event_id TEXT, recorded_at TEXT, payload_json TEXT);
+      INSERT INTO ultra_bot_telemetry_events VALUES
+        ('bot.run.terminal:m1','2026-12-08T12:30:00Z','{"outcome":"completed","outcomeKind":"noop","outcomeReason":"nothing_to_do"}'),
+        ('bot.run.terminal:m3','2026-12-08T12:30:00Z','{"outcome":"completed"}'),
+        ('bot.run.terminal:m4','2026-12-08T12:30:00Z','{"outcome":"timed_out"}');
+    `);
+    const settled = new Map(read("2026-12-08T12:29:00Z").map((r) => [r.thread_id, [r.outcome_kind, r.outcome_reason]]));
+    expect(settled).toEqual(new Map([["t-root", ["noop", "nothing_to_do"]], ["t-v1-legacy", ["unknown", "not_reported"]], ["t-deleg", ["failed", "timed_out"]]]));
     db.exec("DELETE FROM ultra_bots");
     expect(read(since)[0]).toMatchObject(secondary);
   } finally {

@@ -257,12 +257,15 @@ function sameContent(a: T3ThreadRow, stored: Row): boolean {
  * - no stored row, or incoming updated_at is newer: insert as is;
  * - otherwise identical content: drop (resends are no-ops);
  * - otherwise: insert with updated_at = stored max + 1 ms.
+ * T3 prunes a run's outcome after 90 days, so a blank one never erases what the same settled run stored.
  */
 export function planWrites(incoming: T3ThreadRow[], stored: Map<string, Row>): { write: T3ThreadRow[]; bumped: number } {
   const write: T3ThreadRow[] = [];
   let bumped = 0;
-  for (const r of incoming) {
-    const s = stored.get(r.thread_id);
+  for (const next of incoming) {
+    const s = stored.get(next.thread_id);
+    const pruned = s?.outcome_kind && !next.outcome_kind && next.bot_id === s.bot_id && next.status === s.status;
+    const r = pruned ? { ...next, outcome_kind: String(s.outcome_kind), outcome_reason: String(s.outcome_reason) } : next;
     if (!s) {
       write.push(r);
       continue;

@@ -238,7 +238,7 @@ Each T3 Code machine stores its thread lineage and provider session bindings loc
 
 Bot metadata comes from the latest `ultra_bot_runs` row per thread. The sender ships
 `bot_id`, `bot_name` (from `ultra_bots` or the title prefix), `bot_model_role` and
-`bot_fallback_reason`. Missing fields default to empty strings. The upgrade applies
+`bot_fallback_reason`, plus `outcome_kind` and `outcome_reason` once the run settles. Missing fields default to empty strings. The upgrade applies
 the idempotent additions in `sql/t3_threads.sql` before the server reads them.
 Upgrade the server before the senders. Existing senders can continue posting older rows.
 

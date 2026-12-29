@@ -261,6 +261,13 @@ export async function assertIngest(): Promise<void> {
   expect(ch.latest("workstation", "t-bot")).toMatchObject(bot);
   expect(await sendBot()).toMatchObject({ written: 0, bumped: 0 });
 
+  // T3 prunes outcomes after 90 days; a run that starts again must still clear the old one.
+  const kept: T3ThreadRow = { ...back, ...bot, bot_model_role: "secondary", outcome_kind: "fixed", outcome_reason: "work_completed" };
+  const pruned = { ...kept, outcome_kind: "", outcome_reason: "" };
+  const storedOutcome = new Map([["t-back", { ...kept } as Row]]);
+  expect(planWrites([pruned], storedOutcome).write).toEqual([]);
+  expect(planWrites([{ ...pruned, status: "running" }], storedOutcome).write[0]).toMatchObject({ outcome_kind: "", outcome_reason: "" });
+
   // (d) an empty heartbeat records ok=1. One carrying the sender's error is ok=0 (the sender's
   // uploads are failing), with the error sanitized and tokens redacted.
   ch.state.heartbeats.length = 0;
